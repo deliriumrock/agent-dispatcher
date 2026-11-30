@@ -80,8 +80,9 @@ Agents inside desktop apps are seen through the same hooks: Codex in the ChatGPT
 desktop app reads `~/.codex` and its hooks, as Codex CLI does. The WHERE column
 then names the app: `chatgpt` for Codex in the ChatGPT app, `claude-desktop` for
 Claude Code in Claude Desktop, `vscode` for the editor extensions. Such a session
-has no terminal pane, so “yes” and the jump to it are not offered: answer in the
-app. Ordinary chats in these apps send no hooks and are not visible.
+has no terminal pane, so the dispatcher can neither answer “yes” nor jump to it,
+and refuses both: answer in the app. Ordinary chats in these apps send no hooks
+and are not visible.
 
 Agents that a session starts itself are listed under its row: Claude Code
 subagents (type and task description) and Codex child agents (name and task).
