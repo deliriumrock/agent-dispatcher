@@ -707,18 +707,21 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         (String::new(), String::new())
     };
 
-    // Где идёт сессия. Codex 0.169 исполняет хуки своим фоновым процессом, а у того
-    // окружение панели, из которой он однажды запустился; поэтому место сессии Codex
-    // ищется по процессу его интерфейса — на границах хода и пока оно неизвестно.
-    // Хуки сессии из VS Code исполняет сервер расширения: окна терминала у неё нет.
+    // Where the session runs. An app with a window of its own (Claude Desktop, the ChatGPT
+    // app, an editor extension) comes first: the session has no terminal pane, whatever
+    // pane the app was started from. Codex 0.169 runs hooks in its shared background
+    // process, whose environment is that of the pane it once started from, so the place
+    // of a Codex session is looked up by its interface process: at turn boundaries and
+    // while it is unknown. Hooks of a session in VS Code run in the extension's server.
     let codex_host = if agent == "codex" {
         detect::codex_host()
     } else {
         detect::CodexHost::Agent
     };
-    let place = match codex_host {
-        detect::CodexHost::Editor => "vscode".to_string(),
-        detect::CodexHost::Daemon => {
+    let place = match (detect::app_place(&agent), codex_host) {
+        (Some(app), _) => app.to_string(),
+        (None, detect::CodexHost::Editor) => "vscode".to_string(),
+        (None, detect::CodexHost::Daemon) => {
             let stored = before
                 .as_ref()
                 .map(|session| session.place.clone())
@@ -730,7 +733,7 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
                 }
             }
         }
-        detect::CodexHost::Agent => detect::place(),
+        (None, detect::CodexHost::Agent) => detect::place(),
     };
 
     // Название от агента ищем до блокировки: опрос zellij небыстрый. События инструментов

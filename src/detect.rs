@@ -102,6 +102,47 @@ fn place_from(var: &dyn Fn(&str) -> Option<String>) -> String {
     "tty".to_string()
 }
 
+/// The app whose window runs the session, when the agent works inside one rather than in
+/// a terminal: `claude-desktop` for Claude Code in Claude Desktop, `chatgpt` for Codex in
+/// the ChatGPT desktop app, `vscode` for either agent in the editor extension.
+///
+/// Such a session has no terminal pane. When the app itself was started from a zellij
+/// pane, the hook still inherits that pane's variables, and a place taken from them
+/// would send the Enter of `disp yes` into a pane that runs something else. The app is
+/// therefore checked before any terminal variable.
+pub fn app_place(agent: &str) -> Option<&'static str> {
+    app_place_from(agent, &|key: &str| env_nonempty(key))
+}
+
+/// The app of [`app_place`] by the variables that `var` returns.
+fn app_place_from(agent: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
+    match agent {
+        // Claude Code names what started it in `CLAUDE_CODE_ENTRYPOINT`: `cli` in a
+        // terminal, `claude-vscode` in the editor extension, `claude-desktop` in the Code
+        // tab of Claude Desktop (`claude-desktop-3p` with a third-party model provider)
+        // and `local-agent` in its Cowork mode.
+        "claude" => match var("CLAUDE_CODE_ENTRYPOINT")?.as_str() {
+            "claude-vscode" => Some("vscode"),
+            "claude-desktop" | "claude-desktop-3p" | "local-agent" => Some("claude-desktop"),
+            _ => None,
+        },
+        // An app that embeds Codex starts its own `codex app-server` and tells it the
+        // client name to report: `codex_vscode` in the editor extension, `Codex Desktop`
+        // in the ChatGPT app. Codex runs hooks with the server's whole environment.
+        "codex" => {
+            let client = var("CODEX_INTERNAL_ORIGINATOR_OVERRIDE")?.to_ascii_lowercase();
+            if client.contains("vscode") {
+                Some("vscode")
+            } else if client.contains("desktop") {
+                Some("chatgpt")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Каталог, в котором агент был запущен. `cwd` — текущий каталог из события: агент
 /// уходит из каталога запуска в подкаталоги и во временные каталоги, поэтому задача
 /// определяется не по нему.
@@ -755,6 +796,97 @@ mod tests {
         let found = project(&root.join("site/app").to_string_lossy());
         let _ = fs::remove_dir_all(&root);
         assert_eq!(found, ("site".to_string(), "docs/check".to_string()));
+    }
+
+    /// The app of an agent by the given variables, as [`app_place`] finds it.
+    fn app(agent: &str, vars: &[(&str, &str)]) -> Option<&'static str> {
+        app_place_from(agent, &|key: &str| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_string())
+        })
+    }
+
+    #[test]
+    fn app_window_is_known_by_what_started_the_agent() {
+        let zellij = ("ZELLIJ_PANE_ID", "3");
+        assert_eq!(
+            app(
+                "claude",
+                &[zellij, ("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")]
+            ),
+            Some("claude-desktop")
+        );
+        assert_eq!(
+            app("claude", &[("CLAUDE_CODE_ENTRYPOINT", "claude-desktop-3p")]),
+            Some("claude-desktop")
+        );
+        assert_eq!(
+            app("claude", &[("CLAUDE_CODE_ENTRYPOINT", "local-agent")]),
+            Some("claude-desktop")
+        );
+        assert_eq!(
+            app(
+                "claude",
+                &[zellij, ("CLAUDE_CODE_ENTRYPOINT", "claude-vscode")]
+            ),
+            Some("vscode")
+        );
+        assert_eq!(
+            app(
+                "codex",
+                &[
+                    zellij,
+                    ("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Codex Desktop")
+                ]
+            ),
+            Some("chatgpt")
+        );
+        assert_eq!(
+            app(
+                "codex",
+                &[("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "codex_work_desktop")]
+            ),
+            Some("chatgpt")
+        );
+        assert_eq!(
+            app(
+                "codex",
+                &[("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "codex_vscode")]
+            ),
+            Some("vscode")
+        );
+    }
+
+    #[test]
+    fn terminal_agent_has_no_app_window() {
+        assert_eq!(app("claude", &[("CLAUDE_CODE_ENTRYPOINT", "cli")]), None);
+        assert_eq!(app("claude", &[("CLAUDE_CODE_ENTRYPOINT", "sdk-ts")]), None);
+        assert_eq!(app("claude", &[]), None);
+        assert_eq!(app("codex", &[]), None);
+        assert_eq!(
+            app(
+                "codex",
+                &[("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "codex_exec")]
+            ),
+            None
+        );
+        // Each agent has its own variable: the other agent's says nothing.
+        assert_eq!(
+            app("codex", &[("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")]),
+            None
+        );
+        assert_eq!(
+            app(
+                "claude",
+                &[("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "Codex Desktop")]
+            ),
+            None
+        );
+        assert_eq!(
+            app("gemini", &[("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")]),
+            None
+        );
     }
 
     #[test]
