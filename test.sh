@@ -17,6 +17,8 @@ EOF
 chmod +x "$T/notify.sh"
 export DISP_NOTIFY_CMD="$T/notify.sh"
 unset ZELLIJ ZELLIJ_SESSION_NAME ZELLIJ_PANE_ID TMUX TERM_PROGRAM VSCODE_PID VSCODE_IPC_HOOK VSCODE_IPC_HOOK_CLI VSCODE_CWD GHOSTTY_RESOURCES_DIR DISP_TASK CLAUDE_PROJECT_DIR DISP_PANE_LABEL
+# The app that runs the agent running these tests says nothing about the simulated sessions.
+unset CLAUDE_CODE_ENTRYPOINT CODEX_INTERNAL_ORIGINATOR_OVERRIDE
 
 pass=0 fail=0
 ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
@@ -109,6 +111,28 @@ printf '%s' "{\"session_id\":\"$CB\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":
     bash -c 'exec -a "$0" bash -c "\"\$0\" hook codex; true" "$1" app-server' "$EXT" "$DISP"
 check "Codex из VS Code (хук под сервером расширения): где = vscode" "vscode" \
   "$(DISP_STATE_DIR="$VS" field "codex-$CB" .where)"
+# An agent inside a desktop app has no terminal pane, even when the app was started from a
+# zellij pane and the hook inherits its variables: `disp yes` must not press Enter there.
+app() { # app <agent> <sid> <variable of the app>: a permission request in the store $VS
+  printf '%s' "{\"session_id\":\"$2\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\"}" |
+    env "${Z[@]}" "$3" DISP_STATE_DIR="$VS" "$DISP" hook "$1"
+}
+app codex 019a0000-0000-7000-8000-00000000a991 "CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Codex Desktop"
+check "Codex в приложении ChatGPT: где = chatgpt" "chatgpt" \
+  "$(DISP_STATE_DIR="$VS" field codex-019a0000-0000-7000-8000-00000000a991 .where)"
+app claude aaaaaaaa-1111-4111-8111-00000000a992 CLAUDE_CODE_ENTRYPOINT=claude-desktop
+check "Claude Code в Claude Desktop: где = claude-desktop" "claude-desktop" \
+  "$(DISP_STATE_DIR="$VS" field claude-aaaaaaaa-1111-4111-8111-00000000a992 .where)"
+app claude aaaaaaaa-1111-4111-8111-00000000a993 CLAUDE_CODE_ENTRYPOINT=claude-vscode
+check "Claude Code из расширения VS Code: где = vscode" "vscode" \
+  "$(DISP_STATE_DIR="$VS" field claude-aaaaaaaa-1111-4111-8111-00000000a993 .where)"
+app claude aaaaaaaa-1111-4111-8111-00000000a994 CLAUDE_CODE_ENTRYPOINT=cli
+check "Claude Code в терминале: где = панель zellij" "zellij:main#3" \
+  "$(DISP_STATE_DIR="$VS" field claude-aaaaaaaa-1111-4111-8111-00000000a994 .where)"
+has "disp yes не жмёт Enter в приложение ChatGPT" "эта сессия не в zellij: chatgpt" \
+  "$(DISP_STATE_DIR="$VS" "$DISP" yes 00a991 2>&1)"
+has "disp yes не жмёт Enter в Claude Desktop" "эта сессия не в zellij: claude-desktop" \
+  "$(DISP_STATE_DIR="$VS" "$DISP" yes 00a992 2>&1)"
 
 echo "== 3. Codex: третья сессия, другая задача, короткий ход"
 export DISP_NOW=2200
