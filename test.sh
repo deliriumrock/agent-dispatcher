@@ -602,6 +602,57 @@ check "порог молчания прошёл: ход окончен свер�
 has "уведомление говорит, что в фоне осталось" "в фоне: 1" "$(tail -n 1 "$NOTES")"
 check "уведомление одно" "$((before + 1))" "$(wc -l <"$NOTES")"
 
+echo "== 18. Antigravity CLI: свои имена событий, stdout пуст"
+# agy sends camelCase fields; a model call with invocationNum 0 starts the turn.
+AG="0c1d2e3f-0000-4000-8000-00000000a6f1"
+AGT="$T/agy/brain/$AG/transcript_full.jsonl"
+mkdir -p "$(dirname "$AGT")"
+printf '%s\n' '{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>Почини импорт</USER_REQUEST>"}' \
+  '{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command"}]}' \
+  '{"step_index":2,"type":"PLANNER_RESPONSE","content":"Импорт починен"}' >"$AGT"
+ag() { # ag <now> <event> [поля…] — событие сессии $AG в панели main#5
+  DISP_NOW="$1" ev agy "{\"conversationId\":\"${AGC:-$AG}\",\"rootConversationId\":\"$AG\",\"cwd\":\"$T/site-31\",\"transcriptPath\":\"$AGT\",\"hookEventName\":\"$2\",\"lastUserInput\":\"Почини импорт\"${3:+,$3}}" ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=5
+}
+out="$(ag 30000 SessionStart)"
+check "agy SessionStart: stdout пуст" "" "$out"
+check "agy SessionStart: idle в своей панели" "idle/zellij:main#5" "$(field "agy-$AG" '"\(.status)/\(.where)"')"
+out="$(ag 30001 PreInvocation '"invocationNum":0')"
+check "agy: первый вызов модели начинает ход" "working/30001" "$(field "agy-$AG" '"\(.status)/\(.turn_started)"')"
+check "agy: промпт из lastUserInput" "Почини импорт" "$(field "agy-$AG" .last_prompt)"
+ag 30005 PreInvocation '"invocationNum":1'
+ag 30006 PostToolUse '"toolCall":{"name":"run_command"}'
+check "agy: следующий вызов модели — тот же ход" "working/30001" "$(field "agy-$AG" '"\(.status)/\(.turn_started)"')"
+# A subagent is a conversation of its own under the root one: its turn end is not the session's.
+AGC="0c1d2e3f-0000-4000-8000-00000000a6f2" ag 30007 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+check "agy: конец хода субагента не кончает ход сессии" "working" "$(field "agy-$AG" .status)"
+out="$(ag 30200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true')"
+settle
+check "agy Stop: done, stdout пуст" "done/" "$(field "agy-$AG" .status)/$out"
+check "agy: ответ из транскрипта" "Импорт починен" "$(field "agy-$AG" .last_reply)"
+has "agy: уведомление о конце хода" "Antigravity закончил ход (3м)" "$(tail -n 1 "$NOTES")"
+ag 30300 PreInvocation '"invocationNum":0'
+ag 30310 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":false'
+check "agy: фоновая работа держит ход" "working" "$(field "agy-$AG" .status)"
+ag 30400 PreInvocation
+ag 30410 Stop '"terminationReason":"USER_CANCELED"'
+check "agy: отмена — ход прерван" "done/ход прерван" "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
+ag 30500 PreInvocation
+ag 30510 Stop '"terminationReason":"ERROR","error":"generating and executing: transport error (HTTP 429): Individual quota reached. Resets in 4h.: RESOURCE_EXHAUSTED (code 429)"'
+check "agy: сбой с понятной причиной" "error/Individual quota reached. Resets in 4h." "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
+# The Antigravity app keeps its transcripts apart from the CLI: such a session has no pane.
+AGA="0c1d2e3f-0000-4000-8000-00000000a6f3"
+printf '{"conversationId":"%s","cwd":"%s","transcriptPath":"%s/.gemini/antigravity/brain/%s/transcript_full.jsonl","hookEventName":"PreInvocation","lastUserInput":"x"}' \
+  "$AGA" "$T/site-31" "$T" "$AGA" | env ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=5 "$DISP" hook agy
+check "agy в приложении Antigravity: место — приложение" "antigravity" "$(field "agy-$AGA" .where)"
+AH="$T/agy-conf/hooks.json"
+mkdir -p "$T/agy-conf"
+printf '{"lint":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"./lint.sh"}]}]}}\n' >"$AH"
+DISP_AGY_HOOKS="$AH" "$DISP" install agy >/dev/null
+check "install agy: свой блок рядом с чужим, без PreToolUse" "disp,lint/5/null" \
+  "$(jq -r '"\(keys | join(","))/\(.disp | length)/\(.disp.PreToolUse)"' "$AH")"
+has "install agy: команда всегда успешна и молчит" "hook agy >/dev/null 2>&1 || true" "$(jq -r '.disp.Stop[0].command' "$AH")"
+has "install antigravity = install agy: менять нечего" "изменений нет" "$(DISP_AGY_HOOKS="$AH" "$DISP" install antigravity)"
+
 echo
 echo "итого: ok=$pass fail=$fail"
 rm -rf "$T" "$VS"

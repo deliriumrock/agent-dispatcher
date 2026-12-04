@@ -2,8 +2,8 @@
 
 **English** · [Українська](README.uk.md) · [Русский](README.ru.md)
 
-`disp` is a session dispatcher for AI coding agents: Claude Code, Codex CLI and
-Gemini CLI. One table covers every open session: which one is working, which one
+`disp` is a session dispatcher for AI coding agents: Claude Code, Codex CLI,
+Gemini CLI and Antigravity CLI. One table covers every open session: which one is working, which one
 is waiting for you, and which one has finished and waits for you to review the
 result.
 
@@ -25,7 +25,7 @@ and exists on Linux only; on macOS such a session is simply shown as “quiet”
 
 ```sh
 make install          # ~/.local/bin/disp
-disp install claude   # hooks into the agent settings; same for codex and gemini
+disp install claude   # hooks into the agent settings; same for codex, gemini and agy
 disp doctor           # which agents already send events
 ```
 
@@ -83,6 +83,15 @@ Claude Code in Claude Desktop, `vscode` for the editor extensions. Such a sessio
 has no terminal pane, so the dispatcher can neither answer “yes” nor jump to it,
 and refuses both: answer in the app. Ordinary chats in these apps send no hooks
 and are not visible.
+
+Antigravity CLI (`agy`) has fewer hook events than the other agents. `disp install
+agy` writes a hook named `disp` into `~/.gemini/config/hooks.json`, and agy picks
+it up without a restart. The table shows when a turn starts and ends, and the
+end of a turn as interrupted or failed, with the reason. agy reports neither a
+permission prompt nor an Esc in the middle of a turn: a session that waits for your
+answer looks as if it is working, and an interrupted turn stays “working” until the
+next prompt. The hook does not subscribe to `PreToolUse`: agy blocks the tool when
+such a hook fails or prints anything.
 
 Agents that a session starts itself are listed under its row: Claude Code
 subagents (type and task description) and Codex child agents (name and task).

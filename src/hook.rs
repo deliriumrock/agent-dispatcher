@@ -2,6 +2,7 @@
 //!
 //! Хук никогда не мешает агенту: код возврата всегда 0, в stdout ничего не пишется
 //! (Gemini CLI ждёт там JSON и получает пустой объект), ошибки уходят в `hook.log`.
+//! Antigravity CLI gets nothing at all: it reads `{}` on `PreToolUse` as a refusal.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -14,6 +15,7 @@ use chrono::Local;
 use serde_json::{Map, Value};
 
 use crate::agents;
+use crate::antigravity;
 use crate::config::{self, Paths, Settings};
 use crate::detect;
 use crate::error::Result;
@@ -217,6 +219,7 @@ pub fn step(
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
+        antigravity::AGENT => "Antigravity",
         other => other,
     };
     let place = &ctx.place;
@@ -634,11 +637,23 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         dump_payload(store, &agent, parsed.as_ref());
     }
     let empty = Map::new();
-    let payload = parsed.as_ref().and_then(Value::as_object).unwrap_or(&empty);
+    let raw_payload = parsed.as_ref().and_then(Value::as_object).unwrap_or(&empty);
 
-    let event = match text_of(payload, &["hook_event_name"]) {
-        name if name.is_empty() => event_arg.to_string(),
-        name => name,
+    // Antigravity CLI names its events and fields its own way: they are translated into
+    // the shape of the other agents first.
+    let translated;
+    let (event, payload) = if agent == antigravity::AGENT {
+        let Some((event, payload)) = antigravity::translate(raw_payload) else {
+            return Ok(());
+        };
+        translated = payload;
+        (event, &translated)
+    } else {
+        let event = match text_of(raw_payload, &["hook_event_name"]) {
+            name if name.is_empty() => event_arg.to_string(),
+            name => name,
+        };
+        (event, raw_payload)
     };
     let Some(action) = Action::from_event(&event) else {
         return Ok(());
@@ -708,17 +723,22 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     };
 
     // Where the session runs. An app with a window of its own (Claude Desktop, the ChatGPT
-    // app, an editor extension) comes first: the session has no terminal pane, whatever
-    // pane the app was started from. Codex 0.169 runs hooks in its shared background
-    // process, whose environment is that of the pane it once started from, so the place
-    // of a Codex session is looked up by its interface process: at turn boundaries and
-    // while it is unknown. Hooks of a session in VS Code run in the extension's server.
+    // app, an editor extension, the Antigravity app) comes first: the session has no
+    // terminal pane, whatever pane the app was started from. Codex 0.169 runs hooks in its
+    // shared background process, whose environment is that of the pane it once started
+    // from, so the place of a Codex session is looked up by its interface process: at turn
+    // boundaries and while it is unknown. Hooks of a session in VS Code run in the
+    // extension's server.
     let codex_host = if agent == "codex" {
         detect::codex_host()
     } else {
         detect::CodexHost::Agent
     };
-    let place = match (detect::app_place(&agent), codex_host) {
+    let app = match agent.as_str() {
+        antigravity::AGENT => antigravity::app_place(&transcript),
+        _ => detect::app_place(&agent),
+    };
+    let place = match (app, codex_host) {
         (Some(app), _) => app.to_string(),
         (None, detect::CodexHost::Editor) => "vscode".to_string(),
         (None, detect::CodexHost::Daemon) => {
@@ -753,10 +773,10 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     };
 
     // Процесс агента запоминается, чтобы потом, если сессия замолчит, проверить, жив ли он.
-    let process = if agent == "claude" {
-        procs::claude_process(&sid)
-    } else {
-        None
+    let process = match agent.as_str() {
+        "claude" => procs::claude_process(&sid),
+        antigravity::AGENT => procs::agy_process(),
+        _ => None,
     };
     // Конец хода Claude Code: не ждёт ли он своих фоновых агентов.
     let waiting_agents = if agent == "claude" && action == Action::Stop {

@@ -14,17 +14,17 @@
 ## Как устроено
 
 ```
-Claude Code ─┐
-Codex CLI   ─┼─ хук ─> disp hook <агент> ─> один JSON-файл на сессию ─> disp watch (панель zellij)
-Gemini CLI  ─┘                                   │                  └─> уведомление (desktop, Telegram)
-                                                 └─> events.jsonl (журнал смен статуса)
+Claude Code     ─┐
+Codex CLI       ─┼─ хук ─> disp hook <агент> ─> один JSON-файл на сессию ─> disp watch (панель zellij)
+Gemini CLI      ─┤                                   │                  └─> уведомление (desktop, Telegram)
+Antigravity CLI ─┘                                   └─> events.jsonl (журнал смен статуса)
 ```
 
 - Единица учёта — **сессия**. У одного агента их может быть сколько угодно, над одной задачей могут работать сессии разных агентов.
 - **Задача** определяется автоматически: имя каталога git-репозитория (или worktree), в котором запущена сессия. Каталог запуска запоминается при первом событии сессии (поле `root`), и задача не меняется, когда агент уходит в подкаталог или во временный каталог. Claude Code передаёт каталог проекта хуку в `CLAUDE_PROJECT_DIR`; если переменной нет, он берётся из первой записи транскрипта. У остальных агентов это каталог первого события. В bash-версии 0.1.0 задача бралась из текущего каталога и плыла вслед за ним.
 
   Если агент запущен в общем каталоге (не внутри git-репозитория), а работает в одном из подкаталогов, задача — этот подкаталог (поле `project`). Его выдаёт файл, который агент только что записал: Claude Code и Gemini CLI передают путь в данных инструмента записи, Codex — в тексте правки `apply_patch`. Проект — каталог на пути от каталога запуска к файлу, в котором есть признак проекта: сначала ищется репозиторий (`.git`), затем манифест (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `Makefile` и подобные); из нескольких берётся ближайший к каталогу запуска, так что вложенный пакет отдельным проектом не становится. Если признаков нет, проектом считается ближайший к файлу каталог, не считая служебных (`src`, `tests`, `docs` и подобных); такая догадка не перебивает уже известный проект, пока агент пишет внутри него. Пока агент ничего не записал, подсказкой служит его текущий каталог, если он внутри каталога запуска. Файлы вне каталога запуска (временные каталоги, настройки в домашнем каталоге) и файлы прямо в нём задачу не меняют; чтение и команды оболочки — тоже. Агент, запущенный внутри репозитория, остаётся одной задачей — этим репозиторием. Отсюда правило: одна задача — один worktree — одно имя (каталог, ветка, таб zellij, окно VSCode). Имя можно задать и вручную: `DISP_TASK=nbx-142 claude`.
-- **Where** — the zellij session and pane number (`zellij:dev#3`); for an agent inside an app with a window of its own, that app: `vscode` (the editor extensions), `claude-desktop` (Claude Code in Claude Desktop), `chatgpt` (Codex in the ChatGPT desktop app); otherwise the terminal name. The pane number is the one in `zellij action ... --pane-id terminal_3`.
+- **Where** — the zellij session and pane number (`zellij:dev#3`); for an agent inside an app with a window of its own, that app: `vscode` (the editor extensions), `claude-desktop` (Claude Code in Claude Desktop), `chatgpt` (Codex in the ChatGPT desktop app), `antigravity` (an agent of the Antigravity app or its editor); otherwise the terminal name. The pane number is the one in `zellij action ... --pane-id terminal_3`.
 - **Что** — краткое название, которое агент сам дал сессии. У Claude Code оно берётся из транскрипта (запись `ai-title`, после `/rename` — `custom-title`), у Codex — из его списка сессий `~/.codex/session_index.jsonl`, а если там названия нет — из заголовка панели zellij (он ставит туда «тема | проект»). Пока названия нет, показывается начало первого промпта. Название, заданное через `disp name`, агент не перетирает.
 - Скрипт один, `disp`, на bash + jq. Он же принимает события от хуков и рисует таблицу.
 
@@ -118,6 +118,14 @@ disp install codex    # создаёт ~/.codex/hooks.json или дополня
 ```bash
 disp install gemini   # создаёт ~/.gemini/settings.json или дополняет существующий
 ```
+
+### 4a. Hooks of Antigravity CLI (optional)
+
+```bash
+disp install agy      # creates ~/.gemini/config/hooks.json or adds to it; `antigravity` works too
+```
+
+agy keeps named hooks side by side; disp owns the one named `disp` and rewrites it whole, hooks under other names stay. The hook covers five events (`SessionStart`, `PreInvocation`, `PostInvocation`, `PostToolUse`, `Stop`) with the command `<disp> hook agy >/dev/null 2>&1 || true`. `PreToolUse` is left out: agy blocks the tool when a hook of that event fails or prints anything. agy picks up the file without a restart.
 
 ### 5. Панель и уведомления
 
@@ -226,7 +234,7 @@ disp unlabel         снять эти подписи со всех панеле
 
 - полный цикл Claude Code, Codex и Gemini CLI на событиях, собранных по документации;
 - несколько одновременных сессий одного агента и двух агентов над одной задачей;
-- хук не мешает агенту: всегда код 0, ничего не пишет в stdout для Claude и Codex, отдаёт `{}` для Gemini. Проверено на пустом вводе, битом JSON, событии на 400 КБ, отсутствии jq, недоступном каталоге, испорченном файле состояния;
+- хук не мешает агенту: всегда код 0, ничего не пишет в stdout для Claude, Codex и Antigravity CLI, отдаёт `{}` для Gemini. Проверено на пустом вводе, битом JSON, событии на 400 КБ, отсутствии jq, недоступном каталоге, испорченном файле состояния;
 - 30 одновременных событий одной сессии ничего не теряют;
 - файл настроек не исполняется как shell; файлы состояния не создаются вне своего каталога;
 - `disp install` keeps foreign hooks and all other keys, duplicates nothing on a second run, repairs the path in a hook of an earlier install where it stands, leaves foreign commands that merely look like a disp hook alone, writes through a symbolic link, keeps earlier copies of the settings and does not touch a broken settings file.
@@ -238,6 +246,7 @@ disp unlabel         снять эти подписи со всех панеле
 - **Claude Code: события вне короткого цикла.** Живой прогон (2.1.325, режим `-p`) подтвердил SessionStart, UserPromptSubmit, PostToolUse, Stop и SessionEnd с ожидаемыми полями (`last_assistant_message`, `background_tasks`, `reason`). PermissionRequest, Notification, TaskCreated, TaskCompleted, SubagentStart, SubagentStop и StopFailure есть в схеме настроек этой версии, но вживую ещё не приходили.
 - **Codex: события вне короткого цикла.** Имена событий сверены с бинарником codex-cli 0.168.0 и со страницей документации (официальный адрес перенаправляет на learn.chatgpt.com/docs/hooks); отсюда появились Interrupt и SessionEnd с таймаутом 3 с. Живой прогон (`codex exec`, после подтверждения доверия в `/hooks`) подтвердил SessionStart, UserPromptSubmit, PostToolUse, Stop и SessionEnd с ожидаемыми полями. PermissionRequest, SubagentStart, SubagentStop и Interrupt вживую ещё не приходили.
 - **Расширения VSCode.** Расширения Claude Code и Codex должны читать те же настройки и вызывать те же хуки, но я этого не проверял.
+- **Antigravity CLI.** The events and their fields were seen live with agy 1.5.24, in print mode and interactively, through a project hooks file (`.agents/hooks.json`). The global file `~/.gemini/config/hooks.json` that `disp install agy` writes has not been seen firing yet, nor has a subagent (`rootConversationId` different from `conversationId`), nor `Stop` with `fullyIdle` false or `USER_CANCELED`. That the Antigravity app and its editor keep transcripts under `antigravity/` and `antigravity-ide/` comes from the documentation bundled with agy.
 - **Desktop apps.** That Codex in the ChatGPT desktop app runs the hooks of `~/.codex` follows from its server's environment (no `CODEX_HOME`, so the default home) and from the Codex source; no live session of the app has been seen by the dispatcher yet. Whether the Code tab of Claude Desktop runs the hooks of `~/.claude/settings.json` has not been checked.
 - Уведомления через `notify-send` и Telegram: в тестах проверен только общий механизм (через `DISP_NOTIFY_CMD`).
 
@@ -249,6 +258,7 @@ disp unlabel         снять эти подписи со всех панеле
 - **Конец сессии Codex** приходит событием SessionEnd только при штатном закрытии (или через 30 минут простоя без клиента). Убитую сессию Codex в zellij проверка процессов через 30 минут покажет как ПРЕРВАНА: окна Codex в её каталоге больше нет. В VS Code окна нет и у живой сессии, там строка останется «молчит», её снимает `disp ok -f`.
 - **Прерывание по Esc.** В Codex приходит событие Interrupt: строка становится ГОТОВО с пометкой «ход прерван» и ждёт приёмки. В Claude Code события остановки нет: строка останется «работает»; обычно её чинит уведомление о простое, а если его не было, через 30 минут проверка процессов покажет «завис».
 - **Проверка процессов молчащей сессии** (с 0.8.004) отличает долгую команду от зависшего или закрытого агента, но видит только Claude Code и Codex. Процесс Claude Code запоминает хук; у записей, сделанных до 0.8.004, его нет, и они «молчат», пока не придёт следующее событие. Gemini всегда «молчит». Порог молчания меняется через `DISP_STALE_MIN`.
+- **Antigravity CLI** (since 0.8.034) reports neither a permission prompt nor an Esc in the middle of a turn nor the end of the session. A session that waits for your answer looks as if it is working, an interrupted turn stays "working" until the next prompt, and `disp yes` has nothing to answer. The process check knows only whether agy is still alive: a silent session whose agy is gone shows as closed.
 - **Агенты в контейнерах** (с 0.8.013) видны без хуков, но грубее: у Codex нет «ждёт разрешения», подзадач и субагентов не видно ни у кого. Контейнеры на другой машине (Codespaces, удалённый Docker) не видны. Агента под другим пользователем без доступа к `docker`/`podman` не видно.
 - **Работа вне агентов не видна**: ручные задачи, CI, рендеры. Для них нужен реестр задач (Backlog.md), это отдельный слой.
 
@@ -293,6 +303,16 @@ disp unlabel         снять эти подписи со всех панеле
 **Claude в фоне — «завис» и пустая сессия, сборки 0.8.019, 0.8.020 и 0.8.022.** Сессию Claude Code отправили в фон, и в списке остались две лишние строки. Прежняя сессия висела «? завис»: Claude Code продолжает разговор в новой фоновой сессии, а прежняя не присылает ни Stop, ни SessionEnd. Он только дописывает в её транскрипт последнюю запись `{"type":"continued-in","continuedInSessionId":"<новая>"}`; процесс в панели при этом жив и показывает уже фоновую сессию. Рядом появлялась пустая сессия «○ простой» с задачей по каталогу запуска: это запасной процесс `claude bg-spare --bg-spare <сокет>`, который Claude Code держит наготове. Он сообщает SessionStart сразу при запуске, а работу может так и не получить. Теперь хук запоминает транскрипт сессии (поле `transcript`), а каждая сверка (`observe::sync`: значок, `disp watch` и окно раз в 2 с, `disp ls` перед выводом) смотрит концы транскриптов открытых сессий Claude Code (`src/handover.rs`). Сессия, транскрипт которой кончается записью `continued-in`, закрывается и убирается из списка (причина `continued`), работа видна в строке новой. Если после этой записи в прежней сессии снова есть ход (`user` или `assistant`), она не трогается. Транскрипт, не изменившийся с прошлой сверки, не перечитывается. В 0.8.019 это проверял хук на первом событии новой сессии; ревью показало, что запись может появиться позже этого события, и тогда прежняя строка оставалась. Второе ревью нашло гонку: сверка читала транскрипт до блокировки, и если за это время сессия получила новый ход, её всё равно закрывали. В 0.8.022 под блокировкой запись сессии сверяется с той, что видела сверка, а конец транскрипта читается заново. SessionStart от запасного процесса пропускается (`under_claude_spare`): строка фоновой сессии появляется с её первым настоящим событием, а запасной процесс без работы в список не попадает. Раздел 15 приёмочного набора проверяет оба случая, запись о передаче в нём появляется после первого события фоновой сессии; на сборке 0.8.019 две его проверки падают.
 
 **Ход ждёт фоновую работу: «◐ в фоне», сборки 0.8.026 и 0.8.027.** В панели 4 Claude Code запустил проверки supremus фоновой командой, ответил «идёт полный прогон…; после него закоммичу» и закончил ответ. Диспетчер показал «✓ ГОТОВО · ф1» и прислал уведомление о конце хода, хотя через четыре минуты, когда команда доработала, Claude Code сам продолжил ход. На конце хода Claude Code передаёт хуку `background_tasks` — всю идущую фоновую работу сессии (`id`, `type`: `shell`, `subagent`, `monitor`, `workflow`…, `status`, `description`, у команд `command`); по описанию в его схеме поле для того и есть, чтобы отличать «сессия закончила» от «сессия ждёт фоновую работу, которая её разбудит». Теперь задачи с типом, кроме агентов (агентов по-прежнему решают их файлы, `agents::waiting_for`), держат ход: сессия остаётся «работает» с отметкой `awaiting`, поле `held` — сколько задач её держит, в «ЧТО» — описание первой. Такой ход — и ход, ждущий фоновых агентов, — показывается новым видом «◐ в фоне» (`View::Background`, синий): в `disp`, панели, окне, меню значка; в сводке он считается среди работающих. По процессам видно и саму команду: «команда 4м: make test»; если процесса агента нет — «ПРЕРВАНА». Продолжение приходит как `UserPromptSubmit` с текстом `<task-notification>…` (`origin: system`): оно продолжает тот же ход — время хода и уведомление считаются от запроса человека — и не подменяет его последний запрос. Без этого итоговое уведомление терялось: доработка шла 53 секунды, меньше порога. Напоминание `idle_prompt`, которое Claude Code шлёт, пока ждёт ввода, ход в фоне не завершает. Фоновая команда, которая сама не кончится (сервер), держит ход не дольше порога молчания (`DISP_STALE_MIN`): потом сверка завершает ход — «готово» и уведомление «в фоне: N». Задачи без типа и число вместо списка (старый вид поля) ход не держат. Раздел 17 приёмочного набора проверяет команду от конца ответа до уведомления за весь ход и сервер; на 0.8.025 падают 10 его проверок. Ревью 0.8.026 нашло, что начало хода сохранялось, только если уведомление о задаче застало ожидание: первое уведомление ожидание снимает, и второе — фоновых задач было две — или уведомление о старой задаче посреди нового запроса человека начинало ход заново, так что итоговое уведомление снова терялось. В 0.8.027 запрос не от человека посреди идущего хода (работает или ждёт) ход продолжает, а без идущего хода начинает новый. Раздел 17 проверяет второе уведомление; на 0.8.026 падают две проверки.
+
+**Antigravity CLI, build 0.8.034.** A session of Antigravity CLI (`agy` 1.5.24) ran in pane 1, and the dispatcher did not show it: disp had no hooks for that agent. agy runs the commands of `~/.gemini/config/hooks.json` (and of `.agents/hooks.json` in a project) at six points: `SessionStart`, `PreInvocation` and `PostInvocation` around each model call, `PreToolUse` and `PostToolUse` around each tool, and `Stop`; its validator rejects every other name. The payload is camelCase. Live runs in a scratch project, in print mode and interactively in a background zellij session, showed:
+
+- `invocationNum` starts at 0 with every user turn, so the first `PreInvocation` of a turn is its start and `lastUserInput` its prompt. `SessionStart` comes once per conversation, right before the first `PreInvocation`; a resumed conversation does not repeat it.
+- `Stop` carries `terminationReason` (`NO_TOOL_CALL`; `ERROR` with the text in `error`, seen when a quota ran out; `USER_CANCELED` per the documentation) and `fullyIdle`. The answer is not in the payload but in the transcript named by `transcriptPath`: the `PLANNER_RESPONSE` steps after the last `USER_INPUT`.
+- A permission prompt sends nothing: the last event is `PreToolUse`, the next one `PostToolUse` after the answer. Enter picks the default "Yes, run command". An Esc on the prompt or in the middle of a turn sends no event at all, and neither does the end of the session.
+- A `PreToolUse` hook that prints `{}` or fails (exit 127, program not found) blocks the tool. A hook that prints nothing and exits 0 does not, and `|| true` after a failing command is enough. An edited hooks file takes effect on the next turn of a running session.
+- The hook runs as `sh -c` under the `agy` process and inherits its environment, zellij pane included.
+
+`disp hook agy` now takes these events: `src/antigravity.rs` turns them into the shape of the other agents. The first model call of a turn starts it, every other event is work, and `Stop` ends it as done, interrupted or failed; with `fullyIdle` false the turn is held like a Claude Code turn that waits for background work. A failure shows the sentence of the error (`Individual quota reached. …`), not the chain of Go wrappers around it. Events of a subagent belong to the root session as the work of a child and do not end its turn. A transcript outside `antigravity-cli/` puts the session in the Antigravity app (`antigravity`) rather than in the pane the app came from. The hook records the `agy` process above its shell, so a silent session whose agy is gone shows as closed. `disp install agy` writes the named hook described in the install section; `disp doctor` lists agy. Acceptance section 18 (16 checks) and unit tests cover the translation, the process lookup and the install.
 
 **Agents inside desktop apps, build 0.8.033.** The question was whether the dispatcher can see sessions in Claude Desktop and in the ChatGPT desktop app. An ordinary chat in either app runs on the server and sends no hooks, so it stays out of sight. An agent inside them does run hooks. The ChatGPT app (`/usr/lib/chatgpt`, 26.1120) starts its own `codex app-server` with the default home, so it reads `~/.codex/hooks.json`, and Codex runs hooks with the server's whole environment, apart from a few credential variables (`std::env::vars_os` in `codex-rs/hooks/src/registry.rs`, `is_non_inheritable_env_var` in `codex-rs/protocol/src/shell_environment.rs`). That environment carries `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Codex Desktop`; the VS Code extension sets `codex_vscode` there. Claude Desktop (6.28899) starts Claude Code with `CLAUDE_CODE_ENTRYPOINT=claude-desktop` (`claude-desktop-3p` with a third-party provider, `local-agent` in Cowork), and the VS Code extension with `claude-vscode`. Such a session used to get its place from the terminal variables, and the ChatGPT app's server passed for the shared background process of Codex CLI, whose place is looked up by a Codex window in the same directory. Either way, a session inside an app started from a zellij pane, or with a Codex window open in the same directory, got a pane that runs something else, and `disp yes` would have pressed Enter there. Now `detect::app_place` names the app by these variables before anything else: `chatgpt`, `claude-desktop` or `vscode`. Such a place has no pane, so "yes" and the jump are refused with "this session is not in zellij", as for VS Code before. The tray menu still shows "yes" for such a session and the window shows both buttons (the review of PR #30 noted it); pressing them only brings that message. The process check for a silent Codex session works as before: it finds commands by `CODEX_THREAD_ID`. Unit tests cover the variables of both agents; section 2 of the acceptance suite replays a hook of each app with a zellij pane in its environment and checks that `disp yes` refuses. Build 0.8.032 fails five of these six checks.
 
@@ -1856,6 +1876,57 @@ settle
 check "порог молчания прошёл: ход окончен сверкой" "done" "$(field "claude-$CB3" .status)"
 has "уведомление говорит, что в фоне осталось" "в фоне: 1" "$(tail -n 1 "$NOTES")"
 check "уведомление одно" "$((before + 1))" "$(wc -l <"$NOTES")"
+
+echo "== 18. Antigravity CLI: свои имена событий, stdout пуст"
+# agy sends camelCase fields; a model call with invocationNum 0 starts the turn.
+AG="0c1d2e3f-0000-4000-8000-00000000a6f1"
+AGT="$T/agy/brain/$AG/transcript_full.jsonl"
+mkdir -p "$(dirname "$AGT")"
+printf '%s\n' '{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>Почини импорт</USER_REQUEST>"}' \
+  '{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command"}]}' \
+  '{"step_index":2,"type":"PLANNER_RESPONSE","content":"Импорт починен"}' >"$AGT"
+ag() { # ag <now> <event> [поля…] — событие сессии $AG в панели main#5
+  DISP_NOW="$1" ev agy "{\"conversationId\":\"${AGC:-$AG}\",\"rootConversationId\":\"$AG\",\"cwd\":\"$T/site-31\",\"transcriptPath\":\"$AGT\",\"hookEventName\":\"$2\",\"lastUserInput\":\"Почини импорт\"${3:+,$3}}" ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=5
+}
+out="$(ag 30000 SessionStart)"
+check "agy SessionStart: stdout пуст" "" "$out"
+check "agy SessionStart: idle в своей панели" "idle/zellij:main#5" "$(field "agy-$AG" '"\(.status)/\(.where)"')"
+out="$(ag 30001 PreInvocation '"invocationNum":0')"
+check "agy: первый вызов модели начинает ход" "working/30001" "$(field "agy-$AG" '"\(.status)/\(.turn_started)"')"
+check "agy: промпт из lastUserInput" "Почини импорт" "$(field "agy-$AG" .last_prompt)"
+ag 30005 PreInvocation '"invocationNum":1'
+ag 30006 PostToolUse '"toolCall":{"name":"run_command"}'
+check "agy: следующий вызов модели — тот же ход" "working/30001" "$(field "agy-$AG" '"\(.status)/\(.turn_started)"')"
+# A subagent is a conversation of its own under the root one: its turn end is not the session's.
+AGC="0c1d2e3f-0000-4000-8000-00000000a6f2" ag 30007 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+check "agy: конец хода субагента не кончает ход сессии" "working" "$(field "agy-$AG" .status)"
+out="$(ag 30200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true')"
+settle
+check "agy Stop: done, stdout пуст" "done/" "$(field "agy-$AG" .status)/$out"
+check "agy: ответ из транскрипта" "Импорт починен" "$(field "agy-$AG" .last_reply)"
+has "agy: уведомление о конце хода" "Antigravity закончил ход (3м)" "$(tail -n 1 "$NOTES")"
+ag 30300 PreInvocation '"invocationNum":0'
+ag 30310 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":false'
+check "agy: фоновая работа держит ход" "working" "$(field "agy-$AG" .status)"
+ag 30400 PreInvocation
+ag 30410 Stop '"terminationReason":"USER_CANCELED"'
+check "agy: отмена — ход прерван" "done/ход прерван" "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
+ag 30500 PreInvocation
+ag 30510 Stop '"terminationReason":"ERROR","error":"generating and executing: transport error (HTTP 429): Individual quota reached. Resets in 4h.: RESOURCE_EXHAUSTED (code 429)"'
+check "agy: сбой с понятной причиной" "error/Individual quota reached. Resets in 4h." "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
+# The Antigravity app keeps its transcripts apart from the CLI: such a session has no pane.
+AGA="0c1d2e3f-0000-4000-8000-00000000a6f3"
+printf '{"conversationId":"%s","cwd":"%s","transcriptPath":"%s/.gemini/antigravity/brain/%s/transcript_full.jsonl","hookEventName":"PreInvocation","lastUserInput":"x"}' \
+  "$AGA" "$T/site-31" "$T" "$AGA" | env ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=5 "$DISP" hook agy
+check "agy в приложении Antigravity: место — приложение" "antigravity" "$(field "agy-$AGA" .where)"
+AH="$T/agy-conf/hooks.json"
+mkdir -p "$T/agy-conf"
+printf '{"lint":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"./lint.sh"}]}]}}\n' >"$AH"
+DISP_AGY_HOOKS="$AH" "$DISP" install agy >/dev/null
+check "install agy: свой блок рядом с чужим, без PreToolUse" "disp,lint/5/null" \
+  "$(jq -r '"\(keys | join(","))/\(.disp | length)/\(.disp.PreToolUse)"' "$AH")"
+has "install agy: команда всегда успешна и молчит" "hook agy >/dev/null 2>&1 || true" "$(jq -r '.disp.Stop[0].command' "$AH")"
+has "install antigravity = install agy: менять нечего" "изменений нет" "$(DISP_AGY_HOOKS="$AH" "$DISP" install antigravity)"
 
 echo
 echo "итого: ok=$pass fail=$fail"

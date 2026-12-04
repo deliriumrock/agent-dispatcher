@@ -1,4 +1,4 @@
-//! disp — диспетчер сессий AI-агентов (Claude Code, Codex CLI, Gemini CLI).
+//! disp — диспетчер сессий AI-агентов (Claude Code, Codex CLI, Gemini CLI, Antigravity CLI).
 //!
 //! Хуки агентов вызывают `disp hook <агент>`; программа ведёт по одному JSON-файлу
 //! на сессию и показывает общую таблицу: что работает, что ждёт человека, что закончено
@@ -11,6 +11,7 @@
 //! программа `disp` и графическая оболочка `disp-gui`.
 
 pub mod agents;
+pub mod antigravity;
 pub mod board;
 pub mod cli;
 pub mod config;
