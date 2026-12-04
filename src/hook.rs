@@ -170,7 +170,9 @@ pub fn step(
     if !ctx.transcript.is_empty() {
         s.transcript = Some(ctx.transcript.clone());
     }
-    if ctx.process.is_some() {
+    // An event of agy whose hook did not find its agy drops the recorded one: an agy that
+    // has exited since must not close the session this event shows to be alive.
+    if ctx.process.is_some() || ctx.agent == antigravity::AGENT {
         s.process = ctx.process;
     }
     if s.started == 0 {
@@ -269,8 +271,9 @@ pub fn step(
             }
         }
         Action::Tool => {
-            // Инструмент фонового субагента не оживляет законченный ход — ни готовый, ни
-            // оборвавшийся сбоем: его причина остаётся видна, пока не продолжит сама сессия.
+            // A tool of a background child agent does not revive an ended turn, neither a
+            // finished one nor a failed one: the failure stays in sight until the session
+            // itself goes on.
             let own_tool = thread.is_empty();
             // A tool ran, so the thread that ran it got its answer. Another thread may
             // still be waiting for one.
@@ -643,15 +646,15 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     // Antigravity CLI names its events and fields its own way: they are translated into
     // the shape of the other agents first.
     let translated;
-    let mut agy_app = None;
-    let mut agy_child = false;
+    let mut agy_event = None;
     let (event, payload) = if agent == antigravity::AGENT {
         let Some(agy) = antigravity::translate(raw_payload) else {
             return Ok(());
         };
-        (agy_app, agy_child) = (agy.app, agy.child);
-        translated = agy.payload;
-        (agy.name, &translated)
+        translated = agy.payload.clone();
+        let name = agy.name.clone();
+        agy_event = Some(agy);
+        (name, &translated)
     } else {
         let event = match text_of(raw_payload, &["hook_event_name"]) {
             name if name.is_empty() => event_arg.to_string(),
@@ -738,8 +741,9 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     } else {
         detect::CodexHost::Agent
     };
+    let agy_child = agy_event.as_ref().is_some_and(|agy| agy.child);
     let app = match agent.as_str() {
-        antigravity::AGENT => agy_app,
+        antigravity::AGENT => agy_event.as_ref().and_then(|agy| agy.app),
         _ => detect::app_place(&agent),
     };
     let stored_place = before
@@ -813,7 +817,10 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
 
     let lock = store.lock();
     let old = store::read_session(&file);
-    let outcome = step(old.as_ref(), payload, action, &ctx);
+    let mut outcome = step(old.as_ref(), payload, action, &ctx);
+    if let Some(agy) = &agy_event {
+        antigravity::note_agents(&mut outcome.state, agy, ctx.now);
+    }
     store::write_session(&file, &outcome.state)?;
     if let Some(event) = &outcome.event {
         store.append_event(event)?;
@@ -994,6 +1001,32 @@ mod tests {
             agent: "codex".to_string(),
             ..ctx(now)
         }
+    }
+
+    #[test]
+    fn agy_event_without_its_process_drops_the_recorded_one() {
+        let gone = Some(crate::model::AgentProcess { pid: 5, start: 7 });
+        let session = |agent: &str| Session {
+            agent: agent.to_string(),
+            status: Status::Working,
+            process: gone,
+            ..Session::default()
+        };
+        let agy = Context {
+            agent: antigravity::AGENT.to_string(),
+            ..ctx(100)
+        };
+        let tool = |old: &Session, ctx: &Context| {
+            step(Some(old), &Map::new(), Action::Tool, ctx)
+                .state
+                .process
+        };
+        assert_eq!(tool(&session(antigravity::AGENT), &agy), None);
+        let claude = Context {
+            agent: "claude".to_string(),
+            ..ctx(100)
+        };
+        assert_eq!(tool(&session("claude"), &claude), gone);
     }
 
     fn newton() -> Value {

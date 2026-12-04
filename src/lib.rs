@@ -1,14 +1,15 @@
-//! disp — диспетчер сессий AI-агентов (Claude Code, Codex CLI, Gemini CLI, Antigravity CLI).
+//! disp: a dispatcher of AI agent sessions (Claude Code, Codex CLI, Gemini CLI, Antigravity CLI).
 //!
-//! Хуки агентов вызывают `disp hook <агент>`; программа ведёт по одному JSON-файлу
-//! на сессию и показывает общую таблицу: что работает, что ждёт человека, что закончено
-//! и ещё не принято. Формат файлов и команды те же, что у прежней bash-версии.
+//! The hooks of the agents call `disp hook <agent>`. The program keeps one JSON file per
+//! session and shows one table of them: what is working, what waits for a person, what
+//! has finished and is not accepted yet. The files and commands are those of the former
+//! bash version.
 //!
-//! Состояние: `${XDG_STATE_HOME:-~/.local/state}/disp/`.
-//! Настройки: `${XDG_CONFIG_HOME:-~/.config}/disp/env` (строки `КЛЮЧ=значение`).
+//! State: `${XDG_STATE_HOME:-~/.local/state}/disp/`.
+//! Settings: `${XDG_CONFIG_HOME:-~/.config}/disp/env` (lines `KEY=value`).
 //!
-//! Этот крейт — ядро диспетчера: хук, хранилище, доска и текстовая панель. Им пользуются
-//! программа `disp` и графическая оболочка `disp-gui`.
+//! This crate is the core of the dispatcher: the hook, the store, the board and the text
+//! panel. The `disp` program and the `disp-gui` graphical shell use it.
 
 pub mod agents;
 pub mod antigravity;

@@ -610,7 +610,7 @@ mkdir -p "$(dirname "$AGT")"
 printf '%s\n' '{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>Почини импорт</USER_REQUEST>"}' \
   '{"step_index":1,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command"}]}' \
   '{"step_index":2,"type":"PLANNER_RESPONSE","content":"Импорт починен"}' >"$AGT"
-ag() { # ag <now> <event> [поля…] — событие сессии $AG в панели main#5
+ag() { # ag <now> <event> [fields…]: an event of session $AG in pane main#5
   DISP_NOW="$1" ev agy "{\"conversationId\":\"${AGC:-$AG}\",\"rootConversationId\":\"$AG\",\"cwd\":\"$T/site-31\",\"transcriptPath\":\"$AGT\",\"hookEventName\":\"$2\",\"lastUserInput\":\"Почини импорт\"${3:+,$3}}" ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=5
 }
 out="$(ag 30000 SessionStart)"
@@ -623,8 +623,12 @@ ag 30005 PreInvocation '"invocationNum":1'
 ag 30006 PostToolUse '"toolCall":{"name":"run_command"}'
 check "agy: следующий вызов модели — тот же ход" "working/30001" "$(field "agy-$AG" '"\(.status)/\(.turn_started)"')"
 # A subagent is a conversation of its own under the root one: its turn end is not the session's.
+AGC="0c1d2e3f-0000-4000-8000-00000000a6f2" ag 30006 PostToolUse '"toolCall":{"name":"view_file"}'
+check "agy: субагент виден под строкой сессии" "1/Почини импорт" \
+  "$(field "agy-$AG" '"\([.agents[] | select(.running)] | length)/\(.agents[0].what)"')"
 AGC="0c1d2e3f-0000-4000-8000-00000000a6f2" ag 30007 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
-check "agy: конец хода субагента не кончает ход сессии" "working" "$(field "agy-$AG" .status)"
+check "agy: конец хода субагента не кончает ход сессии" "working/0" \
+  "$(field "agy-$AG" '"\(.status)/\([.agents[] | select(.running)] | length)"')"
 out="$(ag 30200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true')"
 settle
 check "agy Stop: done, stdout пуст" "done/" "$(field "agy-$AG" .status)/$out"
@@ -662,24 +666,71 @@ check "agy в приложении Antigravity: место — приложен�
 printf '{"conversationId":"k1","rootConversationId":"%s","cwd":"%s","hookEventName":"PostToolUse"}' \
   "$AGA" "$T/site-31" | env ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=5 "$DISP" hook agy
 check "agy: событие субагента не уводит сессию в панель" "antigravity" "$(field "agy-$AGA" .where)"
-# agy sends no end of the session: the sweep closes it once the agy process is gone.
+# agy sends no end of the session: once the agy process is gone, the session is closed.
+# A script named agy stands in for it: it runs the hook and, while $AGY_HOLD exists, stays.
 AGP="0c1d2e3f-0000-4000-8000-00000000a6f4"
 mkdir -p "$T/agy-bin"
-printf '#!/bin/sh\n"%s" hook agy\nexit 0\n' "$(readlink -f "$DISP")" >"$T/agy-bin/agy"
+printf '#!/bin/sh\n"%s" hook agy\nwhile [ -n "${AGY_HOLD:-}" ] && [ -e "$AGY_HOLD" ]; do sleep 0.1; done\nexit 0\n' \
+  "$(readlink -f "$DISP")" >"$T/agy-bin/agy"
 chmod +x "$T/agy-bin/agy"
-agp() { # agp <now> <event> [поля…] — событие сессии $AGP от процесса по имени agy
+agp() { # agp <session> <now> <event> [fields…]: an event sent by a process named agy
   printf '{"conversationId":"%s","cwd":"%s","hookEventName":"%s","lastUserInput":"Собери релиз"%s}' \
-    "$AGP" "$T/site-31" "$2" "${3:+,$3}" | env DISP_NOW="$1" ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=6 "$T/agy-bin/agy"
+    "$1" "$T/site-31" "$3" "${4:+,$4}" |
+    env DISP_NOW="$2" AGY_HOLD="${AGY_HOLD:-}" ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID="${AGY_PANE:-6}" "$T/agy-bin/agy"
 }
-agp 31000 PreInvocation
-agp 31010 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
-check "agy: хук запомнил процесс agy" "true" "$(field "agy-$AGP" '.process.pid > 0')"
-"$DISP" ls >/dev/null
-settle
-check "agy: процесса agy нет — сессия закрыта, ход по-прежнему готов" "true/done/process_gone" \
-  "$(field "agy-$AGP" '"\(.ended)/\(.status)/\(.end_reason)"')"
-"$DISP" ok --ended >/dev/null
-check "agy: закрытую сессию убирает ok --ended" "true" "$(field "agy-$AGP" .accepted)"
+agp "$AGP" 31000 PreInvocation
+agp "$AGP" 31010 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+if [ -r /proc/self/stat ]; then
+  check "agy: хук запомнил процесс agy" "true" "$(field "agy-$AGP" '.process.pid > 0')"
+  # No panel has swept since the exit: ok --ended closes the session itself.
+  "$DISP" ok --ended >/dev/null
+  check "agy: ok --ended сам закрывает вышедшую сессию и убирает её" "true/true/done/process_gone" \
+    "$(field "agy-$AGP" '"\(.ended)/\(.accepted)/\(.status)/\(.end_reason)"')"
+  # A result accepted while agy still runs: the session is closed after the exit all the same.
+  AGQ="0c1d2e3f-0000-4000-8000-00000000a6f5"
+  touch "$T/agy-hold"
+  AGY_HOLD="$T/agy-hold" agp "$AGQ" 31100 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true' &
+  hold=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGQ" .status)" = done ] && break; sleep 0.1; done
+  "$DISP" ok "$AGQ" >/dev/null
+  check "agy: принята, пока agy работает, — не закрыта" "true/false" "$(field "agy-$AGQ" '"\(.accepted)/\(.ended)"')"
+  rm -f "$T/agy-hold"
+  wait "$hold"
+  "$DISP" ls -a >/dev/null
+  check "agy: после выхода принятая сессия закрыта и остаётся принятой" "true/true/process_gone" \
+    "$(field "agy-$AGQ" '"\(.accepted)/\(.ended)/\(.end_reason)"')"
+  # A session found closed late leaves the label of a pane that another session has taken
+  # since. Pane 9: agy exited, and a new agy session runs there; pane 10 is free.
+  mkdir -p "$T/labelzj"
+  cat >"$T/labelzj/zellij" <<EOF
+#!/bin/sh
+echo "\$*" >>"$T/labelzj/calls"
+case "\$*" in *list-panes*) printf '[{"id":9,"title":"#9 Собери релиз"},{"id":10,"title":"#10 Собери релиз"}]\n' ;; esac
+EOF
+  chmod +x "$T/labelzj/zellij"
+  AGR="0c1d2e3f-0000-4000-8000-00000000a6f6" AGS="0c1d2e3f-0000-4000-8000-00000000a6f7"
+  AGU="0c1d2e3f-0000-4000-8000-00000000a6f8"
+  AGY_PANE=9 agp "$AGR" 31200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  touch "$T/agy-hold"
+  AGY_PANE=9 AGY_HOLD="$T/agy-hold" agp "$AGS" 31210 PreInvocation &
+  hold=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGS" .status)" = working ] && break; sleep 0.1; done
+  AGY_PANE=10 agp "$AGU" 31220 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  DISP_PANE_LABEL=1 PATH="$T/labelzj:$PATH" "$DISP" ls >/dev/null
+  settle
+  undone() { grep -c "undo-rename-pane -p terminal_$1\$" "$T/labelzj/calls" 2>/dev/null || true; }
+  check "agy: закрыта, но в её панели уже другая сессия — подпись не снята" "true/0" \
+    "$(field "agy-$AGR" .ended)/$(undone 9)"
+  check "agy: закрыта, панель свободна — подпись снята" "true/1" "$(field "agy-$AGU" .ended)/$(undone 10)"
+  check "agy: живая сессия в той же панели не закрыта" "false" "$(field "agy-$AGS" .ended)"
+  rm -f "$T/agy-hold"
+  wait "$hold"
+else
+  # Without /proc (macOS) the process is not known, and the session stays open.
+  check "agy: без /proc процесс не запоминается" "null" "$(field "agy-$AGP" .process)"
+  "$DISP" ok --ended >/dev/null
+  check "agy: без /proc сессия не закрывается сама" "false/false" "$(field "agy-$AGP" '"\(.ended)/\(.accepted)"')"
+fi
 AH="$T/agy-conf/hooks.json"
 mkdir -p "$T/agy-conf"
 printf '{"lint":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"./lint.sh"}]}]}}\n' >"$AH"

@@ -14,6 +14,7 @@ use chrono::{DateTime, Local};
 use serde_json::Value;
 
 use crate::VERSION;
+use crate::agents;
 use crate::board::{self, Accepted, Board, Counts, Row, agent_text, or_question, status_name};
 use crate::config::{Paths, env_nonempty};
 use crate::detect::{self, which};
@@ -349,6 +350,9 @@ pub fn ok(args: &[String]) -> u8 {
     }
     let is_force = |arg: &String| arg == "-f" || arg == "--force";
     let force = args.iter().any(is_force);
+    // agy sends no end of the session: an exited one is closed here, so that
+    // `--ended` finds it even when no panel has swept since.
+    agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
     let _lock = board.store.lock();
     let (mut accepted, mut skipped) = (0, 0);

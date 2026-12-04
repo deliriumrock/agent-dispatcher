@@ -342,7 +342,19 @@ fn apply(file: &Path, agent: &str, block: &Value, me: &Me) -> Result<(String, bo
             "не вдалося записати {shown}: {err}"
         ))
     };
-    let existing = fs::read(file).unwrap_or_default();
+    // Only a missing file is a fresh start. A file that cannot be read (no permission, a
+    // directory in its place) would otherwise be taken for an empty one and overwritten.
+    let existing = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            return Err(Error::Msg(tr!(
+                "could not read {shown}: {err}, nothing changed",
+                "не удалось прочитать {shown}: {err}, ничего не изменено",
+                "не вдалося прочитати {shown}: {err}, нічого не змінено"
+            )));
+        }
+    };
     if existing.is_empty() {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent).map_err(|err| not_written(&err))?;
@@ -1498,6 +1510,32 @@ mod tests {
         assert!(apply(&file, "agy", &wanted, &me).is_err());
         assert_eq!(read_json(&file), theirs);
         assert!(!backup_path(&file, 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_left_alone() {
+        let dir = scratch("unreadable");
+        let file = dir.join("hooks.json");
+        let theirs = "{\"lint\": {\"Stop\": [{\"command\": \"./check.sh\"}]}}\n";
+        assert!(fs::write(&file, theirs).is_ok());
+        assert!(fs::set_permissions(&file, fs::Permissions::from_mode(0o200)).is_ok());
+        let me = me("/bin/disp");
+        let block = block("agy", &me.command("agy")).unwrap_or_default();
+        // A superuser reads the file anyway; the guard is for everyone else.
+        if fs::read(&file).is_err() {
+            assert!(apply(&file, "agy", &block, &me).is_err());
+            assert!(!backup_path(&file, 0).exists());
+        }
+        assert!(fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).is_ok());
+        if !backup_path(&file, 0).exists() {
+            assert_eq!(fs::read_to_string(&file).unwrap_or_default(), theirs);
+        }
+        // A directory in place of the file is not an empty file either.
+        let taken = dir.join("taken.json");
+        assert!(fs::create_dir_all(&taken).is_ok());
+        assert!(apply(&taken, "agy", &block, &me).is_err());
+        assert!(taken.is_dir());
         let _ = fs::remove_dir_all(&dir);
     }
 

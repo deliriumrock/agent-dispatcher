@@ -28,14 +28,16 @@
 //!
 //! Subagents run as conversations of their own under `rootConversationId`. Their events
 //! belong to the root session as the work of a child (`agent_id`), and their own turn
-//! ends do not end the turn of the session.
+//! ends do not end the turn of the session. The session lists them among its agents
+//! ([`note_agents`]), so their work is seen under its row and keeps a held turn going.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use crate::model::{Session, SubAgent};
 use crate::observe::tail_lines;
-use crate::text::value_text;
+use crate::text::{clip, oneline, value_text};
 use crate::tr;
 
 /// The agent name the dispatcher uses for Antigravity CLI: its command.
@@ -43,6 +45,8 @@ pub const AGENT: &str = "agy";
 
 /// How many bytes from the end of the transcript to read for the last answer.
 const TRANSCRIPT_TAIL: u64 = 512 * 1024;
+/// How many finished subagents of a session to remember.
+const KEEP_CHILDREN: usize = 20;
 
 /// An event of agy in the shape the hook reads.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -57,6 +61,10 @@ pub struct Event {
     pub app: Option<&'static str>,
     /// Whether the event comes from a subagent rather than the session itself.
     pub child: bool,
+    /// The conversation of the subagent; empty for an event of the session itself.
+    pub child_id: String,
+    /// What the subagent was asked: its `lastUserInput`.
+    pub child_task: String,
 }
 
 /// The event the hook reads, made from an event of agy. `None`: the event means
@@ -83,7 +91,7 @@ pub fn translate(raw: &Map<String, Value>) -> Option<Event> {
     let event = text("hookEventName");
     let name = match event.as_str() {
         // A child agent that ends its turn is not the end of the session's turn.
-        "Stop" if child => return None,
+        "Stop" if child => "SubagentStop",
         "Stop" => match text("terminationReason").as_str() {
             "USER_CANCELED" => "Interrupt",
             reason if failure(reason, &text("error")).is_some() => {
@@ -121,7 +129,97 @@ pub fn translate(raw: &Map<String, Value>) -> Option<Event> {
         payload,
         app: app_place(&transcript),
         child,
+        child_id: if child { conversation } else { String::new() },
+        child_task: if child {
+            text("lastUserInput")
+        } else {
+            String::new()
+        },
     })
+}
+
+/// Keeps the agents of the session up to date with `event`.
+///
+/// A subagent is listed as working until its own `Stop`, with the time of its last event.
+/// A turn of the session that ends with nothing left in the background (`fullyIdle`), fails
+/// or is cancelled ends the work of its subagents: agy may not report each of them. A
+/// subagent that still sends events is working again. A new turn starts the list afresh,
+/// keeping only the subagents still at work, as the other agents list those of the
+/// current turn; past `KEEP_CHILDREN` finished ones, the earliest go.
+pub fn note_agents(state: &mut Session, event: &Event, now: i64) {
+    if !event.child {
+        let idle = match event.name.as_str() {
+            "Stop" => !event.payload.contains_key("background_tasks"),
+            "StopFailure" | "Interrupt" => true,
+            "UserPromptSubmit" => {
+                state.agents.retain(|agent| agent.running);
+                false
+            }
+            _ => false,
+        };
+        if idle {
+            children_ended(state);
+        }
+        return;
+    }
+    if event.child_id.is_empty() {
+        return;
+    }
+    let running = event.name != "SubagentStop";
+    let task = clip(&oneline(&event.child_task), 80);
+    match state
+        .agents
+        .iter_mut()
+        .find(|agent| agent.id == event.child_id)
+    {
+        Some(agent) => {
+            agent.running = running;
+            agent.updated = now;
+            if agent.what.is_empty() {
+                agent.what = task;
+            }
+        }
+        None => state.agents.push(SubAgent {
+            id: event.child_id.clone(),
+            what: task,
+            background: true,
+            running,
+            started: now,
+            updated: now,
+            ..SubAgent::default()
+        }),
+    }
+    let finished = state.agents.iter().filter(|agent| !agent.running).count();
+    let mut extra = finished.saturating_sub(KEEP_CHILDREN);
+    state.agents.retain(|agent| {
+        let drop = !agent.running && extra > 0;
+        if drop {
+            extra -= 1;
+        }
+        !drop
+    });
+}
+
+/// Marks every subagent of the session as no longer working: the session is idle, its
+/// held turn is over or it has ended.
+pub fn children_ended(state: &mut Session) {
+    for agent in state.agents.iter_mut().filter(|agent| agent.running) {
+        agent.running = false;
+    }
+}
+
+/// The transcript of subagent `child` of the session `root` whose transcript is
+/// `transcript`. agy keeps every conversation in a folder named after it
+/// (`brain/<conversation>/…`), the subagents' next to the root's.
+pub fn child_transcript(transcript: &str, root: &str, child: &str) -> Option<PathBuf> {
+    let marker = format!("/{root}/");
+    let at = transcript.find(&marker)?;
+    let mut path = transcript[..at].to_string();
+    path.push('/');
+    path.push_str(child);
+    path.push('/');
+    path.push_str(&transcript[at + marker.len()..]);
+    Some(PathBuf::from(path))
 }
 
 /// Why a turn that ended with `reason` failed; `None` when it did not. An error text
@@ -342,10 +440,108 @@ mod tests {
         assert_eq!(found.payload.get("transcript_path"), None);
         // The transcript of the child is not the session's, yet it tells the app.
         assert_eq!(found.app, Some("antigravity"));
-        assert!(child(json!({"hookEventName": "Stop"})).is_none());
+        assert_eq!(found.child_id, "k2");
+        assert_eq!(found.child_task, "fix the test");
+        assert_eq!(
+            child(json!({"hookEventName": "Stop"})).map(|event| event.name),
+            Some("SubagentStop".to_string())
+        );
         let own = translate(&event(json!({"hookEventName": "PostToolUse"}))).unwrap_or_default();
         assert!(!own.child);
         assert_eq!(own.app, None);
+    }
+
+    #[test]
+    fn subagents_are_listed_with_the_session() {
+        let child = |name: &str, id: &str| Event {
+            name: name.to_string(),
+            child: true,
+            child_id: id.to_string(),
+            child_task: "audit the styles".to_string(),
+            ..Event::default()
+        };
+        let mut state = Session::default();
+        note_agents(&mut state, &child("PostToolUse", "k1"), 100);
+        note_agents(&mut state, &child("PostToolUse", "k1"), 160);
+        assert_eq!(state.agents.len(), 1);
+        let agent = &state.agents[0];
+        assert_eq!(
+            (
+                agent.running,
+                agent.started,
+                agent.updated,
+                agent.what.as_str()
+            ),
+            (true, 100, 160, "audit the styles")
+        );
+        note_agents(&mut state, &child("SubagentStop", "k1"), 200);
+        assert!(!state.agents[0].running);
+        // An event of the session itself lists nothing.
+        note_agents(&mut state, &Event::default(), 210);
+        assert_eq!(state.agents.len(), 1);
+        for n in 0..30 {
+            note_agents(
+                &mut state,
+                &child("SubagentStop", &format!("d{n}")),
+                300 + n,
+            );
+        }
+        assert_eq!(state.agents.len(), KEEP_CHILDREN);
+    }
+
+    #[test]
+    fn an_idle_session_has_no_working_subagents() {
+        let event = |name: &str, child: bool, payload: Value| Event {
+            name: name.to_string(),
+            payload: payload.as_object().cloned().unwrap_or_default(),
+            child,
+            child_id: if child {
+                "k1".to_string()
+            } else {
+                String::new()
+            },
+            ..Event::default()
+        };
+        let running = |state: &Session| state.agents.iter().filter(|a| a.running).count();
+        let mut state = Session::default();
+        note_agents(&mut state, &event("PostToolUse", true, json!({})), 100);
+        // A turn that leaves work in the background keeps its subagents working.
+        let held = json!({"background_tasks": [{"type": "background"}]});
+        note_agents(&mut state, &event("Stop", false, held), 110);
+        assert_eq!(running(&state), 1);
+        note_agents(&mut state, &event("Stop", false, json!({})), 120);
+        assert_eq!(running(&state), 0);
+        note_agents(&mut state, &event("PostToolUse", true, json!({})), 130);
+        assert_eq!(running(&state), 1);
+        note_agents(&mut state, &event("Interrupt", false, json!({})), 140);
+        assert_eq!(running(&state), 0);
+        // A new turn lists only the subagents still at work.
+        note_agents(&mut state, &event("PostToolUse", true, json!({})), 150);
+        let mut other = event("PostToolUse", true, json!({}));
+        other.child_id = "k2".to_string();
+        note_agents(&mut state, &other, 150);
+        other.name = "SubagentStop".to_string();
+        note_agents(&mut state, &other, 160);
+        note_agents(
+            &mut state,
+            &event("UserPromptSubmit", false, json!({})),
+            170,
+        );
+        let ids: Vec<&str> = state.agents.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["k1"]);
+    }
+
+    #[test]
+    fn child_transcript_lies_next_to_the_root_one() {
+        let root =
+            "/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript_full.jsonl";
+        assert_eq!(
+            child_transcript(root, "c1", "k2"),
+            Some(PathBuf::from(
+                "/h/.gemini/antigravity-cli/brain/k2/.system_generated/logs/transcript_full.jsonl"
+            ))
+        );
+        assert_eq!(child_transcript("/elsewhere/t.jsonl", "c1", "k2"), None);
     }
 
     #[test]
