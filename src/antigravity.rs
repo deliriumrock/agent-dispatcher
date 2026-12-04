@@ -67,6 +67,8 @@ pub struct Event {
     pub child_task: String,
     /// The transcript of the subagent, as its event names it.
     pub child_transcript: String,
+    /// Whether the event starts a new turn of the subagent: its first model call.
+    pub child_turn: bool,
 }
 
 /// The event the hook reads, made from an event of agy. `None`: the event means
@@ -140,6 +142,7 @@ pub fn translate(raw: &Map<String, Value>) -> Option<Event> {
             String::new()
         },
         child_transcript: if child { transcript } else { String::new() },
+        child_turn: child && event == "PreInvocation" && number(raw, "invocationNum") == 0,
     })
 }
 
@@ -179,8 +182,9 @@ pub fn note_agents(state: &mut Session, event: &Event, now: i64) {
         .find(|agent| agent.id == event.child_id)
     {
         Some(agent) => {
-            if running && !agent.running {
-                // A finished subagent at work again has a new task: its time starts anew.
+            if event.child_turn || (running && !agent.running) {
+                // A new turn of the subagent, or a finished one at work again, has a new
+                // task: its time starts anew.
                 agent.started = now;
                 if !task.is_empty() {
                     agent.what = task;
@@ -583,6 +587,15 @@ mod tests {
         );
         // The transcript its events named stays known.
         assert_eq!(agent.transcript.as_deref(), Some("/b/k1/t.jsonl"));
+        // Given another task while its background work goes on: the new task shows.
+        let mut next = child("PostToolUse", "write the changelog", "");
+        next.child_turn = true;
+        note_agents(&mut state, &next, 3900);
+        let agent = &state.agents[0];
+        assert_eq!(
+            (agent.what.as_str(), agent.started, agent.running),
+            ("write the changelog", 3900, true)
+        );
     }
 
     #[test]

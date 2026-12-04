@@ -839,21 +839,25 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
 /// Держит подпись панели в согласии с сессией: ставит её на границах хода и когда
 /// изменилось название, снимает при закрытии сессии. На прочих событиях zellij
 /// не вызывается: они слишком частые.
+///
+/// The change itself is made by `disp pane-sync` ([`panes::sync`]), which looks at every
+/// session of the pane, so that it cannot cross a change asked for by another one.
 fn label_pane(action: Action, old: Option<&Session>, state: &Session) {
-    if action == Action::End {
-        panes::clear(&state.place, false);
-        return;
-    }
     let Some((_, pane)) = panes::target(&state.place) else {
         return;
     };
     let boundary = matches!(
         action,
-        Action::Start | Action::Prompt | Action::Stop | Action::Fail | Action::Interrupt
+        Action::End
+            | Action::Start
+            | Action::Prompt
+            | Action::Stop
+            | Action::Fail
+            | Action::Interrupt
     );
     let changed = old.map(|old| panes::label(pane, old)) != Some(panes::label(pane, state));
     if boundary || changed {
-        panes::apply(state, false);
+        panes::spawn_sync(&state.place);
     }
 }
 

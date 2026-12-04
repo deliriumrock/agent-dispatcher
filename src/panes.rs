@@ -6,6 +6,7 @@
 //! ставит программа; после `undo-rename-pane` заголовок программы возвращается.
 
 use std::collections::HashMap;
+use std::env;
 use std::process::Command;
 
 use serde_json::Value;
@@ -14,6 +15,7 @@ use crate::config::{Settings, env_nonempty};
 use crate::detect::run_with_timeout;
 use crate::model::{Session, Status};
 use crate::notify;
+use crate::store::Store;
 use crate::text::clip;
 use crate::tr;
 
@@ -77,6 +79,67 @@ pub fn clear(place: &str, wait: bool) {
         action(zellij).args(["undo-rename-pane", "-p", &format!("terminal_{pane}")]),
         wait,
     );
+}
+
+/// Brings the label of the pane at `place` in line with the sessions recorded in it.
+///
+/// The hook and the sweep do not rename or unlabel a pane themselves: each asks for this,
+/// and it runs under the lock of the labels, reading the sessions and the title afresh.
+/// Changes of one pane thus happen in turn, each from the state of the moment, and the
+/// last one sees the last state: a late request of a closed session cannot put its label
+/// back, and closing one late cannot take the label of the session that has come since.
+///
+/// The pane goes to the session heard from last in it ([`owner`]). Without one, the label
+/// comes off, but only while the pane shows the label of one of its sessions: a title set
+/// by hand or by the program stays. When the lock cannot be had, nothing is done.
+pub fn sync(store: &Store, place: &str) {
+    let Some((zellij, pane)) = target(place) else {
+        return;
+    };
+    let Some(_lock) = store.labels_lock() else {
+        return;
+    };
+    let all = store.all();
+    let here: Vec<&Session> = all
+        .iter()
+        .map(|(_, session)| session)
+        .filter(|session| session.place == place)
+        .collect();
+    if let Some(session) = owner(&here) {
+        apply(session, true);
+        return;
+    }
+    let titles = titles(zellij);
+    if titles
+        .get(pane)
+        .is_some_and(|title| here.iter().any(|session| &label(pane, session) == title))
+    {
+        clear(place, true);
+    }
+}
+
+/// Runs [`sync`] for the pane at `place` in a process of its own, so that the hook does
+/// not wait for zellij.
+pub fn spawn_sync(place: &str) {
+    if target(place).is_none() {
+        return;
+    }
+    let Ok(program) = env::current_exe() else {
+        return;
+    };
+    notify::spawn(Command::new(program).args(["pane-sync", place]), None);
+}
+
+/// The session a pane belongs to, of the sessions recorded in it: the one heard from last
+/// (`updated`; on a tie an open one), if it is open and not accepted. A session closed or
+/// accepted last leaves the pane to nobody.
+pub fn owner<'a>(sessions: &[&'a Session]) -> Option<&'a Session> {
+    let open = |session: &Session| !session.ended && !session.accepted;
+    sessions
+        .iter()
+        .copied()
+        .max_by_key(|session| (session.updated, open(session)))
+        .filter(|session| open(session))
 }
 
 /// Заголовки терминальных панелей сессии zellij по номерам панелей. Пусто, если zellij
@@ -226,6 +289,33 @@ fn run(command: &mut Command, wait: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pane_belongs_to_the_open_session_heard_from_last() {
+        let at = |sid: &str, updated: i64, ended: bool, accepted: bool| Session {
+            session_id: sid.to_string(),
+            updated,
+            ended,
+            accepted,
+            ..Session::default()
+        };
+        let id = |found: Option<&Session>| found.map(|session| session.session_id.clone());
+        let exited = at("old", 100, true, false);
+        let newer = at("new", 110, false, false);
+        // A session closed late keeps its last sign of life: the new one owns the pane.
+        assert_eq!(id(owner(&[&exited, &newer])), Some("new".to_string()));
+        // A session left open long ago does not take the pane from one closed since.
+        let stale = at("stale", 50, false, false);
+        let closed = at("closed", 120, true, false);
+        assert_eq!(id(owner(&[&stale, &closed])), None);
+        // Accepted last: nobody's.
+        let accepted = at("ok", 130, false, true);
+        assert_eq!(id(owner(&[&newer, &accepted])), None);
+        // On a tie the open one wins.
+        let tie = at("tie", 110, true, false);
+        assert_eq!(id(owner(&[&tie, &newer])), Some("new".to_string()));
+        assert_eq!(id(owner(&[])), None);
+    }
 
     fn session(title: &str) -> Session {
         Session {

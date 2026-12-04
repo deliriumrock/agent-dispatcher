@@ -762,6 +762,12 @@ EOF
   check "agy: закрыта, панель переименована вручную — заголовок не тронут" "true/0/#42 Fix failing tests" \
     "$(field "agy-$AGX" .ended)/$(undone 11)/$(cat "$ZJ/pane-11")"
   check "agy: живая сессия в той же панели не закрыта" "false" "$(field "agy-$AGS" .ended)"
+  # A request of the closed session that comes late reads the state afresh: no label back.
+  renamed() { grep -c "rename-pane -p terminal_$1 " "$ZJ/calls" 2>/dev/null || true; }
+  before="$(renamed 10)"
+  PATH="$ZJ:$PATH" "$DISP" pane-sync "zellij:main#10"
+  check "agy: запоздавшая синхронизация подпись закрытой сессии не возвращает" "$before/1" \
+    "$(renamed 10)/$(undone 10)"
   rm -f "$T/agy-hold"
   wait "$hold"
 else

@@ -191,17 +191,20 @@ pub fn close_exited(store: &Store) {
 ///
 /// The store is read once without the lock to see whether anything has exited, and once
 /// more under it, where the decision is taken on fresh records: a session resumed by a
-/// new `agy` has recorded that process. The labels come off under the same lock
-/// ([`clear_labels`]).
+/// new `agy` has recorded that process. Without the lock nothing is closed, the next
+/// round tries again. A closed session keeps the time it was last heard from: the exit is
+/// noticed late, and a session that has come to its pane since is the later one. The
+/// labels are put right after the lock is released, by [`panes::sync`].
 fn close_exited_at(store: &Store, settings: &Settings, now: i64) {
     if !store.all().iter().any(|(_, session)| exited(session)) {
         return;
     }
-    let _lock = store.lock();
-    let mut sessions = store.all();
-    let mut closed = Vec::new();
-    for (at, (file, session)) in sessions.iter_mut().enumerate() {
-        if !exited(session) {
+    let Some(lock) = store.try_lock() else {
+        return;
+    };
+    let mut places: Vec<String> = Vec::new();
+    for (file, session) in store.all() {
+        if !exited(&session) {
             continue;
         }
         let ctx = Context {
@@ -214,53 +217,23 @@ fn close_exited_at(store: &Store, settings: &Settings, now: i64) {
         };
         let mut payload = serde_json::Map::new();
         payload.insert("reason".to_string(), "process_gone".into());
-        let mut outcome = hook::step(Some(&*session), &payload, Action::End, &ctx);
+        let mut outcome = hook::step(Some(&session), &payload, Action::End, &ctx);
         antigravity::children_ended(&mut outcome.state);
-        if store::write_session(file, &outcome.state).is_err() {
+        outcome.state.updated = session.updated;
+        if store::write_session(&file, &outcome.state).is_err() {
             continue;
         }
         if let Some(event) = &outcome.event {
             let _ = store.append_event(event);
         }
-        closed.push((at, session.updated));
-        *session = outcome.state;
-    }
-    if panes::enabled(settings) {
-        clear_labels(&sessions, &closed);
-    }
-}
-
-/// Takes the labels off the panes of the sessions just closed. `closed` holds the index
-/// of each in `sessions` and the time it was last updated before it closed.
-///
-/// A closed session is noticed late, so its pane may not be its own any more. The pane
-/// keeps its title when another open session has been seen in it since, and when the
-/// title is not the label of the closed session: set by hand, or by the program. This
-/// runs under the lock of the store, and a hook writes its session before it labels the
-/// pane, so a new session in the pane is either seen here or labels the pane after the
-/// old label has come off. A hook waits meanwhile, a few seconds at most when zellij
-/// does not answer.
-fn clear_labels(sessions: &[(PathBuf, Session)], closed: &[(usize, i64)]) {
-    let mut titles: HashMap<String, HashMap<String, String>> = HashMap::new();
-    for &(at, updated) in closed {
-        let Some((_, session)) = sessions.get(at) else {
-            continue;
-        };
-        let Some((zellij, pane)) = panes::target(&session.place) else {
-            continue;
-        };
-        let taken = sessions.iter().enumerate().any(|(other, (_, them))| {
-            other != at && !them.ended && them.place == session.place && them.updated >= updated
-        });
-        if taken {
-            continue;
+        if !places.contains(&session.place) {
+            places.push(session.place);
         }
-        let known = titles
-            .entry(zellij.to_string())
-            .or_insert_with(|| panes::titles(zellij));
-        if known.get(pane) == Some(&panes::label(pane, session)) {
-            panes::clear(&session.place, true);
-            known.remove(pane);
+    }
+    drop(lock);
+    if panes::enabled(settings) {
+        for place in &places {
+            panes::sync(store, place);
         }
     }
 }

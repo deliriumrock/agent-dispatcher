@@ -22,12 +22,23 @@ impl Sandbox {
         fs::create_dir_all(dir.join("bin")).expect("каталог песочницы");
         let zellij = dir.join("bin/zellij");
         // list-panes отвечает двумя панелями: одна с подписью диспетчера, другая без.
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n  *list-panes*) printf '%s' \
-             '[{{\"id\":3,\"is_plugin\":false,\"title\":\"#3 Старая подпись\"}},\
-             {{\"id\":5,\"is_plugin\":false,\"title\":\"PR #38 code review\"}}]' ;;\nesac\n",
-            log = dir.join("zellij.log").display()
-        );
+        // With a `pane-4` file present, pane 4 is listed too and keeps the title it is
+        // given: `rename-pane` writes it, `undo-rename-pane` gives the program's back.
+        let script = r##"#!/bin/sh
+dir='{dir}'
+printf '%s\n' "$*" >> "$dir/zellij.log"
+case "$*" in
+  *"rename-pane -p terminal_4 "*) [ -e "$dir/pane-4" ] && printf '%s' "${*#*terminal_4 }" > "$dir/pane-4" ;;
+  *"undo-rename-pane -p terminal_4") [ -e "$dir/pane-4" ] && printf 'zsh' > "$dir/pane-4" ;;
+esac
+case "$*" in
+  *list-panes*)
+    printf '%s' '[{"id":3,"is_plugin":false,"title":"#3 Старая подпись"},{"id":5,"is_plugin":false,"title":"PR #38 code review"}'
+    [ -e "$dir/pane-4" ] && printf ',{"id":4,"is_plugin":false,"title":"%s"}' "$(cat "$dir/pane-4")"
+    printf ']' ;;
+esac
+"##
+        .replace("{dir}", &dir.display().to_string());
         fs::write(&zellij, script).expect("поддельный zellij");
         fs::set_permissions(&zellij, fs::Permissions::from_mode(0o755)).expect("права");
         fs::write(dir.join("env"), "").expect("файл настроек");
@@ -109,6 +120,8 @@ fn read_lines(path: &Path) -> Vec<String> {
 #[test]
 fn hook_labels_the_pane_at_turn_boundaries_only() {
     let sandbox = Sandbox::new("hook");
+    // Pane 4 keeps its title, so that the end of the session finds the label there.
+    fs::write(sandbox.dir.join("pane-4"), "zsh").expect("pane 4");
     let prompt = r#"{"session_id":"s-1","cwd":"/tmp","hook_event_name":"UserPromptSubmit","prompt":"Почини импорт цен"}"#;
     let tool =
         r#"{"session_id":"s-1","cwd":"/tmp","hook_event_name":"PostToolUse","tool_name":"Bash"}"#;
@@ -125,11 +138,15 @@ fn hook_labels_the_pane_at_turn_boundaries_only() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(sandbox.zellij_calls(1).len(), 1);
 
-    // Закрытие сессии возвращает панели заголовок программы.
+    // Закрытие сессии возвращает панели заголовок программы: подпись снимается, раз на
+    // панели всё ещё подпись этой сессии.
     sandbox.event("claude", end, true);
     assert_eq!(
-        sandbox.zellij_calls(2).last().map(String::as_str),
-        Some("--session dev action undo-rename-pane -p terminal_4")
+        sandbox.zellij_calls(3)[1..],
+        [
+            "--session dev action list-panes -j",
+            "--session dev action undo-rename-pane -p terminal_4"
+        ]
     );
 }
 
