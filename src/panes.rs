@@ -79,21 +79,6 @@ pub fn clear(place: &str, wait: bool) {
     );
 }
 
-/// Removes the label from the pane at `place`, but only while the pane still carries a
-/// label of the dispatcher: a title set by hand since stays. Whether the pane belongs to
-/// another session by now is for the caller to tell.
-pub fn clear_label(place: &str) {
-    let Some((zellij, pane)) = target(place) else {
-        return;
-    };
-    if titles(zellij)
-        .get(pane)
-        .is_some_and(|title| is_label(title))
-    {
-        clear(place, false);
-    }
-}
-
 /// Заголовки терминальных панелей сессии zellij по номерам панелей. Пусто, если zellij
 /// не ответил.
 pub fn titles(zellij: &str) -> HashMap<String, String> {

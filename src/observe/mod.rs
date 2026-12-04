@@ -554,6 +554,7 @@ pub(crate) fn codex_children(
                 updated
             },
             updated,
+            transcript: None,
         });
     }
     out

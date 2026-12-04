@@ -246,7 +246,7 @@ disp unlabel         снять эти подписи со всех панеле
 - **Claude Code: события вне короткого цикла.** Живой прогон (2.1.325, режим `-p`) подтвердил SessionStart, UserPromptSubmit, PostToolUse, Stop и SessionEnd с ожидаемыми полями (`last_assistant_message`, `background_tasks`, `reason`). PermissionRequest, Notification, TaskCreated, TaskCompleted, SubagentStart, SubagentStop и StopFailure есть в схеме настроек этой версии, но вживую ещё не приходили.
 - **Codex: события вне короткого цикла.** Имена событий сверены с бинарником codex-cli 0.168.0 и со страницей документации (официальный адрес перенаправляет на learn.chatgpt.com/docs/hooks); отсюда появились Interrupt и SessionEnd с таймаутом 3 с. Живой прогон (`codex exec`, после подтверждения доверия в `/hooks`) подтвердил SessionStart, UserPromptSubmit, PostToolUse, Stop и SessionEnd с ожидаемыми полями. PermissionRequest, SubagentStart, SubagentStop и Interrupt вживую ещё не приходили.
 - **Расширения VSCode.** Расширения Claude Code и Codex должны читать те же настройки и вызывать те же хуки, но я этого не проверял.
-- **Antigravity CLI.** The events and their fields were seen live with agy 1.5.24, in print mode and interactively, through a project hooks file (`.agents/hooks.json`). The global file `~/.gemini/config/hooks.json` that `disp install agy` writes has not been seen firing yet, nor has a subagent (`rootConversationId` different from `conversationId`), nor `Stop` with `fullyIdle` false or `USER_CANCELED`. That a subagent keeps its transcript next to the root one (`brain/<conversation>/…`) and what its `lastUserInput` holds are inferred, not seen. That the Antigravity app and its editor keep transcripts under `antigravity/` and `antigravity-ide/` comes from the documentation bundled with agy.
+- **Antigravity CLI.** The events and their fields were seen live with agy 1.5.24, in print mode and interactively, through a project hooks file (`.agents/hooks.json`). The global file `~/.gemini/config/hooks.json` that `disp install agy` writes has not been seen firing yet, nor has a subagent (`rootConversationId` different from `conversationId`), nor `Stop` with `fullyIdle` false or `USER_CANCELED`. A subagent's transcript is taken from its own events; when they name none, it is looked for next to the root one (`brain/<conversation>/…`). That layout, and what a subagent's `lastUserInput` holds, are inferred, not seen. That the Antigravity app and its editor keep transcripts under `antigravity/` and `antigravity-ide/` comes from the documentation bundled with agy.
 - **Desktop apps.** That Codex in the ChatGPT desktop app runs the hooks of `~/.codex` follows from its server's environment (no `CODEX_HOME`, so the default home) and from the Codex source; no live session of the app has been seen by the dispatcher yet. Whether the Code tab of Claude Desktop runs the hooks of `~/.claude/settings.json` has not been checked.
 - Уведомления через `notify-send` и Telegram: в тестах проверен только общий механизм (через `DISP_NOTIFY_CMD`).
 
@@ -258,7 +258,7 @@ disp unlabel         снять эти подписи со всех панеле
 - **Конец сессии Codex** приходит событием SessionEnd только при штатном закрытии (или через 30 минут простоя без клиента). Убитую сессию Codex в zellij проверка процессов через 30 минут покажет как ПРЕРВАНА: окна Codex в её каталоге больше нет. В VS Code окна нет и у живой сессии, там строка останется «молчит», её снимает `disp ok -f`.
 - **Прерывание по Esc.** В Codex приходит событие Interrupt: строка становится ГОТОВО с пометкой «ход прерван» и ждёт приёмки. В Claude Code события остановки нет: строка останется «работает»; обычно её чинит уведомление о простое, а если его не было, через 30 минут проверка процессов покажет «завис».
 - **Проверка процессов молчащей сессии** (с 0.8.004) отличает долгую команду от зависшего или закрытого агента, но видит только Claude Code и Codex. Процесс Claude Code запоминает хук; у записей, сделанных до 0.8.004, его нет, и они «молчат», пока не придёт следующее событие. Gemini всегда «молчит». Порог молчания меняется через `DISP_STALE_MIN`.
-- **Antigravity CLI** (since 0.8.034) reports neither a permission prompt nor an Esc in the middle of a turn nor the end of the session. A session that waits for your answer looks as if it is working, an interrupted turn stays "working" until the next prompt, and `disp yes` has nothing to answer. The hook records the `agy` process; the sweep, and `disp ok` before it selects, mark the session closed once that process is gone, an accepted one too (Linux only: on macOS such a session stays open until `disp ok`). The pane loses its label then only if no other open session has been seen in it since. A turn held for background work ends after `DISP_STALE_MIN` without events and without changes of its transcript or of the transcripts of its working subagents, as a Claude Code turn held for a server does.
+- **Antigravity CLI** (since 0.8.034) reports neither a permission prompt nor an Esc in the middle of a turn nor the end of the session. A session that waits for your answer looks as if it is working, an interrupted turn stays "working" until the next prompt, and `disp yes` has nothing to answer. The hook records the `agy` process; the sweep, and `disp ok` before it selects, mark the session closed once that process is gone, an accepted one too (Linux only: on macOS such a session stays open until `disp ok`). The pane loses its label then only if no other open session has been seen in it since and it still carries the label of the closed session. That is decided under the lock of the store, so a hook of another session waits meanwhile, a few seconds at most when zellij does not answer. A turn held for background work ends after `DISP_STALE_MIN` without events and without changes of its transcript or of the transcripts of its working subagents, as a Claude Code turn held for a server does.
 - **Агенты в контейнерах** (с 0.8.013) видны без хуков, но грубее: у Codex нет «ждёт разрешения», подзадач и субагентов не видно ни у кого. Контейнеры на другой машине (Codespaces, удалённый Docker) не видны. Агента под другим пользователем без доступа к `docker`/`podman` не видно.
 - **Работа вне агентов не видна**: ручные задачи, CI, рендеры. Для них нужен реестр задач (Backlog.md), это отдельный слой.
 
@@ -332,6 +332,13 @@ The re-review of PR #32 found seven more, all confirmed and fixed:
 - The process checks of section 18 assumed Linux procfs. They run where `/proc` exists; elsewhere the suite checks that no process is recorded and the session stays open.
 
 Comments the PR adds or rewrites are in English, the crate doc included.
+
+The third review found five more, all confirmed and fixed:
+- A held turn that the sweep ended lost the recorded `agy` process, since that end of the turn has no hook behind it and the hook rule drops a process it was not given. The sweep now passes the recorded process on, so the session still closes when agy exits.
+- A subagent that ended its own turn with work in the background (`fullyIdle` false) was taken as finished, and its transcript no longer counted for the held turn. Such a `Stop` is now work of the subagent. The transcript a subagent's events name is recorded with it (`SubAgent.transcript`), and the folder next to the root one is only the fallback.
+- Taking a label off still raced with a new session in the pane: the lock was released before the title was read and the label undone, and any `#N …` title passed. Exited sessions are now closed in one pass under the lock of the store, and their labels come off under it too, only while the pane shows the exact label of the closed session. A hook writes its session before it labels the pane, so a new session is either seen or labels the pane after the old label has come off.
+- That pass read the whole store again for every exited session: 320 of them took about five seconds. The store is now read once to see whether anything has exited and once under the lock, and the pane ownership is looked up only when labels are on. The same 320 records take 0.03 s.
+- A finished subagent at work again kept its earlier task and start time. Its task and start are now renewed.
 
 **Agents inside desktop apps, build 0.8.033.** The question was whether the dispatcher can see sessions in Claude Desktop and in the ChatGPT desktop app. An ordinary chat in either app runs on the server and sends no hooks, so it stays out of sight. An agent inside them does run hooks. The ChatGPT app (`/usr/lib/chatgpt`, 26.1120) starts its own `codex app-server` with the default home, so it reads `~/.codex/hooks.json`, and Codex runs hooks with the server's whole environment, apart from a few credential variables (`std::env::vars_os` in `codex-rs/hooks/src/registry.rs`, `is_non_inheritable_env_var` in `codex-rs/protocol/src/shell_environment.rs`). That environment carries `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Codex Desktop`; the VS Code extension sets `codex_vscode` there. Claude Desktop (6.28899) starts Claude Code with `CLAUDE_CODE_ENTRYPOINT=claude-desktop` (`claude-desktop-3p` with a third-party provider, `local-agent` in Cowork), and the VS Code extension with `claude-vscode`. Such a session used to get its place from the terminal variables, and the ChatGPT app's server passed for the shared background process of Codex CLI, whose place is looked up by a Codex window in the same directory. Either way, a session inside an app started from a zellij pane, or with a Codex window open in the same directory, got a pane that runs something else, and `disp yes` would have pressed Enter there. Now `detect::app_place` names the app by these variables before anything else: `chatgpt`, `claude-desktop` or `vscode`. Such a place has no pane, so "yes" and the jump are refused with "this session is not in zellij", as for VS Code before. The tray menu still shows "yes" for such a session and the window shows both buttons (the review of PR #30 noted it); pressing them only brings that message. The process check for a silent Codex session works as before: it finds commands by `CODEX_THREAD_ID`. Unit tests cover the variables of both agents; section 2 of the acceptance suite replays a hook of each app with a zellij pane in its environment and checks that `disp yes` refuses. Build 0.8.032 fails five of these six checks.
 
@@ -1970,7 +1977,8 @@ chmod +x "$T/agy-bin/agy"
 agp() { # agp <session> <now> <event> [fields…]: an event sent by a process named agy
   printf '{"conversationId":"%s","cwd":"%s","hookEventName":"%s","lastUserInput":"Собери релиз"%s}' \
     "$1" "$T/site-31" "$3" "${4:+,$4}" |
-    env DISP_NOW="$2" AGY_HOLD="${AGY_HOLD:-}" ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID="${AGY_PANE:-6}" "$T/agy-bin/agy"
+    env DISP_NOW="$2" AGY_HOLD="${AGY_HOLD:-}" DISP_PANE_LABEL="${AGY_LABELS:-}" PATH="${AGY_PATH:-$PATH}" \
+      ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID="${AGY_PANE:-6}" "$T/agy-bin/agy"
 }
 agp "$AGP" 31000 PreInvocation
 agp "$AGP" 31010 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
@@ -1993,29 +2001,67 @@ if [ -r /proc/self/stat ]; then
   "$DISP" ls -a >/dev/null
   check "agy: после выхода принятая сессия закрыта и остаётся принятой" "true/true/process_gone" \
     "$(field "agy-$AGQ" '"\(.accepted)/\(.ended)/\(.end_reason)"')"
-  # A session found closed late leaves the label of a pane that another session has taken
-  # since. Pane 9: agy exited, and a new agy session runs there; pane 10 is free.
-  mkdir -p "$T/labelzj"
-  cat >"$T/labelzj/zellij" <<EOF
+  # A turn held for background work ends by the sweep while agy still runs: the process
+  # stays known, so the session is closed once agy exits.
+  AGW="0c1d2e3f-0000-4000-8000-00000000a6f9"
+  agp "$AGW" 31300 PreInvocation
+  touch "$T/agy-hold"
+  AGY_HOLD="$T/agy-hold" agp "$AGW" 31301 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":false' &
+  hold=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGW" .awaiting)" = 31301 ] && break; sleep 0.1; done
+  DISP_NOW=31500 DISP_STALE_MIN=1 "$DISP" ls >/dev/null
+  check "agy: ожидание окончено сверкой, процесс agy по-прежнему известен" "done/false/true" \
+    "$(field "agy-$AGW" '"\(.status)/\(.ended)/\(.process.pid > 0)"')"
+  rm -f "$T/agy-hold"
+  wait "$hold"
+  "$DISP" ok --ended >/dev/null
+  check "agy: после выхода такая сессия закрыта и убрана" "true/true" "$(field "agy-$AGW" '"\(.ended)/\(.accepted)"')"
+  # Pane labels, through a zellij stub that keeps the titles it is given. A session found
+  # closed late takes its label off only a pane that is still its own and still carries
+  # that label. Pane 9: agy exited, and a new agy session runs there under the same
+  # label; pane 10 is free; pane 11 has been renamed by hand since.
+  ZJ="$T/labelzj"
+  mkdir -p "$ZJ"
+  cat >"$ZJ/zellij" <<EOF
 #!/bin/sh
-echo "\$*" >>"$T/labelzj/calls"
-case "\$*" in *list-panes*) printf '[{"id":9,"title":"#9 Собери релиз"},{"id":10,"title":"#10 Собери релиз"}]\n' ;; esac
+echo "\$*" >>"$ZJ/calls"
+shift 3
+case "\$1" in
+  rename-pane) printf '%s' "\$4" >"$ZJ/pane-\${3#terminal_}" ;;
+  undo-rename-pane) rm -f "$ZJ/pane-\${3#terminal_}" ;;
+  list-panes)
+    sep=; printf '['
+    for f in "$ZJ"/pane-*; do
+      [ -e "\$f" ] || continue
+      printf '%s{"id":%s,"title":"%s"}' "\$sep" "\${f##*/pane-}" "\$(cat "\$f")"; sep=,
+    done
+    printf ']\n' ;;
+esac
 EOF
-  chmod +x "$T/labelzj/zellij"
+  chmod +x "$ZJ/zellij"
   AGR="0c1d2e3f-0000-4000-8000-00000000a6f6" AGS="0c1d2e3f-0000-4000-8000-00000000a6f7"
-  AGU="0c1d2e3f-0000-4000-8000-00000000a6f8"
+  AGU="0c1d2e3f-0000-4000-8000-00000000a6f8" AGX="0c1d2e3f-0000-4000-8000-00000000a6fa"
+  export AGY_LABELS=1 AGY_PATH="$ZJ:$PATH"
   AGY_PANE=9 agp "$AGR" 31200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  AGY_PANE=10 agp "$AGU" 31220 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  AGY_PANE=11 agp "$AGX" 31230 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  settle
+  check "agy: хук подписал панели" "true/true/true" \
+    "$([ -s "$ZJ/pane-9" ] && echo true)/$([ -s "$ZJ/pane-10" ] && echo true)/$([ -s "$ZJ/pane-11" ] && echo true)"
   touch "$T/agy-hold"
   AGY_PANE=9 AGY_HOLD="$T/agy-hold" agp "$AGS" 31210 PreInvocation &
   hold=$!
   for _ in $(seq 50); do [ "$(field "agy-$AGS" .status)" = working ] && break; sleep 0.1; done
-  AGY_PANE=10 agp "$AGU" 31220 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
-  DISP_PANE_LABEL=1 PATH="$T/labelzj:$PATH" "$DISP" ls >/dev/null
+  unset AGY_LABELS AGY_PATH
   settle
-  undone() { grep -c "undo-rename-pane -p terminal_$1\$" "$T/labelzj/calls" 2>/dev/null || true; }
+  printf '%s' '#42 Fix failing tests' >"$ZJ/pane-11"
+  DISP_PANE_LABEL=1 PATH="$ZJ:$PATH" "$DISP" ls >/dev/null
+  undone() { grep -c "undo-rename-pane -p terminal_$1\$" "$ZJ/calls" 2>/dev/null || true; }
   check "agy: закрыта, но в её панели уже другая сессия — подпись не снята" "true/0" \
     "$(field "agy-$AGR" .ended)/$(undone 9)"
   check "agy: закрыта, панель свободна — подпись снята" "true/1" "$(field "agy-$AGU" .ended)/$(undone 10)"
+  check "agy: закрыта, панель переименована вручную — заголовок не тронут" "true/0/#42 Fix failing tests" \
+    "$(field "agy-$AGX" .ended)/$(undone 11)/$(cat "$ZJ/pane-11")"
   check "agy: живая сессия в той же панели не закрыта" "false" "$(field "agy-$AGS" .ended)"
   rm -f "$T/agy-hold"
   wait "$hold"

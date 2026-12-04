@@ -676,7 +676,8 @@ chmod +x "$T/agy-bin/agy"
 agp() { # agp <session> <now> <event> [fields…]: an event sent by a process named agy
   printf '{"conversationId":"%s","cwd":"%s","hookEventName":"%s","lastUserInput":"Собери релиз"%s}' \
     "$1" "$T/site-31" "$3" "${4:+,$4}" |
-    env DISP_NOW="$2" AGY_HOLD="${AGY_HOLD:-}" ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID="${AGY_PANE:-6}" "$T/agy-bin/agy"
+    env DISP_NOW="$2" AGY_HOLD="${AGY_HOLD:-}" DISP_PANE_LABEL="${AGY_LABELS:-}" PATH="${AGY_PATH:-$PATH}" \
+      ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID="${AGY_PANE:-6}" "$T/agy-bin/agy"
 }
 agp "$AGP" 31000 PreInvocation
 agp "$AGP" 31010 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
@@ -699,29 +700,67 @@ if [ -r /proc/self/stat ]; then
   "$DISP" ls -a >/dev/null
   check "agy: после выхода принятая сессия закрыта и остаётся принятой" "true/true/process_gone" \
     "$(field "agy-$AGQ" '"\(.accepted)/\(.ended)/\(.end_reason)"')"
-  # A session found closed late leaves the label of a pane that another session has taken
-  # since. Pane 9: agy exited, and a new agy session runs there; pane 10 is free.
-  mkdir -p "$T/labelzj"
-  cat >"$T/labelzj/zellij" <<EOF
+  # A turn held for background work ends by the sweep while agy still runs: the process
+  # stays known, so the session is closed once agy exits.
+  AGW="0c1d2e3f-0000-4000-8000-00000000a6f9"
+  agp "$AGW" 31300 PreInvocation
+  touch "$T/agy-hold"
+  AGY_HOLD="$T/agy-hold" agp "$AGW" 31301 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":false' &
+  hold=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGW" .awaiting)" = 31301 ] && break; sleep 0.1; done
+  DISP_NOW=31500 DISP_STALE_MIN=1 "$DISP" ls >/dev/null
+  check "agy: ожидание окончено сверкой, процесс agy по-прежнему известен" "done/false/true" \
+    "$(field "agy-$AGW" '"\(.status)/\(.ended)/\(.process.pid > 0)"')"
+  rm -f "$T/agy-hold"
+  wait "$hold"
+  "$DISP" ok --ended >/dev/null
+  check "agy: после выхода такая сессия закрыта и убрана" "true/true" "$(field "agy-$AGW" '"\(.ended)/\(.accepted)"')"
+  # Pane labels, through a zellij stub that keeps the titles it is given. A session found
+  # closed late takes its label off only a pane that is still its own and still carries
+  # that label. Pane 9: agy exited, and a new agy session runs there under the same
+  # label; pane 10 is free; pane 11 has been renamed by hand since.
+  ZJ="$T/labelzj"
+  mkdir -p "$ZJ"
+  cat >"$ZJ/zellij" <<EOF
 #!/bin/sh
-echo "\$*" >>"$T/labelzj/calls"
-case "\$*" in *list-panes*) printf '[{"id":9,"title":"#9 Собери релиз"},{"id":10,"title":"#10 Собери релиз"}]\n' ;; esac
+echo "\$*" >>"$ZJ/calls"
+shift 3
+case "\$1" in
+  rename-pane) printf '%s' "\$4" >"$ZJ/pane-\${3#terminal_}" ;;
+  undo-rename-pane) rm -f "$ZJ/pane-\${3#terminal_}" ;;
+  list-panes)
+    sep=; printf '['
+    for f in "$ZJ"/pane-*; do
+      [ -e "\$f" ] || continue
+      printf '%s{"id":%s,"title":"%s"}' "\$sep" "\${f##*/pane-}" "\$(cat "\$f")"; sep=,
+    done
+    printf ']\n' ;;
+esac
 EOF
-  chmod +x "$T/labelzj/zellij"
+  chmod +x "$ZJ/zellij"
   AGR="0c1d2e3f-0000-4000-8000-00000000a6f6" AGS="0c1d2e3f-0000-4000-8000-00000000a6f7"
-  AGU="0c1d2e3f-0000-4000-8000-00000000a6f8"
+  AGU="0c1d2e3f-0000-4000-8000-00000000a6f8" AGX="0c1d2e3f-0000-4000-8000-00000000a6fa"
+  export AGY_LABELS=1 AGY_PATH="$ZJ:$PATH"
   AGY_PANE=9 agp "$AGR" 31200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  AGY_PANE=10 agp "$AGU" 31220 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  AGY_PANE=11 agp "$AGX" 31230 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  settle
+  check "agy: хук подписал панели" "true/true/true" \
+    "$([ -s "$ZJ/pane-9" ] && echo true)/$([ -s "$ZJ/pane-10" ] && echo true)/$([ -s "$ZJ/pane-11" ] && echo true)"
   touch "$T/agy-hold"
   AGY_PANE=9 AGY_HOLD="$T/agy-hold" agp "$AGS" 31210 PreInvocation &
   hold=$!
   for _ in $(seq 50); do [ "$(field "agy-$AGS" .status)" = working ] && break; sleep 0.1; done
-  AGY_PANE=10 agp "$AGU" 31220 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
-  DISP_PANE_LABEL=1 PATH="$T/labelzj:$PATH" "$DISP" ls >/dev/null
+  unset AGY_LABELS AGY_PATH
   settle
-  undone() { grep -c "undo-rename-pane -p terminal_$1\$" "$T/labelzj/calls" 2>/dev/null || true; }
+  printf '%s' '#42 Fix failing tests' >"$ZJ/pane-11"
+  DISP_PANE_LABEL=1 PATH="$ZJ:$PATH" "$DISP" ls >/dev/null
+  undone() { grep -c "undo-rename-pane -p terminal_$1\$" "$ZJ/calls" 2>/dev/null || true; }
   check "agy: закрыта, но в её панели уже другая сессия — подпись не снята" "true/0" \
     "$(field "agy-$AGR" .ended)/$(undone 9)"
   check "agy: закрыта, панель свободна — подпись снята" "true/1" "$(field "agy-$AGU" .ended)/$(undone 10)"
+  check "agy: закрыта, панель переименована вручную — заголовок не тронут" "true/0/#42 Fix failing tests" \
+    "$(field "agy-$AGX" .ended)/$(undone 11)/$(cat "$ZJ/pane-11")"
   check "agy: живая сессия в той же панели не закрыта" "false" "$(field "agy-$AGS" .ended)"
   rm -f "$T/agy-hold"
   wait "$hold"

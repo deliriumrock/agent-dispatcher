@@ -65,6 +65,8 @@ pub struct Event {
     pub child_id: String,
     /// What the subagent was asked: its `lastUserInput`.
     pub child_task: String,
+    /// The transcript of the subagent, as its event names it.
+    pub child_transcript: String,
 }
 
 /// The event the hook reads, made from an event of agy. `None`: the event means
@@ -91,6 +93,8 @@ pub fn translate(raw: &Map<String, Value>) -> Option<Event> {
     let event = text("hookEventName");
     let name = match event.as_str() {
         // A child agent that ends its turn is not the end of the session's turn.
+        // A subagent that leaves work in the background is still at work.
+        "Stop" if child && raw.get("fullyIdle") == Some(&Value::Bool(false)) => "PostToolUse",
         "Stop" if child => "SubagentStop",
         "Stop" => match text("terminationReason").as_str() {
             "USER_CANCELED" => "Interrupt",
@@ -135,6 +139,7 @@ pub fn translate(raw: &Map<String, Value>) -> Option<Event> {
         } else {
             String::new()
         },
+        child_transcript: if child { transcript } else { String::new() },
     })
 }
 
@@ -167,16 +172,26 @@ pub fn note_agents(state: &mut Session, event: &Event, now: i64) {
     }
     let running = event.name != "SubagentStop";
     let task = clip(&oneline(&event.child_task), 80);
+    let transcript = Some(event.child_transcript.clone()).filter(|path| !path.is_empty());
     match state
         .agents
         .iter_mut()
         .find(|agent| agent.id == event.child_id)
     {
         Some(agent) => {
+            if running && !agent.running {
+                // A finished subagent at work again has a new task: its time starts anew.
+                agent.started = now;
+                if !task.is_empty() {
+                    agent.what = task;
+                }
+            } else if agent.what.is_empty() {
+                agent.what = task;
+            }
             agent.running = running;
             agent.updated = now;
-            if agent.what.is_empty() {
-                agent.what = task;
+            if transcript.is_some() {
+                agent.transcript = transcript;
             }
         }
         None => state.agents.push(SubAgent {
@@ -186,6 +201,7 @@ pub fn note_agents(state: &mut Session, event: &Event, now: i64) {
             running,
             started: now,
             updated: now,
+            transcript,
             ..SubAgent::default()
         }),
     }
@@ -209,9 +225,10 @@ pub fn children_ended(state: &mut Session) {
 }
 
 /// The transcript of subagent `child` of the session `root` whose transcript is
-/// `transcript`. agy keeps every conversation in a folder named after it
-/// (`brain/<conversation>/…`), the subagents' next to the root's.
-pub fn child_transcript(transcript: &str, root: &str, child: &str) -> Option<PathBuf> {
+/// `transcript`, for a subagent whose events have not named its own. agy keeps every
+/// conversation in a folder named after it (`brain/<conversation>/…`), the subagents'
+/// next to the root's.
+pub fn sibling_transcript(transcript: &str, root: &str, child: &str) -> Option<PathBuf> {
     let marker = format!("/{root}/");
     let at = transcript.find(&marker)?;
     let mut path = transcript[..at].to_string();
@@ -442,6 +459,12 @@ mod tests {
         assert_eq!(found.app, Some("antigravity"));
         assert_eq!(found.child_id, "k2");
         assert_eq!(found.child_task, "fix the test");
+        // A subagent that leaves work in the background goes on working.
+        let held = json!({"hookEventName": "Stop", "fullyIdle": false});
+        assert_eq!(
+            child(held).map(|event| event.name),
+            Some("PostToolUse".to_string())
+        );
         assert_eq!(
             child(json!({"hookEventName": "Stop"})).map(|event| event.name),
             Some("SubagentStop".to_string())
@@ -532,16 +555,47 @@ mod tests {
     }
 
     #[test]
-    fn child_transcript_lies_next_to_the_root_one() {
+    fn a_subagent_at_work_again_shows_its_new_task() {
+        let child = |name: &str, task: &str, transcript: &str| Event {
+            name: name.to_string(),
+            child: true,
+            child_id: "k1".to_string(),
+            child_task: task.to_string(),
+            child_transcript: transcript.to_string(),
+            ..Event::default()
+        };
+        let mut state = Session::default();
+        note_agents(
+            &mut state,
+            &child("PostToolUse", "audit CSS", "/b/k1/t.jsonl"),
+            100,
+        );
+        note_agents(&mut state, &child("SubagentStop", "audit CSS", ""), 200);
+        note_agents(
+            &mut state,
+            &child("PostToolUse", "test deployment", ""),
+            3800,
+        );
+        let agent = &state.agents[0];
+        assert_eq!(
+            (agent.what.as_str(), agent.started, agent.running),
+            ("test deployment", 3800, true)
+        );
+        // The transcript its events named stays known.
+        assert_eq!(agent.transcript.as_deref(), Some("/b/k1/t.jsonl"));
+    }
+
+    #[test]
+    fn sibling_transcript_lies_next_to_the_root_one() {
         let root =
             "/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript_full.jsonl";
         assert_eq!(
-            child_transcript(root, "c1", "k2"),
+            sibling_transcript(root, "c1", "k2"),
             Some(PathBuf::from(
                 "/h/.gemini/antigravity-cli/brain/k2/.system_generated/logs/transcript_full.jsonl"
             ))
         );
-        assert_eq!(child_transcript("/elsewhere/t.jsonl", "c1", "k2"), None);
+        assert_eq!(sibling_transcript("/elsewhere/t.jsonl", "c1", "k2"), None);
     }
 
     #[test]

@@ -185,10 +185,82 @@ pub fn close_exited(store: &Store) {
     close_exited_at(store, &settings, config::now());
 }
 
+/// Ends every session of agy whose process is gone, as `SessionEnd` would: the row says
+/// "closed" and its pane label goes. The status stays: a finished turn is still done and
+/// waits for review, an unfinished one shows as interrupted.
+///
+/// The store is read once without the lock to see whether anything has exited, and once
+/// more under it, where the decision is taken on fresh records: a session resumed by a
+/// new `agy` has recorded that process. The labels come off under the same lock
+/// ([`clear_labels`]).
 fn close_exited_at(store: &Store, settings: &Settings, now: i64) {
-    for (file, session) in store.all() {
-        if exited(&session) {
-            close(store, &file, &session, now, settings);
+    if !store.all().iter().any(|(_, session)| exited(session)) {
+        return;
+    }
+    let _lock = store.lock();
+    let mut sessions = store.all();
+    let mut closed = Vec::new();
+    for (at, (file, session)) in sessions.iter_mut().enumerate() {
+        if !exited(session) {
+            continue;
+        }
+        let ctx = Context {
+            agent: session.agent.clone(),
+            sid: session.session_id.clone(),
+            place: session.place.clone(),
+            process: session.process,
+            now,
+            ..Context::default()
+        };
+        let mut payload = serde_json::Map::new();
+        payload.insert("reason".to_string(), "process_gone".into());
+        let mut outcome = hook::step(Some(&*session), &payload, Action::End, &ctx);
+        antigravity::children_ended(&mut outcome.state);
+        if store::write_session(file, &outcome.state).is_err() {
+            continue;
+        }
+        if let Some(event) = &outcome.event {
+            let _ = store.append_event(event);
+        }
+        closed.push((at, session.updated));
+        *session = outcome.state;
+    }
+    if panes::enabled(settings) {
+        clear_labels(&sessions, &closed);
+    }
+}
+
+/// Takes the labels off the panes of the sessions just closed. `closed` holds the index
+/// of each in `sessions` and the time it was last updated before it closed.
+///
+/// A closed session is noticed late, so its pane may not be its own any more. The pane
+/// keeps its title when another open session has been seen in it since, and when the
+/// title is not the label of the closed session: set by hand, or by the program. This
+/// runs under the lock of the store, and a hook writes its session before it labels the
+/// pane, so a new session in the pane is either seen here or labels the pane after the
+/// old label has come off. A hook waits meanwhile, a few seconds at most when zellij
+/// does not answer.
+fn clear_labels(sessions: &[(PathBuf, Session)], closed: &[(usize, i64)]) {
+    let mut titles: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for &(at, updated) in closed {
+        let Some((_, session)) = sessions.get(at) else {
+            continue;
+        };
+        let Some((zellij, pane)) = panes::target(&session.place) else {
+            continue;
+        };
+        let taken = sessions.iter().enumerate().any(|(other, (_, them))| {
+            other != at && !them.ended && them.place == session.place && them.updated >= updated
+        });
+        if taken {
+            continue;
+        }
+        let known = titles
+            .entry(zellij.to_string())
+            .or_insert_with(|| panes::titles(zellij));
+        if known.get(pane) == Some(&panes::label(pane, session)) {
+            panes::clear(&session.place, true);
+            known.remove(pane);
         }
     }
 }
@@ -218,8 +290,9 @@ fn agy_held_too_long(session: &Session, now: i64, stale: i64) -> bool {
         .agents
         .iter()
         .filter(|agent| agent.running)
-        .filter_map(|agent| {
-            antigravity::child_transcript(transcript, &session.session_id, &agent.id)
+        .filter_map(|agent| match &agent.transcript {
+            Some(own) => Some(PathBuf::from(own)),
+            None => antigravity::sibling_transcript(transcript, &session.session_id, &agent.id),
         });
     let quiet_since = Some(PathBuf::from(transcript))
         .filter(|path| !transcript.is_empty() && path.is_absolute())
@@ -228,52 +301,6 @@ fn agy_held_too_long(session: &Session, now: i64, stale: i64) -> bool {
         .filter_map(|path| modified(&path))
         .fold(session.updated, i64::max);
     now - quiet_since >= stale
-}
-
-/// Ends a session whose agent process is gone, as `SessionEnd` would: the row says
-/// "closed" and its pane label goes. The status stays: a finished turn is still done
-/// and waits for review, an unfinished one shows as interrupted.
-///
-/// The decision is checked again under the lock: the session must still be open with
-/// the same process, and that process still gone. A session resumed meanwhile has
-/// recorded a process of its own. The pane keeps its label when another open session has
-/// been seen in it since: the pane is that session's now.
-fn close(store: &Store, file: &Path, seen: &Session, now: i64, settings: &Settings) {
-    let lock = store.lock();
-    let Some(old) = store::read_session(file) else {
-        return;
-    };
-    if old.process != seen.process || !exited(&old) {
-        return;
-    }
-    let ctx = Context {
-        agent: old.agent.clone(),
-        sid: old.session_id.clone(),
-        place: old.place.clone(),
-        now,
-        ..Context::default()
-    };
-    let mut payload = serde_json::Map::new();
-    payload.insert("reason".to_string(), "process_gone".into());
-    let mut outcome = hook::step(Some(&old), &payload, Action::End, &ctx);
-    antigravity::children_ended(&mut outcome.state);
-    if store::write_session(file, &outcome.state).is_err() {
-        return;
-    }
-    if let Some(event) = &outcome.event {
-        let _ = store.append_event(event);
-    }
-    let place = outcome.state.place;
-    let taken = store.all().into_iter().any(|(other, session)| {
-        other.as_path() != file
-            && !session.ended
-            && session.place == place
-            && session.updated >= old.updated
-    });
-    drop(lock);
-    if panes::enabled(settings) && !taken {
-        panes::clear_label(&place);
-    }
 }
 
 /// Ends a turn that waited for background work as a `Stop` of the agent would: the
@@ -300,10 +327,12 @@ fn finish(
     if old.updated != seen.updated || !still(&old) {
         return false;
     }
+    // No hook is behind this end of the turn: the agent's process stays as recorded.
     let ctx = Context {
         agent: old.agent.clone(),
         sid: old.session_id.clone(),
         place: old.place.clone(),
+        process: old.process,
         now,
         notify_min_sec: settings.int("DISP_NOTIFY_MIN_SEC", 120),
         ..Context::default()
@@ -443,6 +472,7 @@ fn claude_agent(dir: &Path, id: String, now: i64, stale: i64) -> Option<Found> {
         started,
         updated,
         id,
+        transcript: None,
     };
     // Отметку об окончании Claude Code ставит агентам, запущенным инструментом Agent:
     // у них в meta.json есть `toolUseId`.
@@ -883,37 +913,83 @@ mod tests {
         assert!(!agy_held_too_long(&session, now + 3600, 1800));
     }
 
-    #[test]
-    fn agy_session_resumed_meanwhile_is_not_closed() {
-        // Without /proc no process is ever known to be gone.
-        if !Path::new("/proc/self/stat").exists() {
-            return;
-        }
-        let scratch = Scratch::new("agyclose");
-        let (store, settings) = scratch.store();
-        let file = store.session_file(antigravity::AGENT, "c1");
-        // This very process with a start time it does not have: one that is gone.
-        let session = |start: u64| Session {
+    /// This very process as the hook would record it; `None` without /proc.
+    fn this_process() -> Option<crate::model::AgentProcess> {
+        let stat = fs::read_to_string("/proc/self/stat").ok()?;
+        // Field 22, the start time; the fields after the name start with field 3.
+        let start = stat[stat.rfind(')')? + 1..]
+            .split_whitespace()
+            .nth(19)?
+            .parse()
+            .ok()?;
+        Some(crate::model::AgentProcess {
+            pid: std::process::id(),
+            start,
+        })
+    }
+
+    fn agy_session(sid: &str, process: Option<crate::model::AgentProcess>) -> Session {
+        Session {
             agent: antigravity::AGENT.to_string(),
-            session_id: "c1".to_string(),
+            session_id: sid.to_string(),
             status: Status::Done,
             updated: 100,
-            process: Some(crate::model::AgentProcess {
-                pid: std::process::id(),
-                start,
-            }),
+            process,
             ..Session::default()
+        }
+    }
+
+    #[test]
+    fn agy_sessions_close_once_their_agy_is_gone() {
+        let Some(alive) = this_process() else {
+            return;
         };
-        let read = || store::read_session(&file).unwrap_or_default();
-        // The sweep saw the old process gone, and the session was resumed by another one
-        // within the same second before the sweep got the lock.
-        let seen = session(0);
-        assert!(store::write_session(&file, &session(1)).is_ok());
-        close(&store, &file, &seen, 200, &settings);
-        assert!(!read().ended);
-        assert!(store::write_session(&file, &seen).is_ok());
-        close(&store, &file, &seen, 200, &settings);
-        assert_eq!((read().ended, read().status), (true, Status::Done));
+        // The same pid with a start time it does not have: a process that is gone.
+        let gone = crate::model::AgentProcess { start: 0, ..alive };
+        let scratch = Scratch::new("agyclose");
+        let (store, settings) = scratch.store();
+        let mut accepted = agy_session("accepted", Some(gone));
+        accepted.accepted = true;
+        for session in [
+            agy_session("alive", Some(alive)),
+            agy_session("gone", Some(gone)),
+            accepted,
+        ] {
+            let file = store.session_file(antigravity::AGENT, &session.session_id);
+            assert!(store::write_session(&file, &session).is_ok());
+        }
+        close_exited_at(&store, &settings, 200);
+        let read = |sid: &str| {
+            store::read_session(&store.session_file(antigravity::AGENT, sid)).unwrap_or_default()
+        };
+        assert!(!read("alive").ended);
+        let closed = read("gone");
+        assert_eq!(
+            (closed.ended, closed.status, closed.process),
+            (true, Status::Done, Some(gone))
+        );
+        let closed = read("accepted");
+        assert_eq!((closed.ended, closed.accepted), (true, true));
+    }
+
+    #[test]
+    fn agy_hold_ended_by_the_sweep_keeps_the_process() {
+        let Some(alive) = this_process() else {
+            return;
+        };
+        let scratch = Scratch::new("agykeep");
+        let (store, settings) = scratch.store();
+        let mut session = agy_session("held", Some(alive));
+        session.status = Status::Working;
+        session.awaiting = Some(100);
+        let file = store.session_file(antigravity::AGENT, "held");
+        assert!(store::write_session(&file, &session).is_ok());
+        sweep_at(&store, &settings, 100 + 1800, &scratch.0.join("codex"));
+        let done = store::read_session(&file).unwrap_or_default();
+        assert_eq!(
+            (done.status, done.ended, done.process),
+            (Status::Done, false, Some(alive))
+        );
     }
 
     #[test]

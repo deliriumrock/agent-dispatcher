@@ -96,7 +96,8 @@ your answer looks as if it is working, and an interrupted turn stays â€œworkingâ
 the next prompt. agy does not report its exit either; on Linux the dispatcher
 notices that the process is gone and marks the session closed, an accepted one
 included, and `disp ok --ended` checks for that itself. The label comes off the pane
-only if no other session has turned up in that pane since. The hook does not
+only if no other session has turned up in that pane since and the pane still carries
+that label. The hook does not
 subscribe to `PreToolUse`: agy blocks the tool when such a hook fails or prints
 anything.
 

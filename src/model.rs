@@ -156,6 +156,9 @@ pub struct SubAgent {
     /// Когда агент последний раз что-то записал, unix-секунды.
     #[serde(default)]
     pub updated: i64,
+    /// The transcript of the agent, when its own events name it (Antigravity CLI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
 }
 
 /// Подзадача сессии (у Claude Code — события TaskCreated и TaskCompleted).

@@ -292,6 +292,7 @@ mod tests {
                 running: true,
                 started: NOW - 420,
                 updated: NOW - 5,
+                transcript: None,
             },
             SubAgent {
                 id: "a2".to_string(),
