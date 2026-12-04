@@ -368,6 +368,19 @@ fn apply(file: &Path, agent: &str, block: &Value, me: &Me) -> Result<(String, bo
         merge(&mut doc, block, agent, me)
     }
     .ok_or_else(unreadable)?;
+    if change == Change::Foreign {
+        return Err(Error::Msg(tr!(
+            "{shown} already has a hook named \"{AGY_HOOK}\" that runs other commands, \
+             nothing changed. Rename that hook, or add the block from `disp config {agent}` \
+             under another name",
+            "в {shown} уже есть хук с именем «{AGY_HOOK}», который запускает другие команды, \
+             ничего не изменено. Переименуй тот хук или добавь блок из `disp config {agent}` \
+             под другим именем",
+            "у {shown} уже є хук з іменем «{AGY_HOOK}», який запускає інші команди, нічого не \
+             змінено. Перейменуй той хук або додай блок із `disp config {agent}` під іншим \
+             іменем"
+        )));
+    }
     if change == Change::None {
         let message = tr!(
             "disp hooks are already in {shown}, nothing to change",
@@ -480,6 +493,8 @@ enum Change {
     Added,
     /// A hook of an earlier install was repaired or a repeat was removed.
     Updated,
+    /// The place of the disp hook is taken by a foreign one: nothing may change.
+    Foreign,
 }
 
 /// Brings the disp hooks of one agent in line with the block.
@@ -525,19 +540,35 @@ fn merge(doc: &mut Value, block: &Value, agent: &str, me: &Me) -> Option<Change>
 
 /// Brings the disp hook of Antigravity CLI in line with the block.
 ///
-/// agy keeps named hooks side by side (`{"<name>": {"<event>": [...]}}`). disp owns the
-/// one named `disp` and writes it whole, so a hook of an earlier install gets the path
-/// of this program and the events of this version. Hooks under other names stay as they
-/// are. A stable name of this program that the hook already uses (a link kept by a
-/// package manager, `disp` from `PATH`) stays, as for the other agents, and so does an
-/// `enabled` the user set. `None` when the document is not an object of hooks.
+/// agy keeps named hooks side by side (`{"<name>": {"<event>": [...]}}`), and the user
+/// names them. disp writes the one named `disp` whole, so a hook of an earlier install
+/// gets the path of this program and the events of this version — but only when every
+/// command in it is a call of disp for agy. A hook of that name that runs anything else
+/// is the user's own: it stays as it is ([`Change::Foreign`]). Hooks under other names
+/// stay as they are too. A stable name of this program that the hook already uses (a
+/// link kept by a package manager, `disp` from `PATH`) stays, as for the other agents,
+/// and so does an `enabled` the user set. `None` when the document is not an object of
+/// hooks.
 fn merge_agy(doc: &mut Value, wanted_block: &Value, me: &Me) -> Option<Change> {
     let hooks = doc.as_object_mut()?;
     let present = hooks.get(AGY_HOOK);
     if present.is_some_and(|present| !present.is_object()) {
         return None;
     }
-    let mut wanted = match present.and_then(|present| agy_alias(present, me)) {
+    let calls = present.map(|present| agy_calls(present, me));
+    if calls
+        .as_ref()
+        .is_some_and(|calls| calls.iter().any(Option::is_none))
+    {
+        return Some(Change::Foreign);
+    }
+    let alias = calls
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|(kind, _)| *kind == Kind::Alias)
+        .map(|(_, program)| program);
+    let mut wanted = match alias {
         Some(program) => block(
             antigravity::AGENT,
             &hook_command(&program, antigravity::AGENT),
@@ -560,22 +591,28 @@ fn merge_agy(doc: &mut Value, wanted_block: &Value, me: &Me) -> Option<Change> {
     Some(change)
 }
 
-/// The program word of the disp hook of Antigravity CLI, as written, when it is a
-/// stable name of this program ([`Kind::Alias`]).
-fn agy_alias(hook: &Value, me: &Me) -> Option<String> {
-    let command = hook
-        .as_object()?
-        .values()
+/// Every handler of a named hook of Antigravity CLI as a call of disp for agy: what its
+/// program word points at and the word as written. `None` for a handler that is not
+/// such a call.
+fn agy_calls(hook: &Value, me: &Me) -> Vec<Option<(Kind, String)>> {
+    let handlers = hook
+        .as_object()
+        .into_iter()
+        .flat_map(|events| events.values())
         .filter_map(Value::as_array)
         .flatten()
         .flat_map(|entry| match entry.get("hooks").and_then(Value::as_array) {
-            Some(handlers) => handlers.iter().collect::<Vec<_>>(),
+            Some(group) => group.iter().collect::<Vec<_>>(),
             None => vec![entry],
+        });
+    handlers
+        .map(|handler| {
+            let command = handler.get("command")?.as_str()?;
+            let call_text = command.strip_suffix(" || true").unwrap_or(command);
+            let call = disp_call(call_text, antigravity::AGENT, me)?;
+            Some((call.kind, call_text[call.program].to_string()))
         })
-        .find_map(|handler| handler.get("command")?.as_str())?;
-    let call_text = command.strip_suffix(" || true").unwrap_or(command);
-    let call = disp_call(call_text, antigravity::AGENT, me)?;
-    (call.kind == Kind::Alias).then(|| call_text[call.program].to_string())
+        .collect()
 }
 
 /// Puts the disp hooks of one event in order and returns whether anything changed.
@@ -1437,6 +1474,34 @@ mod tests {
     }
 
     #[test]
+    fn agy_merge_leaves_a_foreign_hook_of_the_same_name_alone() {
+        let me = me("/bin/disp");
+        let wanted = block("agy", &me.command("agy")).unwrap_or_default();
+        let theirs = json!({"disp": {"PreToolUse": [{"matcher": "*", "hooks": [
+            {"command": "./check-project.sh"}
+        ]}]}});
+        let mut doc = theirs.clone();
+        assert_eq!(merge_agy(&mut doc, &wanted, &me), Some(Change::Foreign));
+        assert_eq!(doc, theirs);
+        // One foreign handler next to disp calls is enough to keep the hook.
+        let mut mixed = wanted.clone();
+        if let Some(stop) = mixed["disp"]["Stop"].as_array_mut() {
+            stop.push(json!({"command": "notify-send done"}));
+        }
+        let before = mixed.clone();
+        assert_eq!(merge_agy(&mut mixed, &wanted, &me), Some(Change::Foreign));
+        assert_eq!(mixed, before);
+
+        let dir = scratch("agy-foreign");
+        let file = dir.join("hooks.json");
+        assert!(fs::write(&file, format!("{}\n", pretty(&theirs))).is_ok());
+        assert!(apply(&file, "agy", &wanted, &me).is_err());
+        assert_eq!(read_json(&file), theirs);
+        assert!(!backup_path(&file, 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn agy_merge_keeps_a_stable_name_of_this_program() {
         let dir = scratch("agy-stable");
         let (store, bin) = (dir.join("store"), dir.join("bin"));
@@ -1453,6 +1518,14 @@ mod tests {
         let wanted = block("agy", &me.command("agy")).unwrap_or_default();
         let mut doc = block("agy", &hook_command("disp", "agy")).unwrap_or_default();
         assert_eq!(merge_agy(&mut doc, &wanted, &me), Some(Change::None));
+        assert_eq!(
+            doc.pointer("/disp/SessionStart/0/command"),
+            Some(&json!("disp hook agy >/dev/null 2>&1 || true"))
+        );
+        // The stable name may stand in any handler, not only the first one.
+        let mut doc = wanted.clone();
+        doc["disp"]["Stop"][0]["command"] = json!(hook_command("disp", "agy"));
+        assert_eq!(merge_agy(&mut doc, &wanted, &me), Some(Change::Updated));
         assert_eq!(
             doc.pointer("/disp/SessionStart/0/command"),
             Some(&json!("disp hook agy >/dev/null 2>&1 || true"))

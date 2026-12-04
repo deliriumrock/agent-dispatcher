@@ -86,12 +86,14 @@ and are not visible.
 
 Antigravity CLI (`agy`) has fewer hook events than the other agents. `disp install
 agy` writes a hook named `disp` into `~/.gemini/config/hooks.json`, and agy picks
-it up without a restart. The table shows when a turn starts and ends, and the
-end of a turn as interrupted or failed, with the reason. agy reports neither a
-permission prompt nor an Esc in the middle of a turn: a session that waits for your
+it up without a restart; a hook of that name that runs anything else is left
+alone. The table shows when a turn starts and ends, and the end of a turn as
+interrupted or failed (a spent quota, a limit), with the reason. agy reports neither
+a permission prompt nor an Esc in the middle of a turn: a session that waits for your
 answer looks as if it is working, and an interrupted turn stays “working” until the
-next prompt. The hook does not subscribe to `PreToolUse`: agy blocks the tool when
-such a hook fails or prints anything.
+next prompt. agy does not report its exit either; the dispatcher notices that the
+process is gone and marks the session closed. The hook does not subscribe to
+`PreToolUse`: agy blocks the tool when such a hook fails or prints anything.
 
 Agents that a session starts itself are listed under its row: Claude Code
 subagents (type and task description) and Codex child agents (name and task).

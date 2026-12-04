@@ -639,11 +639,47 @@ check "agy: отмена — ход прерван" "done/ход прерван"
 ag 30500 PreInvocation
 ag 30510 Stop '"terminationReason":"ERROR","error":"generating and executing: transport error (HTTP 429): Individual quota reached. Resets in 4h.: RESOURCE_EXHAUSTED (code 429)"'
 check "agy: сбой с понятной причиной" "error/Individual quota reached. Resets in 4h." "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
+AGC="0c1d2e3f-0000-4000-8000-00000000a6f2" ag 30520 PostToolUse
+check "agy: работа субагента не снимает сбой сессии" "error/Individual quota reached. Resets in 4h." "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
+ag 30600 PreInvocation
+ag 30610 Stop '"terminationReason":"MAX_TOKEN_BUDGET_EXCEEDED","fullyIdle":true'
+check "agy: предел токенов — сбой с причиной" "error/превышен бюджет токенов" "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
+# A turn held for background work that the session stays silent on is ended by the sweep
+# (DISP_STALE_MIN=1 from section 13; the transcript is fresh, hence the real clock).
+ag 30700 PreInvocation
+ag 30710 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":false'
+check "agy: ход ждёт фоновую работу" "working" "$(field "agy-$AG" .status)"
+DISP_NOW=$(($(date +%s) + 30)) "$DISP" ls >/dev/null
+check "agy: пока молчание короче порога, ход ждёт" "working" "$(field "agy-$AG" .status)"
+DISP_NOW=$(($(date +%s) + 120)) "$DISP" ls >/dev/null
+settle
+check "agy: молчание дольше порога — ход окончен сверкой" "done" "$(field "agy-$AG" .status)"
 # The Antigravity app keeps its transcripts apart from the CLI: such a session has no pane.
 AGA="0c1d2e3f-0000-4000-8000-00000000a6f3"
 printf '{"conversationId":"%s","cwd":"%s","transcriptPath":"%s/.gemini/antigravity/brain/%s/transcript_full.jsonl","hookEventName":"PreInvocation","lastUserInput":"x"}' \
   "$AGA" "$T/site-31" "$T" "$AGA" | env ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=5 "$DISP" hook agy
 check "agy в приложении Antigravity: место — приложение" "antigravity" "$(field "agy-$AGA" .where)"
+printf '{"conversationId":"k1","rootConversationId":"%s","cwd":"%s","hookEventName":"PostToolUse"}' \
+  "$AGA" "$T/site-31" | env ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=5 "$DISP" hook agy
+check "agy: событие субагента не уводит сессию в панель" "antigravity" "$(field "agy-$AGA" .where)"
+# agy sends no end of the session: the sweep closes it once the agy process is gone.
+AGP="0c1d2e3f-0000-4000-8000-00000000a6f4"
+mkdir -p "$T/agy-bin"
+printf '#!/bin/sh\n"%s" hook agy\nexit 0\n' "$(readlink -f "$DISP")" >"$T/agy-bin/agy"
+chmod +x "$T/agy-bin/agy"
+agp() { # agp <now> <event> [поля…] — событие сессии $AGP от процесса по имени agy
+  printf '{"conversationId":"%s","cwd":"%s","hookEventName":"%s","lastUserInput":"Собери релиз"%s}' \
+    "$AGP" "$T/site-31" "$2" "${3:+,$3}" | env DISP_NOW="$1" ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=6 "$T/agy-bin/agy"
+}
+agp 31000 PreInvocation
+agp 31010 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+check "agy: хук запомнил процесс agy" "true" "$(field "agy-$AGP" '.process.pid > 0')"
+"$DISP" ls >/dev/null
+settle
+check "agy: процесса agy нет — сессия закрыта, ход по-прежнему готов" "true/done/process_gone" \
+  "$(field "agy-$AGP" '"\(.ended)/\(.status)/\(.end_reason)"')"
+"$DISP" ok --ended >/dev/null
+check "agy: закрытую сессию убирает ok --ended" "true" "$(field "agy-$AGP" .accepted)"
 AH="$T/agy-conf/hooks.json"
 mkdir -p "$T/agy-conf"
 printf '{"lint":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"./lint.sh"}]}]}}\n' >"$AH"
@@ -652,6 +688,13 @@ check "install agy: свой блок рядом с чужим, без PreToolUs
   "$(jq -r '"\(keys | join(","))/\(.disp | length)/\(.disp.PreToolUse)"' "$AH")"
 has "install agy: команда всегда успешна и молчит" "hook agy >/dev/null 2>&1 || true" "$(jq -r '.disp.Stop[0].command' "$AH")"
 has "install antigravity = install agy: менять нечего" "изменений нет" "$(DISP_AGY_HOOKS="$AH" "$DISP" install antigravity)"
+# A hook the user named "disp" for something else is not ours to rewrite.
+AF="$T/agy-conf/foreign.json"
+printf '{"disp":{"PreToolUse":[{"matcher":"*","hooks":[{"command":"./check.sh"}]}]}}\n' >"$AF"
+out="$(DISP_AGY_HOOKS="$AF" "$DISP" install agy 2>&1)"
+check "install agy: чужой хук с именем disp не тронут, код 1" "1/./check.sh" \
+  "$(DISP_AGY_HOOKS="$AF" "$DISP" install agy >/dev/null 2>&1; echo $?)/$(jq -r '.disp.PreToolUse[0].hooks[0].command' "$AF")"
+has "install agy: объясняет, что делать" "уже есть хук с именем «disp»" "$out"
 
 echo
 echo "итого: ok=$pass fail=$fail"

@@ -20,11 +20,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::antigravity;
 use crate::config::{self, Settings, env_nonempty};
 use crate::hook::{self, Action, Context};
 use crate::model::{Session, Status, SubAgent};
 use crate::notify;
 use crate::observe;
+use crate::panes;
+use crate::procs;
 use crate::store::{self, Store};
 
 /// Сколько законченных агентов одной сессии помнить: у ревью кода их бывает несколько
@@ -63,6 +66,10 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
         observe::codex_children(&codex_home.join("sessions"), &parents, now, stale)
     };
     for (file, session) in open {
+        if session.agent == antigravity::AGENT {
+            agy(store, settings, &file, &session, now, stale);
+            continue;
+        }
         let found = match session.agent.as_str() {
             "claude" => match session.transcript.as_deref() {
                 Some(transcript) if !transcript.is_empty() => {
@@ -82,7 +89,9 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
             _ => continue,
         };
         if held_too_long(&session, &found, now, stale) {
-            finish(store, settings, &file, &session, now, stale);
+            finish(store, settings, &file, &session, now, |old: &Session| {
+                claude_held_too_long(old, now, stale)
+            });
         }
         let agents = keep(
             found.into_iter().map(|found| found.agent).collect(),
@@ -148,33 +157,104 @@ fn held_too_long(session: &Session, found: &[Found], now: i64, stale: i64) -> bo
     now - quiet_since >= GRACE_SEC && answered(transcript, TRANSCRIPT_TAIL)
 }
 
-/// Завершает ход, который ждал фоновой работы, как это сделал бы Stop от Claude Code:
-/// статус «готово» и уведомление о конце хода. Возвращает, завершён ли ход.
+/// [`held_too_long`] for a Claude Code session as its files are now.
+fn claude_held_too_long(session: &Session, now: i64, stale: i64) -> bool {
+    let found = session
+        .transcript
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .map(|transcript| claude_found(Path::new(transcript), now, stale))
+        .unwrap_or_default();
+    held_too_long(session, &found, now, stale)
+}
+
+/// Antigravity CLI: closes a session whose `agy` is gone, and ends a turn held for
+/// background work that the session stays silent on.
 ///
-/// Пока сверка ждала блокировку, Claude Code мог продолжить ход. Начало своего
-/// инструмента он пишет только в транскрипт, хука нет, так что одной записи сессии мало:
-/// под блокировкой заново проверяется всё, на чём сверка основала решение (`held_too_long`
-/// по свежим файлам агентов и транскрипта), и что сессию никто не трогал с тех пор, как её
-/// видела сверка.
+/// agy reports no end of the session, so a session left after `agy` exits would keep
+/// its pane, and `disp ok --ended` would skip it. The process the hook recorded tells:
+/// once it is gone, the session ends as it would on `SessionEnd`. A turn that waits for
+/// background work (`fullyIdle` false) is held while events keep coming — a subagent
+/// reports its own work — or the transcript changes; after `stale` seconds of silence it
+/// ends as done, as a Claude Code turn held for a server does.
+fn agy(store: &Store, settings: &Settings, file: &Path, session: &Session, now: i64, stale: i64) {
+    if session.process.is_some_and(procs::gone) {
+        close(store, file, session, now, settings);
+    } else if agy_held_too_long(session, now, stale) {
+        finish(store, settings, file, session, now, |old: &Session| {
+            agy_held_too_long(old, now, stale)
+        });
+    }
+}
+
+/// A held turn of agy that the session has been silent on for `stale` seconds.
+fn agy_held_too_long(session: &Session, now: i64, stale: i64) -> bool {
+    if session.awaiting.is_none() || session.status != Status::Working {
+        return false;
+    }
+    let quiet_since = session
+        .transcript
+        .as_deref()
+        .filter(|path| !path.is_empty())
+        .and_then(|transcript| modified(Path::new(transcript)))
+        .into_iter()
+        .fold(session.updated, i64::max);
+    now - quiet_since >= stale
+}
+
+/// Ends a session whose agent process is gone, as `SessionEnd` would: the row says
+/// "closed" and its pane label goes. The status stays: a finished turn is still done
+/// and waits for review, an unfinished one shows as interrupted.
+fn close(store: &Store, file: &Path, seen: &Session, now: i64, settings: &Settings) {
+    let lock = store.lock();
+    let Some(old) = store::read_session(file).filter(tracked) else {
+        return;
+    };
+    if old.updated != seen.updated {
+        return;
+    }
+    let ctx = Context {
+        agent: old.agent.clone(),
+        sid: old.session_id.clone(),
+        place: old.place.clone(),
+        now,
+        ..Context::default()
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("reason".to_string(), "process_gone".into());
+    let outcome = hook::step(Some(&old), &payload, Action::End, &ctx);
+    if store::write_session(file, &outcome.state).is_err() {
+        return;
+    }
+    if let Some(event) = &outcome.event {
+        let _ = store.append_event(event);
+    }
+    drop(lock);
+    if panes::enabled(settings) {
+        panes::clear(&outcome.state.place, false);
+    }
+}
+
+/// Завершает ход, который ждал фоновой работы, как это сделал бы Stop от агента: статус
+/// «готово» и уведомление о конце хода. Возвращает, завершён ли ход.
+///
+/// Пока сверка ждала блокировку, агент мог продолжить ход. Начало своего инструмента
+/// Claude Code пишет только в транскрипт, хука нет, так что одной записи сессии мало:
+/// под блокировкой заново проверяется всё, на чём сверка основала решение (`still` по
+/// свежим файлам), и что сессию никто не трогал с тех пор, как её видела сверка.
 fn finish(
     store: &Store,
     settings: &Settings,
     file: &Path,
     seen: &Session,
     now: i64,
-    stale: i64,
+    still: impl Fn(&Session) -> bool,
 ) -> bool {
     let lock = store.lock();
     let Some(old) = store::read_session(file) else {
         return false;
     };
-    let found = old
-        .transcript
-        .as_deref()
-        .filter(|path| !path.is_empty())
-        .map(|transcript| claude_found(Path::new(transcript), now, stale))
-        .unwrap_or_default();
-    if old.updated != seen.updated || !held_too_long(&old, &found, now, stale) {
+    if old.updated != seen.updated || !still(&old) {
         return false;
     }
     let ctx = Context {
@@ -652,7 +732,8 @@ mod tests {
             &format!("{{\"type\":\"user\"}}\n{ANSWER}\n{TOOL}\n"),
         );
         stamp(&transcript, now);
-        assert!(!finish(&store, &settings, &file, &seen, now, 1800));
+        let still = |old: &Session| claude_held_too_long(old, now, 1800);
+        assert!(!finish(&store, &settings, &file, &seen, now, still));
         assert_eq!(status(&file), Some(Status::Working));
 
         // Команда доработала, ответ закончен, и Claude Code снова молчит.
@@ -661,7 +742,7 @@ mod tests {
             &format!("{{\"type\":\"user\"}}\n{TOOL}\n{ANSWER}\n"),
         );
         stamp(&transcript, now - GRACE_SEC);
-        assert!(finish(&store, &settings, &file, &seen, now, 1800));
+        assert!(finish(&store, &settings, &file, &seen, now, still));
         assert_eq!(status(&file), Some(Status::Done));
     }
 

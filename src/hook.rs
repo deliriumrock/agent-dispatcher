@@ -269,7 +269,8 @@ pub fn step(
             }
         }
         Action::Tool => {
-            // Инструмент фонового субагента не оживляет законченный ход.
+            // Инструмент фонового субагента не оживляет законченный ход — ни готовый, ни
+            // оборвавшийся сбоем: его причина остаётся видна, пока не продолжит сама сессия.
             let own_tool = thread.is_empty();
             // A tool ran, so the thread that ran it got its answer. Another thread may
             // still be waiting for one.
@@ -278,8 +279,8 @@ pub fn step(
                 s.detail = asked.clone();
             } else if answered && !own_tool && before == Status::Waiting {
                 go_on(&mut s);
-            } else if matches!(before, Status::Waiting | Status::Idle | Status::Error)
-                || (before == Status::Done && own_tool)
+            } else if matches!(before, Status::Waiting | Status::Idle)
+                || (matches!(before, Status::Done | Status::Error) && own_tool)
             {
                 s.status = Status::Working;
                 s.detail.clear();
@@ -642,12 +643,15 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     // Antigravity CLI names its events and fields its own way: they are translated into
     // the shape of the other agents first.
     let translated;
+    let mut agy_app = None;
+    let mut agy_child = false;
     let (event, payload) = if agent == antigravity::AGENT {
-        let Some((event, payload)) = antigravity::translate(raw_payload) else {
+        let Some(agy) = antigravity::translate(raw_payload) else {
             return Ok(());
         };
-        translated = payload;
-        (event, &translated)
+        (agy_app, agy_child) = (agy.app, agy.child);
+        translated = agy.payload;
+        (agy.name, &translated)
     } else {
         let event = match text_of(raw_payload, &["hook_event_name"]) {
             name if name.is_empty() => event_arg.to_string(),
@@ -735,25 +739,28 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         detect::CodexHost::Agent
     };
     let app = match agent.as_str() {
-        antigravity::AGENT => antigravity::app_place(&transcript),
+        antigravity::AGENT => agy_app,
         _ => detect::app_place(&agent),
     };
+    let stored_place = before
+        .as_ref()
+        .map(|session| session.place.clone())
+        .filter(|known| !known.is_empty() && known != "?");
     let place = match (app, codex_host) {
         (Some(app), _) => app.to_string(),
         (None, detect::CodexHost::Editor) => "vscode".to_string(),
-        (None, detect::CodexHost::Daemon) => {
-            let stored = before
-                .as_ref()
-                .map(|session| session.place.clone())
-                .filter(|known| !known.is_empty() && known != "?");
-            match stored {
-                Some(known) if !boundary => known,
-                stored => {
-                    detect::codex_place(&cwd, stored.as_deref()).unwrap_or_else(|| "?".to_string())
-                }
+        (None, detect::CodexHost::Daemon) => match stored_place {
+            Some(known) if !boundary => known,
+            stored => {
+                detect::codex_place(&cwd, stored.as_deref()).unwrap_or_else(|| "?".to_string())
             }
-        }
-        (None, detect::CodexHost::Agent) => detect::place(),
+        },
+        // A subagent of agy keeps the place its session already has: the session is
+        // where its root conversation runs.
+        (None, detect::CodexHost::Agent) => match stored_place {
+            Some(known) if agy_child => known,
+            _ => detect::place(),
+        },
     };
 
     // Название от агента ищем до блокировки: опрос zellij небыстрый. События инструментов

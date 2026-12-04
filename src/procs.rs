@@ -122,6 +122,17 @@ pub fn agy_process() -> Option<AgentProcess> {
     agy_process_from(Path::new("/proc"), std::os::unix::process::parent_id())
 }
 
+/// Whether the agent process is gone: no process with its number and start time.
+/// `false` where `/proc` cannot tell (macOS).
+pub fn gone(process: AgentProcess) -> bool {
+    gone_in(Path::new("/proc"), process)
+}
+
+fn gone_in(proc: &Path, process: AgentProcess) -> bool {
+    proc.join("stat").exists()
+        && read_stat(proc, process.pid).is_none_or(|stat| stat.start != process.start)
+}
+
 fn agy_process_from(proc: &Path, parent: u32) -> Option<AgentProcess> {
     let mut pid = parent;
     for _ in 0..4 {
@@ -498,6 +509,18 @@ mod tests {
             })
         );
         assert_eq!(agy_process_from(&proc.root, 200), None);
+
+        let alive = AgentProcess {
+            pid: 100,
+            start: 50,
+        };
+        assert!(!gone_in(&proc.root, alive));
+        assert!(gone_in(&proc.root, AgentProcess { start: 49, ..alive }));
+        assert!(gone_in(&proc.root, AgentProcess { pid: 300, ..alive }));
+        assert!(!gone_in(
+            &proc.root.join("none"),
+            AgentProcess { pid: 300, ..alive }
+        ));
 
         let procs = Procs::scan_in(&proc.root, 100);
         let mut s = session("agy", "c1", "/w", "zellij:dev#1");

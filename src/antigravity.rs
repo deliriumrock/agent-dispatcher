@@ -10,13 +10,17 @@
 //! - the first model call of a turn (`PreInvocation` with `invocationNum` 0) starts it,
 //!   and `lastUserInput` is the prompt;
 //! - every other event means the agent is working;
-//! - `Stop` ends it, and `terminationReason` says how: `USER_CANCELED` is an interrupt,
-//!   `ERROR` a failure with the text in `error`. With `fullyIdle` false the agent still
-//!   has background work (a subagent, a command), so the turn is held like a Claude Code
-//!   turn that waits for its own background work.
+//! - `Stop` ends it, and `terminationReason` says how: `USER_CANCELED` is an interrupt;
+//!   `ERROR` and the limits (`MAX_INVOCATIONS`, `MAX_FORCED_INVOCATIONS`,
+//!   `MAX_TOKEN_BUDGET_EXCEEDED`) are a failure with the reason. With `fullyIdle` false
+//!   the agent still has background work (a subagent, a command), so the turn is held
+//!   like a Claude Code turn that waits for its own background work; the sweep ends the
+//!   hold when the session stays silent (`crate::agents`).
 //!
 //! agy reports neither a permission request nor the end of the session, and an Esc in
 //! the middle of a turn sends no `Stop`. A permission prompt therefore shows as work.
+//! The hook records the `agy` process instead, and the sweep closes the session once
+//! that process is gone.
 //!
 //! A hook may not fail or print anything on `PreToolUse`: agy reads a failure or `{}` as
 //! a refusal and does not run the tool. `disp install agy` leaves that event out and
@@ -40,9 +44,24 @@ pub const AGENT: &str = "agy";
 /// How many bytes from the end of the transcript to read for the last answer.
 const TRANSCRIPT_TAIL: u64 = 512 * 1024;
 
-/// The event name and payload the hook reads, made from an event of agy. `None`: the
-/// event means nothing to the dispatcher.
-pub fn translate(raw: &Map<String, Value>) -> Option<(String, Map<String, Value>)> {
+/// An event of agy in the shape the hook reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Event {
+    /// The event name of the other agents: `UserPromptSubmit`, `PostToolUse`, `Stop`, ….
+    pub name: String,
+    /// The payload with the field names of the other agents.
+    pub payload: Map<String, Value>,
+    /// The app that runs the session, by the folder of the transcript ([`app_place`]).
+    /// A subagent writes its transcript next to the one of its root, so its event tells
+    /// the app as well.
+    pub app: Option<&'static str>,
+    /// Whether the event comes from a subagent rather than the session itself.
+    pub child: bool,
+}
+
+/// The event the hook reads, made from an event of agy. `None`: the event means
+/// nothing to the dispatcher.
+pub fn translate(raw: &Map<String, Value>) -> Option<Event> {
     let text = |key: &str| raw.get(key).map(value_text).unwrap_or_default();
     let conversation = text("conversationId");
     let root = match text("rootConversationId") {
@@ -67,8 +86,9 @@ pub fn translate(raw: &Map<String, Value>) -> Option<(String, Map<String, Value>
         "Stop" if child => return None,
         "Stop" => match text("terminationReason").as_str() {
             "USER_CANCELED" => "Interrupt",
-            "ERROR" => {
-                payload.insert("error".to_string(), json!(readable_error(&text("error"))));
+            reason if failure(reason, &text("error")).is_some() => {
+                let error = failure(reason, &text("error")).unwrap_or_default();
+                payload.insert("error".to_string(), json!(error));
                 "StopFailure"
             }
             _ => {
@@ -96,7 +116,39 @@ pub fn translate(raw: &Map<String, Value>) -> Option<(String, Map<String, Value>
         }
         _ => return None,
     };
-    Some((name.to_string(), payload))
+    Some(Event {
+        name: name.to_string(),
+        payload,
+        app: app_place(&transcript),
+        child,
+    })
+}
+
+/// Why a turn that ended with `reason` failed; `None` when it did not. An error text
+/// makes any end but a cancel a failure; a limit is one even without a text.
+fn failure(reason: &str, error: &str) -> Option<String> {
+    if !error.trim().is_empty() {
+        return Some(readable_error(error));
+    }
+    Some(match reason {
+        "ERROR" => tr!("error", "ошибка", "помилка"),
+        "MAX_INVOCATIONS" => tr!(
+            "model call limit reached",
+            "достигнут предел вызовов модели",
+            "досягнуто межі викликів моделі"
+        ),
+        "MAX_FORCED_INVOCATIONS" => tr!(
+            "limit of forced continuations reached",
+            "достигнут предел принудительных продолжений",
+            "досягнуто межі примусових продовжень"
+        ),
+        "MAX_TOKEN_BUDGET_EXCEEDED" => tr!(
+            "token budget exceeded",
+            "превышен бюджет токенов",
+            "перевищено бюджет токенів"
+        ),
+        _ => return None,
+    })
 }
 
 /// The app that runs the session when it is not Antigravity CLI in a terminal: the
@@ -166,23 +218,27 @@ mod tests {
         base.as_object().cloned().unwrap_or_default()
     }
 
-    fn event_name(fields: Value) -> Option<String> {
-        translate(&event(fields)).map(|(name, _)| name)
+    /// The name and payload of a translated event; empty when it is dropped.
+    fn parts(fields: Value) -> (String, Map<String, Value>) {
+        translate(&event(fields))
+            .map(|event| (event.name, event.payload))
+            .unwrap_or_default()
+    }
+
+    fn event_name(fields: Value) -> String {
+        parts(fields).0
     }
 
     #[test]
     fn first_model_call_starts_the_turn() {
-        let (name, payload) = translate(&event(
-            json!({"hookEventName": "PreInvocation", "invocationNum": 0}),
-        ))
-        .unwrap_or_default();
+        let (name, payload) = parts(json!({"hookEventName": "PreInvocation", "invocationNum": 0}));
         assert_eq!(name, "UserPromptSubmit");
         assert_eq!(payload.get("prompt"), Some(&json!("fix the test")));
         assert_eq!(payload.get("session_id"), Some(&json!("c1")));
         assert_eq!(payload.get("cwd"), Some(&json!("/w")));
         assert_eq!(
             event_name(json!({"hookEventName": "PreInvocation"})),
-            Some("UserPromptSubmit".to_string())
+            "UserPromptSubmit"
         );
     }
 
@@ -194,32 +250,28 @@ mod tests {
             json!({"hookEventName": "PreToolUse"}),
             json!({"hookEventName": "PostToolUse"}),
         ] {
-            assert_eq!(event_name(fields), Some("PostToolUse".to_string()));
+            assert_eq!(event_name(fields), "PostToolUse");
         }
         assert_eq!(
             event_name(json!({"hookEventName": "SessionStart"})),
-            Some("SessionStart".to_string())
+            "SessionStart"
         );
-        assert_eq!(event_name(json!({"hookEventName": "Whatever"})), None);
+        assert!(translate(&event(json!({"hookEventName": "Whatever"}))).is_none());
     }
 
     #[test]
     fn turn_end_says_how_it_ended() {
-        assert_eq!(
-            event_name(json!({"hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"})),
-            Some("Stop".to_string())
-        );
-        assert_eq!(
-            event_name(json!({"hookEventName": "Stop", "terminationReason": "USER_CANCELED"})),
-            Some("Interrupt".to_string())
-        );
-        let (name, payload) = translate(&event(json!({
+        let stop =
+            |reason: &str| parts(json!({"hookEventName": "Stop", "terminationReason": reason}));
+        assert_eq!(stop("NO_TOOL_CALL").0, "Stop");
+        assert_eq!(stop("TERMINAL_STEP_TYPE").0, "Stop");
+        assert_eq!(stop("USER_CANCELED").0, "Interrupt");
+        let (name, payload) = parts(json!({
             "hookEventName": "Stop",
             "terminationReason": "ERROR",
             "error": "generating and executing: transport error (ResourceExhausted, HTTP 429): \
                       Individual quota reached. Resets in 4h44m3s.: RESOURCE_EXHAUSTED (code 429)",
-        })))
-        .unwrap_or_default();
+        }));
         assert_eq!(name, "StopFailure");
         assert_eq!(
             payload.get("error"),
@@ -232,10 +284,42 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_is_a_failure_with_its_reason() {
+        for reason in [
+            "MAX_INVOCATIONS",
+            "MAX_FORCED_INVOCATIONS",
+            "MAX_TOKEN_BUDGET_EXCEEDED",
+            "ERROR",
+        ] {
+            let (name, payload) = parts(json!({
+                "hookEventName": "Stop",
+                "terminationReason": reason,
+                "fullyIdle": true,
+            }));
+            assert_eq!(name, "StopFailure", "{reason}");
+            let error = payload.get("error").map(value_text).unwrap_or_default();
+            assert!(!error.is_empty(), "{reason}");
+        }
+        // An error text fails even an end that names no failure.
+        let (name, payload) = parts(json!({
+            "hookEventName": "Stop",
+            "terminationReason": "NO_TOOL_CALL",
+            "error": "model returned nothing.",
+        }));
+        assert_eq!(name, "StopFailure");
+        assert_eq!(
+            payload.get("error"),
+            Some(&json!("model returned nothing."))
+        );
+    }
+
+    #[test]
     fn background_work_holds_the_turn() {
         let held = |idle: bool| {
-            translate(&event(json!({"hookEventName": "Stop", "fullyIdle": idle})))
-                .and_then(|(_, payload)| payload.get("background_tasks").cloned())
+            parts(json!({"hookEventName": "Stop", "fullyIdle": idle}))
+                .1
+                .get("background_tasks")
+                .cloned()
         };
         assert!(held(false).is_some());
         assert_eq!(held(true), None);
@@ -246,15 +330,22 @@ mod tests {
         let child = |fields: Value| {
             let mut fields = fields;
             fields["conversationId"] = json!("k2");
+            fields["transcriptPath"] = json!("/h/.gemini/antigravity/brain/k2/t.jsonl");
             translate(&event(fields))
         };
-        let (name, payload) = child(json!({"hookEventName": "PreInvocation", "invocationNum": 0}))
+        let found = child(json!({"hookEventName": "PreInvocation", "invocationNum": 0}))
             .unwrap_or_default();
-        assert_eq!(name, "PostToolUse");
-        assert_eq!(payload.get("session_id"), Some(&json!("c1")));
-        assert_eq!(payload.get("agent_id"), Some(&json!("k2")));
-        assert_eq!(payload.get("transcript_path"), None);
+        assert_eq!(found.name, "PostToolUse");
+        assert!(found.child);
+        assert_eq!(found.payload.get("session_id"), Some(&json!("c1")));
+        assert_eq!(found.payload.get("agent_id"), Some(&json!("k2")));
+        assert_eq!(found.payload.get("transcript_path"), None);
+        // The transcript of the child is not the session's, yet it tells the app.
+        assert_eq!(found.app, Some("antigravity"));
         assert!(child(json!({"hookEventName": "Stop"})).is_none());
+        let own = translate(&event(json!({"hookEventName": "PostToolUse"}))).unwrap_or_default();
+        assert!(!own.child);
+        assert_eq!(own.app, None);
     }
 
     #[test]
