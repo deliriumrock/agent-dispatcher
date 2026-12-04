@@ -2,8 +2,8 @@
 
 **English** · [Українська](README.uk.md) · [Русский](README.ru.md)
 
-`disp` is a session dispatcher for AI coding agents: Claude Code, Codex CLI and
-Gemini CLI. One table covers every open session: which one is working, which one
+`disp` is a session dispatcher for AI coding agents: Claude Code, Codex CLI,
+Gemini CLI and Antigravity CLI. One table covers every open session: which one is working, which one
 is waiting for you, and which one has finished and waits for you to review the
 result.
 
@@ -25,7 +25,7 @@ and exists on Linux only; on macOS such a session is simply shown as “quiet”
 
 ```sh
 make install          # ~/.local/bin/disp
-disp install claude   # hooks into the agent settings; same for codex and gemini
+disp install claude   # hooks into the agent settings; same for codex, gemini and agy
 disp doctor           # which agents already send events
 ```
 
@@ -84,12 +84,29 @@ has no terminal pane, so the dispatcher can neither answer “yes” nor jump to
 and refuses both: answer in the app. Ordinary chats in these apps send no hooks
 and are not visible.
 
+Antigravity CLI (`agy`) has fewer hook events than the other agents. `disp install
+agy` writes a hook named `disp` into `~/.gemini/config/hooks.json`, and agy picks
+it up without a restart; a hook of that name that runs anything else is left
+alone. The table shows when a turn starts and ends, and the end of a turn as
+interrupted or failed (a spent quota, a limit), with the reason. A turn that leaves
+work in the background stays “working” while that work or a subagent shows signs of
+life, and at most the silence threshold after the last of them. agy reports neither
+a permission prompt nor an Esc in the middle of a turn: a session that waits for
+your answer looks as if it is working, and an interrupted turn stays “working” until
+the next prompt. agy does not report its exit either; on Linux the dispatcher
+notices that the process is gone and marks the session closed, an accepted one
+included, and `disp ok --ended` checks for that itself. The label comes off the pane
+only if no other session has turned up in that pane since and the pane still carries
+that label. The hook does not
+subscribe to `PreToolUse`: agy blocks the tool when such a hook fails or prints
+anything.
+
 Agents that a session starts itself are listed under its row: Claude Code
-subagents (type and task description) and Codex child agents (name and task).
-The row shows the running ones with how long they have run. The details
-(`disp show`, Enter in the panel) list every agent of the current turn, with
-finished ones marked ✓, and the tray menu shows the running ones. The SUB column
-counts running agents (`a2`).
+subagents (type and task description), Codex child agents (name and task) and
+Antigravity CLI subagents (task). The row shows the running ones with how long they
+have run. The details (`disp show`, Enter in the panel) list every agent of the
+current turn, with finished ones marked ✓, and the tray menu shows the running
+ones. The SUB column counts running agents (`a2`).
 
 If Claude Code finishes its answer while its background work still runs (agents,
 a command such as tests, a monitor or a workflow), the session shows as “◐ bg
