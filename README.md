@@ -95,10 +95,9 @@ prompt nor an Esc in the middle of a turn: a session that waits for your answer
 looks as if it is working, and an interrupted turn stays “working” until the next
 prompt. agy does not report its exit either; on Linux the dispatcher notices that
 the process is gone and marks the session closed, an accepted one included, and
-`disp ok --ended` checks for that itself. The label comes off the pane only if no
-other session has turned up in that pane since and the pane still carries that
-label. The hook does not subscribe to `PreToolUse`: agy blocks the tool when such a
-hook fails or prints anything.
+`disp ok --ended` checks for that itself. The pane keeps its label until another
+session labels it or `disp unlabel` removes it. The hook does not subscribe to
+`PreToolUse`: agy blocks the tool when such a hook fails or prints anything.
 
 Agents that a session starts itself are listed under its row: Claude Code
 subagents (type and task description), Codex child agents (name and task) and

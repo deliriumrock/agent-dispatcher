@@ -29,7 +29,6 @@ fn main() -> ExitCode {
         "gc" => cli::gc(rest),
         "label" => cli::label(),
         "unlabel" => cli::unlabel(),
-        "pane-sync" => cli::pane_sync(rest),
         "repair" => cli::repair(),
         "gui" => cli::gui(rest),
         "tray" => cli::tray(rest),

@@ -707,6 +707,9 @@ fn pane_title(zellij: &str, pane: &str) -> Option<String> {
 
 /// Запускает команду и возвращает её stdout; `None`, если она не запустилась,
 /// завершилась ошибкой или не уложилась в отведённое время.
+///
+/// The output is read while the command runs: an answer longer than the pipe holds
+/// (64 KiB on Linux) would otherwise keep the command from exiting until the timeout.
 pub fn run_with_timeout(command: &mut Command) -> Option<String> {
     let mut child = command
         .stdin(Stdio::null())
@@ -714,6 +717,12 @@ pub fn run_with_timeout(command: &mut Command) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let reader = child.stdout.take().map(|mut stdout| {
+        thread::spawn(move || {
+            let mut output = String::new();
+            stdout.read_to_string(&mut output).map(|_| output)
+        })
+    });
     let deadline = Instant::now() + ZELLIJ_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -729,9 +738,7 @@ pub fn run_with_timeout(command: &mut Command) -> Option<String> {
     if !status.success() {
         return None;
     }
-    let mut output = String::new();
-    child.stdout.take()?.read_to_string(&mut output).ok()?;
-    Some(output)
+    reader?.join().ok()?.ok()
 }
 
 /// Приводит заголовок панели к названию задачи: убирает спиннер в начале и « | проект»
@@ -784,6 +791,17 @@ pub fn which(program: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::fakeproc::FakeProc;
+
+    #[test]
+    fn a_long_answer_is_read_whole() {
+        // More than a pipe holds: the command must not wait for room until the timeout.
+        let mut command = Command::new("sh");
+        command.args(["-c", "yes 0123456789 | head -c 200000"]);
+        let started = Instant::now();
+        let output = run_with_timeout(&mut command).unwrap_or_default();
+        assert_eq!(output.len(), 200_000);
+        assert!(started.elapsed() < ZELLIJ_TIMEOUT);
+    }
 
     #[test]
     fn empty_git_directory_is_not_a_repository() {

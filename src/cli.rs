@@ -845,16 +845,6 @@ fn pane_pixels() -> Option<(u32, u32)> {
     Some((u32::from(size.width), u32::from(size.height - row)))
 }
 
-/// `disp pane-sync <place>`: brings the label of one pane in line with its sessions
-/// ([`panes::sync`]). The hook starts it; it is not meant to be typed.
-pub fn pane_sync(args: &[String]) -> u8 {
-    let Some(place) = args.first() else {
-        return 2;
-    };
-    panes::sync(&Store::new(Paths::from_env()), place);
-    0
-}
-
 /// `disp unlabel`: снять подписи диспетчера со всех панелей zellij.
 pub fn unlabel() -> u8 {
     let board = Board::load();

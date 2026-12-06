@@ -26,7 +26,6 @@ use crate::hook::{self, Action, Context};
 use crate::model::{Session, Status, SubAgent};
 use crate::notify;
 use crate::observe;
-use crate::panes;
 use crate::procs;
 use crate::store::{self, Store};
 
@@ -50,7 +49,7 @@ pub fn sweep(store: &Store) {
 
 fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
     let stale = settings.int("DISP_STALE_MIN", 30) * 60;
-    close_exited_at(store, settings, now);
+    close_exited_at(store, now);
     let open: Vec<(PathBuf, Session)> = store
         .all()
         .into_iter()
@@ -175,34 +174,35 @@ fn claude_held_too_long(session: &Session, now: i64, stale: i64) -> bool {
 
 /// Closes the sessions of Antigravity CLI whose `agy` process is gone.
 ///
-/// agy reports no end of the session, so a session left after `agy` exits would keep
-/// its pane, and `disp ok --ended` would skip it. The process the hook recorded tells:
+/// agy reports no end of the session, so a session left after `agy` exits would stay
+/// open, and `disp ok --ended` would skip it. The process the hook recorded tells:
 /// once it is gone, the session ends as it would on `SessionEnd`. Accepted sessions are
 /// closed too: their acceptance stays. The sweep runs this, and so does `disp ok`, which
 /// selects by the closure.
 pub fn close_exited(store: &Store) {
-    let settings = Settings::load(&store.paths.conf_file);
-    close_exited_at(store, &settings, config::now());
+    close_exited_at(store, config::now());
 }
 
 /// Ends every session of agy whose process is gone, as `SessionEnd` would: the row says
-/// "closed" and its pane label goes. The status stays: a finished turn is still done and
-/// waits for review, an unfinished one shows as interrupted.
+/// "closed". The status stays: a finished turn is still done and waits for review, an
+/// unfinished one shows as interrupted.
 ///
 /// The store is read once without the lock to see whether anything has exited, and once
 /// more under it, where the decision is taken on fresh records: a session resumed by a
 /// new `agy` has recorded that process. Without the lock nothing is closed, the next
-/// round tries again. A closed session keeps the time it was last heard from: the exit is
-/// noticed late, and a session that has come to its pane since is the later one. The
-/// labels are put right after the lock is released, by [`panes::sync`].
-fn close_exited_at(store: &Store, settings: &Settings, now: i64) {
+/// round tries again.
+///
+/// The pane label stays. The exit is noticed late, and by then the pane may belong to
+/// another session or carry a title set by hand; zellij cannot take a name off only if
+/// it is still the expected one, and the hooks of other sessions label panes without
+/// waiting. The label goes when another session labels the pane, or with `disp unlabel`.
+fn close_exited_at(store: &Store, now: i64) {
     if !store.all().iter().any(|(_, session)| exited(session)) {
         return;
     }
-    let Some(lock) = store.try_lock() else {
+    let Some(_lock) = store.try_lock() else {
         return;
     };
-    let mut places: Vec<String> = Vec::new();
     for (file, session) in store.all() {
         if !exited(&session) {
             continue;
@@ -219,21 +219,11 @@ fn close_exited_at(store: &Store, settings: &Settings, now: i64) {
         payload.insert("reason".to_string(), "process_gone".into());
         let mut outcome = hook::step(Some(&session), &payload, Action::End, &ctx);
         antigravity::children_ended(&mut outcome.state);
-        outcome.state.updated = session.updated;
         if store::write_session(&file, &outcome.state).is_err() {
             continue;
         }
         if let Some(event) = &outcome.event {
             let _ = store.append_event(event);
-        }
-        if !places.contains(&session.place) {
-            places.push(session.place);
-        }
-    }
-    drop(lock);
-    if panes::enabled(settings) {
-        for place in &places {
-            panes::sync(store, place);
         }
     }
 }
@@ -920,7 +910,7 @@ mod tests {
         // The same pid with a start time it does not have: a process that is gone.
         let gone = crate::model::AgentProcess { start: 0, ..alive };
         let scratch = Scratch::new("agyclose");
-        let (store, settings) = scratch.store();
+        let (store, _) = scratch.store();
         let mut accepted = agy_session("accepted", Some(gone));
         accepted.accepted = true;
         for session in [
@@ -931,7 +921,7 @@ mod tests {
             let file = store.session_file(antigravity::AGENT, &session.session_id);
             assert!(store::write_session(&file, &session).is_ok());
         }
-        close_exited_at(&store, &settings, 200);
+        close_exited_at(&store, 200);
         let read = |sid: &str| {
             store::read_session(&store.session_file(antigravity::AGENT, sid)).unwrap_or_default()
         };

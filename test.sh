@@ -715,10 +715,9 @@ if [ -r /proc/self/stat ]; then
   wait "$hold"
   "$DISP" ok --ended >/dev/null
   check "agy: после выхода такая сессия закрыта и убрана" "true/true" "$(field "agy-$AGW" '"\(.ended)/\(.accepted)"')"
-  # Pane labels, through a zellij stub that keeps the titles it is given. A session found
-  # closed late takes its label off only a pane that is still its own and still carries
-  # that label. Pane 9: agy exited, and a new agy session runs there under the same
-  # label; pane 10 is free; pane 11 has been renamed by hand since.
+  # Pane labels: the hook labels the pane of agy as it does for any agent. A session whose
+  # agy has exited is closed late, and its label stays: by then the pane may belong to
+  # another session or carry a title set by hand.
   ZJ="$T/labelzj"
   mkdir -p "$ZJ"
   cat >"$ZJ/zellij" <<EOF
@@ -728,46 +727,23 @@ shift 3
 case "\$1" in
   rename-pane) printf '%s' "\$4" >"$ZJ/pane-\${3#terminal_}" ;;
   undo-rename-pane) rm -f "$ZJ/pane-\${3#terminal_}" ;;
-  list-panes)
-    sep=; printf '['
-    for f in "$ZJ"/pane-*; do
-      [ -e "\$f" ] || continue
-      printf '%s{"id":%s,"title":"%s"}' "\$sep" "\${f##*/pane-}" "\$(cat "\$f")"; sep=,
-    done
-    printf ']\n' ;;
 esac
 EOF
   chmod +x "$ZJ/zellij"
   AGR="0c1d2e3f-0000-4000-8000-00000000a6f6" AGS="0c1d2e3f-0000-4000-8000-00000000a6f7"
-  AGU="0c1d2e3f-0000-4000-8000-00000000a6f8" AGX="0c1d2e3f-0000-4000-8000-00000000a6fa"
-  export AGY_LABELS=1 AGY_PATH="$ZJ:$PATH"
-  AGY_PANE=9 agp "$AGR" 31200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
-  AGY_PANE=10 agp "$AGU" 31220 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
-  AGY_PANE=11 agp "$AGX" 31230 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+  AGY_PANE=9 AGY_LABELS=1 AGY_PATH="$ZJ:$PATH" agp "$AGR" 31200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
   settle
-  check "agy: хук подписал панели" "true/true/true" \
-    "$([ -s "$ZJ/pane-9" ] && echo true)/$([ -s "$ZJ/pane-10" ] && echo true)/$([ -s "$ZJ/pane-11" ] && echo true)"
+  check "agy: хук подписал панель" "true" "$([ -s "$ZJ/pane-9" ] && echo true)"
   touch "$T/agy-hold"
   AGY_PANE=9 AGY_HOLD="$T/agy-hold" agp "$AGS" 31210 PreInvocation &
   hold=$!
   for _ in $(seq 50); do [ "$(field "agy-$AGS" .status)" = working ] && break; sleep 0.1; done
-  unset AGY_LABELS AGY_PATH
-  settle
-  printf '%s' '#42 Fix failing tests' >"$ZJ/pane-11"
   DISP_PANE_LABEL=1 PATH="$ZJ:$PATH" "$DISP" ls >/dev/null
+  settle
   undone() { grep -c "undo-rename-pane -p terminal_$1\$" "$ZJ/calls" 2>/dev/null || true; }
-  check "agy: закрыта, но в её панели уже другая сессия — подпись не снята" "true/0" \
+  check "agy: вышедшая сессия закрыта, подпись панели сверка не трогает" "true/0" \
     "$(field "agy-$AGR" .ended)/$(undone 9)"
-  check "agy: закрыта, панель свободна — подпись снята" "true/1" "$(field "agy-$AGU" .ended)/$(undone 10)"
-  check "agy: закрыта, панель переименована вручную — заголовок не тронут" "true/0/#42 Fix failing tests" \
-    "$(field "agy-$AGX" .ended)/$(undone 11)/$(cat "$ZJ/pane-11")"
   check "agy: живая сессия в той же панели не закрыта" "false" "$(field "agy-$AGS" .ended)"
-  # A request of the closed session that comes late reads the state afresh: no label back.
-  renamed() { grep -c "rename-pane -p terminal_$1 " "$ZJ/calls" 2>/dev/null || true; }
-  before="$(renamed 10)"
-  PATH="$ZJ:$PATH" "$DISP" pane-sync "zellij:main#10"
-  check "agy: запоздавшая синхронизация подпись закрытой сессии не возвращает" "$before/1" \
-    "$(renamed 10)/$(undone 10)"
   rm -f "$T/agy-hold"
   wait "$hold"
 else

@@ -19,9 +19,6 @@ use crate::model::Session;
 
 /// Сколько ждать блокировку, прежде чем работать без неё.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
-/// How long a change of a pane label waits for its turn: each one holding the lock waits
-/// for zellij twice at most (`ZELLIJ_TIMEOUT`).
-const LABELS_WAIT: Duration = Duration::from_secs(10);
 
 /// Запись журнала: смена статуса сессии.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -111,13 +108,6 @@ impl Store {
     pub fn try_lock(&self) -> Option<File> {
         let file = open_lock(&self.paths.lock())?;
         acquire(&file, LOCK_WAIT).then_some(file)
-    }
-
-    /// The lock of the pane labels (`crate::panes::sync`), or `None` when it cannot be had
-    /// within ten seconds: then the label is left as it is.
-    pub fn labels_lock(&self) -> Option<File> {
-        let file = open_lock(&self.paths.state_dir.join("labels.lock"))?;
-        acquire(&file, LABELS_WAIT).then_some(file)
     }
 
     /// Замок значка в трее: его держит запущенный `disp-tray`, чтобы второй не появился.
