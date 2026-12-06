@@ -3,12 +3,13 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Map, Value};
 
 use crate::config::{Settings, env_nonempty};
@@ -710,6 +711,9 @@ fn pane_title(zellij: &str, pane: &str) -> Option<String> {
 ///
 /// The output is read while the command runs: an answer longer than the pipe holds
 /// (64 KiB on Linux) would otherwise keep the command from exiting until the timeout.
+/// Once the command has exited, what the pipe holds is read and the pipe is closed: a
+/// helper it left running with the same output is not waited for, and nothing stays
+/// behind to read from it.
 pub fn run_with_timeout(command: &mut Command) -> Option<String> {
     let mut child = command
         .stdin(Stdio::null())
@@ -717,17 +721,29 @@ pub fn run_with_timeout(command: &mut Command) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let reader = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut output = String::new();
-            stdout.read_to_string(&mut output).map(|_| output)
-        })
-    });
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let deadline = Instant::now() + ZELLIJ_TIMEOUT;
+    let mut output = Vec::new();
+    let mut open = true;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+            Ok(Some(status)) => {
+                if open {
+                    drain(&mut stdout, &mut output, Duration::ZERO, deadline);
+                }
+                break status;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                if open {
+                    open = drain(&mut stdout, &mut output, READ_STEP, deadline);
+                } else {
+                    thread::sleep(READ_STEP);
+                }
+            }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -738,7 +754,39 @@ pub fn run_with_timeout(command: &mut Command) -> Option<String> {
     if !status.success() {
         return None;
     }
-    reader?.join().ok()?.ok()
+    String::from_utf8(output).ok()
+}
+
+/// How long [`run_with_timeout`] waits for output before it looks whether the command
+/// has exited.
+const READ_STEP: Duration = Duration::from_millis(5);
+
+/// Reads into `output` what `pipe` holds, waiting at most `wait` for the first bytes and
+/// never past `deadline`. Returns whether the pipe is still open.
+fn drain(pipe: &mut ChildStdout, output: &mut Vec<u8>, wait: Duration, deadline: Instant) -> bool {
+    let mut wait = wait;
+    let mut chunk = [0u8; 16 * 1024];
+    while Instant::now() < deadline {
+        let timeout = Timespec {
+            tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: wait.subsec_nanos().into(),
+        };
+        let mut fds = [PollFd::new(&*pipe, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return true,
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return false,
+        }
+        match pipe.read(&mut chunk) {
+            Ok(0) => return false,
+            Ok(count) => output.extend_from_slice(&chunk[..count]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+        wait = Duration::ZERO;
+    }
+    true
 }
 
 /// Приводит заголовок панели к названию задачи: убирает спиннер в начале и « | проект»
@@ -791,6 +839,19 @@ pub fn which(program: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::fakeproc::FakeProc;
+
+    #[test]
+    fn a_helper_left_with_the_output_is_not_waited_for() {
+        // The command exits at once; the helper it leaves holds the pipe for seconds.
+        let started = Instant::now();
+        let mut done = Command::new("sh");
+        done.args(["-c", "echo ready; sleep 5 &"]);
+        assert_eq!(run_with_timeout(&mut done).as_deref(), Some("ready\n"));
+        let mut failed = Command::new("sh");
+        failed.args(["-c", "sleep 5 & exit 1"]);
+        assert_eq!(run_with_timeout(&mut failed), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn a_long_answer_is_read_whole() {

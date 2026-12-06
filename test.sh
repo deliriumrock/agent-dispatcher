@@ -717,7 +717,8 @@ if [ -r /proc/self/stat ]; then
   check "agy: после выхода такая сессия закрыта и убрана" "true/true" "$(field "agy-$AGW" '"\(.ended)/\(.accepted)"')"
   # Pane labels: the hook labels the pane of agy as it does for any agent. A session whose
   # agy has exited is closed late, and its label stays: by then the pane may belong to
-  # another session or carry a title set by hand.
+  # another session or carry a title set by hand. `disp name` and `disp label` close such
+  # a session first, so that they do not put its title on a pane it has left.
   ZJ="$T/labelzj"
   mkdir -p "$ZJ"
   cat >"$ZJ/zellij" <<EOF
@@ -730,22 +731,45 @@ case "\$1" in
 esac
 EOF
   chmod +x "$ZJ/zellij"
+  labels() { env DISP_PANE_LABEL=1 PATH="$ZJ:$PATH" "$DISP" "$@" >/dev/null; }
+  calls() { grep -c -- "$1" "$ZJ/calls" 2>/dev/null || true; }
   AGR="0c1d2e3f-0000-4000-8000-00000000a6f6" AGS="0c1d2e3f-0000-4000-8000-00000000a6f7"
+  AGX="0c1d2e3f-0000-4000-8000-00000000a6fa" AGN="0c1d2e3f-0000-4000-8000-00000000a6fb"
   AGY_PANE=9 AGY_LABELS=1 AGY_PATH="$ZJ:$PATH" agp "$AGR" 31200 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
   settle
   check "agy: хук подписал панель" "true" "$([ -s "$ZJ/pane-9" ] && echo true)"
-  touch "$T/agy-hold"
+  labels name "$AGR" "Старая работа"
+  check "agy: name сначала закрывает вышедшую сессию, название записано, панель не переименована" \
+    "true/Старая работа/0" \
+    "$(field "agy-$AGR" .ended)/$(field "agy-$AGR" .title)/$(calls 'terminal_9 #9 Старая работа')"
+  touch "$T/agy-hold" "$T/agy-hold2"
   AGY_PANE=9 AGY_HOLD="$T/agy-hold" agp "$AGS" 31210 PreInvocation &
   hold=$!
-  for _ in $(seq 50); do [ "$(field "agy-$AGS" .status)" = working ] && break; sleep 0.1; done
-  DISP_PANE_LABEL=1 PATH="$ZJ:$PATH" "$DISP" ls >/dev/null
+  # Pane 11: a session named while it runs exits, and a new one starts in that pane.
+  AGY_PANE=11 AGY_HOLD="$T/agy-hold2" agp "$AGX" 31220 PreInvocation &
+  held=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGX" .status)" = working ] && break; sleep 0.1; done
+  "$DISP" name "$AGX" "Закрытая работа" >/dev/null
+  rm -f "$T/agy-hold2"
+  wait "$held"
+  AGY_PANE=11 AGY_LABELS=1 AGY_PATH="$ZJ:$PATH" AGY_HOLD="$T/agy-hold" agp "$AGN" 31230 PreInvocation &
+  newer=$!
+  for _ in $(seq 50); do
+    [ "$(field "agy-$AGS" .status)/$(field "agy-$AGN" .status)" = working/working ] && break
+    sleep 0.1
+  done
   settle
-  undone() { grep -c "undo-rename-pane -p terminal_$1\$" "$ZJ/calls" 2>/dev/null || true; }
-  check "agy: вышедшая сессия закрыта, подпись панели сверка не трогает" "true/0" \
-    "$(field "agy-$AGR" .ended)/$(undone 9)"
-  check "agy: живая сессия в той же панели не закрыта" "false" "$(field "agy-$AGS" .ended)"
+  labels label
+  check "agy: label сначала закрывает вышедшую сессию и её название на панель не ставит" "true/0/false" \
+    "$(field "agy-$AGX" .ended)/$(calls 'terminal_11 #11 Закрытая работа')/$(field "agy-$AGN" .ended)"
+  labels ls
+  settle
+  check "agy: закрытая сессия подпись панели не снимает" "0/0" \
+    "$(calls 'undo-rename-pane -p terminal_9$')/$(calls 'undo-rename-pane -p terminal_11$')"
+  check "agy: живые сессии в тех же панелях не закрыты" "false/false" \
+    "$(field "agy-$AGS" .ended)/$(field "agy-$AGN" .ended)"
   rm -f "$T/agy-hold"
-  wait "$hold"
+  wait "$hold" "$newer"
 else
   # Without /proc (macOS) the process is not known, and the session stays open.
   check "agy: без /proc процесс не запоминается" "null" "$(field "agy-$AGP" .process)"

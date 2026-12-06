@@ -480,6 +480,8 @@ pub fn name(args: &[String]) -> u8 {
         return usage();
     }
     let title = words.join(" ");
+    // A session whose agy has exited is closed first: its pane is not its own any more.
+    agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
     let _lock = board.store.lock();
     let mut renamed = 0;
@@ -504,6 +506,8 @@ pub fn name(args: &[String]) -> u8 {
 /// У сессии, названия которой диспетчер ещё не знает, оно берётся из заголовка панели:
 /// иначе подпись заменила бы понятный заголовок программы именем задачи.
 pub fn label() -> u8 {
+    // A session whose agy has exited is closed first, so that its pane is not labelled.
+    agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
     // Убранные строки не подписываются: их запись могла устареть, а панель с тем же
     // номером уже занята другой сессией.
