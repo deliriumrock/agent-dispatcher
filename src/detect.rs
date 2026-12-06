@@ -878,8 +878,9 @@ mod tests {
 
     #[test]
     fn the_output_of_an_exited_command_is_read_whole_however_late() {
+        // Small enough for any pipe: the command must be able to exit before it is read.
         let spawned = Command::new("sh")
-            .args(["-c", "head -c 49152 /dev/zero"])
+            .args(["-c", "head -c 512 /dev/zero"])
             .stdout(Stdio::piped())
             .spawn();
         assert!(spawned.is_ok());
@@ -897,7 +898,7 @@ mod tests {
             Pipe::OutOfTime
         );
         assert!(read_rest(&mut pipe, &mut output));
-        assert_eq!(output.len(), 49152);
+        assert_eq!(output.len(), 512);
     }
 
     #[test]

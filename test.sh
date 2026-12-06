@@ -783,6 +783,30 @@ EOF
       "$(field "agy-$AGZ" .ended)/$(field "agy-$AGZ" .title)/$(calls 'rename-pane -p terminal_12 ')"
     wait "$locker"
   fi
+  # An untitled session whose agy exits while `disp label` works on its pane: the title
+  # then shown in that pane belongs to what came next, and is not saved on the session.
+  # The stub lets that agy go on the undo of its pane and lists the title of a new program.
+  ZK="$T/labelzk"
+  mkdir -p "$ZK"
+  cat >"$ZK/zellij" <<EOF
+#!/bin/sh
+echo "\$*" >>"$ZK/calls"
+case "\$*" in
+  *"undo-rename-pane -p terminal_13") rm -f "$T/agy-hold3"; sleep 0.5 ;;
+  *list-panes*) printf '[{"id":13,"title":"Notes from new editor"}]' ;;
+esac
+EOF
+  chmod +x "$ZK/zellij"
+  AGK="0c1d2e3f-0000-4000-8000-00000000a6fd"
+  touch "$T/agy-hold3"
+  AGY_PANE=13 AGY_HOLD="$T/agy-hold3" agp "$AGK" 31250 SessionStart &
+  going=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGK" .status)" = idle ] && break; sleep 0.1; done
+  env DISP_PANE_LABEL=1 PATH="$ZK:$PATH" "$DISP" label >/dev/null
+  rm -f "$T/agy-hold3"
+  wait "$going"
+  check "agy: вышла, пока label работал, — название из её панели не записано, панель не подписана" \
+    "/0" "$(field "agy-$AGK" '.title // ""')/$(grep -c 'rename-pane -p terminal_13 ' "$ZK/calls" || true)"
   rm -f "$T/agy-hold"
   wait "$hold" "$newer"
 else

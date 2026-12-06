@@ -18,7 +18,7 @@ use crate::agents;
 use crate::board::{self, Accepted, Board, Counts, Row, agent_text, or_question, status_name};
 use crate::config::{Paths, env_nonempty};
 use crate::detect::{self, which};
-use crate::model::Status;
+use crate::model::{Session, Status};
 use crate::observe;
 use crate::panes;
 use crate::store::{self, Store};
@@ -522,13 +522,22 @@ pub fn label() -> u8 {
     };
     let rows: Vec<Row> = board.rows().into_iter().filter(open).collect();
 
+    // A session that has closed, moved or lost its agy since the list was read has left
+    // its pane: its label is not taken off there, and a title read from there is not its.
+    let still_there = |row: &Row, session: &Session| {
+        !session.ended && session.place == row.session.place && !agents::exited(session)
+    };
+    let fresh = |row: &Row| {
+        store::read_session(&row.path).is_some_and(|session| still_there(row, &session))
+    };
+
     // Прежняя подпись скрывает заголовок программы: сначала снимаем её.
-    let untitled: Vec<&Row> = rows
-        .iter()
-        .filter(|row| row.session.title.is_empty())
-        .collect();
-    for row in &untitled {
-        panes::clear(&row.session.place, true);
+    let mut untitled: Vec<&Row> = Vec::new();
+    for row in rows.iter().filter(|row| row.session.title.is_empty()) {
+        if fresh(row) {
+            panes::clear(&row.session.place, true);
+            untitled.push(row);
+        }
     }
     let mut listings: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut found: Vec<(&Row, String)> = Vec::new();
@@ -554,6 +563,7 @@ pub fn label() -> u8 {
         for (row, title) in found {
             if let Some(mut session) = store::read_session(&row.path)
                 && session.title.is_empty()
+                && still_there(row, &session)
             {
                 session.title = title;
                 session.tsrc = Some("agent".to_string());

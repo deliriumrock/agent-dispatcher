@@ -362,6 +362,10 @@ The seventh review found no blocker and two minor faults, both fixed:
 - `disp label` and `disp name` closed exited sessions only at their start, and not at all when the lock of the state was busy. An agy that exited while they ran, or one they could not close, still got its title put on a pane another session had taken. The process of an agy session is now looked at again right before its pane is labelled, in these commands and in the renames of the panel and the window. A session whose agy is gone gets its new name in the record only.
 - `run_with_timeout` stopped reading at its deadline even when the command had exited in time. A caller that came back late could thus take part of the output for all of it. Once the command has exited, the rest of its output is read with a time of its own; if the pipe is not read empty within it, the call fails rather than return part of the output.
 
+The eighth review found two more faults, both fixed:
+- The unit test of a late read had the command write 49,152 bytes before it was read. On a system with a smaller pipe the command could not exit, and the test hung. It now writes 512 bytes.
+- `disp label` handles a session without a title in two extra steps. It takes the old label off so that the program's own title shows, then saves that title as the session's. Neither step looked at the session again. If an agy exited in the meantime, the label of the session that had come to its pane could go, and that session's title could be saved on the closed one. Both steps now re-read the record first and need it still open, in the same place, with its agy running.
+
 **Agents inside desktop apps, build 0.8.033.** The question was whether the dispatcher can see sessions in Claude Desktop and in the ChatGPT desktop app. An ordinary chat in either app runs on the server and sends no hooks, so it stays out of sight. An agent inside them does run hooks. The ChatGPT app (`/usr/lib/chatgpt`, 26.1120) starts its own `codex app-server` with the default home, so it reads `~/.codex/hooks.json`, and Codex runs hooks with the server's whole environment, apart from a few credential variables (`std::env::vars_os` in `codex-rs/hooks/src/registry.rs`, `is_non_inheritable_env_var` in `codex-rs/protocol/src/shell_environment.rs`). That environment carries `CODEX_INTERNAL_ORIGINATOR_OVERRIDE=Codex Desktop`; the VS Code extension sets `codex_vscode` there. Claude Desktop (6.28899) starts Claude Code with `CLAUDE_CODE_ENTRYPOINT=claude-desktop` (`claude-desktop-3p` with a third-party provider, `local-agent` in Cowork), and the VS Code extension with `claude-vscode`. Such a session used to get its place from the terminal variables, and the ChatGPT app's server passed for the shared background process of Codex CLI, whose place is looked up by a Codex window in the same directory. Either way, a session inside an app started from a zellij pane, or with a Codex window open in the same directory, got a pane that runs something else, and `disp yes` would have pressed Enter there. Now `detect::app_place` names the app by these variables before anything else: `chatgpt`, `claude-desktop` or `vscode`. Such a place has no pane, so "yes" and the jump are refused with "this session is not in zellij", as for VS Code before. The tray menu still shows "yes" for such a session and the window shows both buttons (the review of PR #30 noted it); pressing them only brings that message. The process check for a silent Codex session works as before: it finds commands by `CODEX_THREAD_ID`. Unit tests cover the variables of both agents; section 2 of the acceptance suite replays a hook of each app with a zellij pane in its environment and checks that `disp yes` refuses. Build 0.8.032 fails five of these six checks.
 
 **A child agent asking for permission, builds 0.8.031 and 0.8.032.** A child agent of Codex (Newton, `nested_qa`) asked to run a command, and the session showed "✓ DONE". Codex 0.172 runs the hooks of a child thread in the session of its parent: `session_id` is the parent's, and `agent_id` with `agent_type` names the child thread in PermissionRequest, PostToolUse, SubagentStart and SubagentStop (`codex-rs/core/src/hook_runtime.rs`). The request did reach the dispatcher and the session went to waiting, but two seconds later a PostToolUse of the parent's own tool put it back to working, and the end of the parent's turn made it done while the child still waited. A background agent of Claude Code, which also sends `agent_id`, could hit the same. Now the session keeps the open requests in `asks`, by the thread that asked: the `agent_id` of a child agent, or an empty key for the session itself, with the detail to show. Only that thread closes its request: by its next tool (PostToolUse: it got the answer and went on) or by the end of its turn (SubagentStop for a child agent, Stop for the session). A request a person typed, an interrupt, a failure and the end of the session close all of them; a request from the agent itself, such as a Claude Code task notification, does not. While any request is open, the session waits: tools of other threads do not change that, and the end of the parent's turn records when the turn ended but leaves the session waiting, without a "finished" notification. When the last request closes, the session is done if its own turn ended meanwhile, and working otherwise. The detail names the child agent, "permission for Newton: exec_command": by the name from the session's list of agents, else by the role the agent reports, else just "an agent". This is also the first time PermissionRequest from Codex came live (codex-cli 0.172.0). Unit tests cover the reported case and its neighbours: two child agents asking, a child ending its turn without running the tool, a request from the agent itself against one a person typed, and the session's own request that a child's tool does not close. Section 16 of the acceptance suite replays the report on the binary; build 0.8.030 fails four of its checks. The review of PR #27 found two errors in 0.8.031, both confirmed, fixed in 0.8.032. Whether the session's own turn was over when the last request closed was inferred from `done_at > turn_started`. A parent that went on after its Stop, with its own tool or a task notification, left that `done_at` in place, so the child's answer made a working session done. And in whole seconds a turn that started and ended in the same second looked unfinished, so the answer made a done session working. Now the session keeps this as a flag, `turn_over`: the parent's Stop sets it while a child agent waits, and so does a request from a child agent made after the turn ended; any activity of the session itself — its own tool or request, any prompt — clears it. Unit tests cover both ways of going on and both orders within one second; section 16 replays a parent going on after its Stop, which 0.8.031 fails.
@@ -2106,6 +2110,30 @@ EOF
       "$(field "agy-$AGZ" .ended)/$(field "agy-$AGZ" .title)/$(calls 'rename-pane -p terminal_12 ')"
     wait "$locker"
   fi
+  # An untitled session whose agy exits while `disp label` works on its pane: the title
+  # then shown in that pane belongs to what came next, and is not saved on the session.
+  # The stub lets that agy go on the undo of its pane and lists the title of a new program.
+  ZK="$T/labelzk"
+  mkdir -p "$ZK"
+  cat >"$ZK/zellij" <<EOF
+#!/bin/sh
+echo "\$*" >>"$ZK/calls"
+case "\$*" in
+  *"undo-rename-pane -p terminal_13") rm -f "$T/agy-hold3"; sleep 0.5 ;;
+  *list-panes*) printf '[{"id":13,"title":"Notes from new editor"}]' ;;
+esac
+EOF
+  chmod +x "$ZK/zellij"
+  AGK="0c1d2e3f-0000-4000-8000-00000000a6fd"
+  touch "$T/agy-hold3"
+  AGY_PANE=13 AGY_HOLD="$T/agy-hold3" agp "$AGK" 31250 SessionStart &
+  going=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGK" .status)" = idle ] && break; sleep 0.1; done
+  env DISP_PANE_LABEL=1 PATH="$ZK:$PATH" "$DISP" label >/dev/null
+  rm -f "$T/agy-hold3"
+  wait "$going"
+  check "agy: вышла, пока label работал, — название из её панели не записано, панель не подписана" \
+    "/0" "$(field "agy-$AGK" '.title // ""')/$(grep -c 'rename-pane -p terminal_13 ' "$ZK/calls" || true)"
   rm -f "$T/agy-hold"
   wait "$hold" "$newer"
 else
