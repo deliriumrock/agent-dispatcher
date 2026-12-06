@@ -2,6 +2,7 @@
 //!
 //! Хук никогда не мешает агенту: код возврата всегда 0, в stdout ничего не пишется
 //! (Gemini CLI ждёт там JSON и получает пустой объект), ошибки уходят в `hook.log`.
+//! Antigravity CLI gets nothing at all: it reads `{}` on `PreToolUse` as a refusal.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -14,6 +15,7 @@ use chrono::Local;
 use serde_json::{Map, Value};
 
 use crate::agents;
+use crate::antigravity;
 use crate::config::{self, Paths, Settings};
 use crate::detect;
 use crate::error::Result;
@@ -168,7 +170,9 @@ pub fn step(
     if !ctx.transcript.is_empty() {
         s.transcript = Some(ctx.transcript.clone());
     }
-    if ctx.process.is_some() {
+    // An event of agy whose hook did not find its agy drops the recorded one: an agy that
+    // has exited since must not close the session this event shows to be alive.
+    if ctx.process.is_some() || ctx.agent == antigravity::AGENT {
         s.process = ctx.process;
     }
     if s.started == 0 {
@@ -217,6 +221,7 @@ pub fn step(
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
+        antigravity::AGENT => "Antigravity",
         other => other,
     };
     let place = &ctx.place;
@@ -266,7 +271,9 @@ pub fn step(
             }
         }
         Action::Tool => {
-            // Инструмент фонового субагента не оживляет законченный ход.
+            // A tool of a background child agent does not revive an ended turn, neither a
+            // finished one nor a failed one: the failure stays in sight until the session
+            // itself goes on.
             let own_tool = thread.is_empty();
             // A tool ran, so the thread that ran it got its answer. Another thread may
             // still be waiting for one.
@@ -275,8 +282,8 @@ pub fn step(
                 s.detail = asked.clone();
             } else if answered && !own_tool && before == Status::Waiting {
                 go_on(&mut s);
-            } else if matches!(before, Status::Waiting | Status::Idle | Status::Error)
-                || (before == Status::Done && own_tool)
+            } else if matches!(before, Status::Waiting | Status::Idle)
+                || (matches!(before, Status::Done | Status::Error) && own_tool)
             {
                 s.status = Status::Working;
                 s.detail.clear();
@@ -634,11 +641,26 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         dump_payload(store, &agent, parsed.as_ref());
     }
     let empty = Map::new();
-    let payload = parsed.as_ref().and_then(Value::as_object).unwrap_or(&empty);
+    let raw_payload = parsed.as_ref().and_then(Value::as_object).unwrap_or(&empty);
 
-    let event = match text_of(payload, &["hook_event_name"]) {
-        name if name.is_empty() => event_arg.to_string(),
-        name => name,
+    // Antigravity CLI names its events and fields its own way: they are translated into
+    // the shape of the other agents first.
+    let translated;
+    let mut agy_event = None;
+    let (event, payload) = if agent == antigravity::AGENT {
+        let Some(agy) = antigravity::translate(raw_payload) else {
+            return Ok(());
+        };
+        translated = agy.payload.clone();
+        let name = agy.name.clone();
+        agy_event = Some(agy);
+        (name, &translated)
+    } else {
+        let event = match text_of(raw_payload, &["hook_event_name"]) {
+            name if name.is_empty() => event_arg.to_string(),
+            name => name,
+        };
+        (event, raw_payload)
     };
     let Some(action) = Action::from_event(&event) else {
         return Ok(());
@@ -708,32 +730,41 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     };
 
     // Where the session runs. An app with a window of its own (Claude Desktop, the ChatGPT
-    // app, an editor extension) comes first: the session has no terminal pane, whatever
-    // pane the app was started from. Codex 0.169 runs hooks in its shared background
-    // process, whose environment is that of the pane it once started from, so the place
-    // of a Codex session is looked up by its interface process: at turn boundaries and
-    // while it is unknown. Hooks of a session in VS Code run in the extension's server.
+    // app, an editor extension, the Antigravity app) comes first: the session has no
+    // terminal pane, whatever pane the app was started from. Codex 0.169 runs hooks in its
+    // shared background process, whose environment is that of the pane it once started
+    // from, so the place of a Codex session is looked up by its interface process: at turn
+    // boundaries and while it is unknown. Hooks of a session in VS Code run in the
+    // extension's server.
     let codex_host = if agent == "codex" {
         detect::codex_host()
     } else {
         detect::CodexHost::Agent
     };
-    let place = match (detect::app_place(&agent), codex_host) {
+    let agy_child = agy_event.as_ref().is_some_and(|agy| agy.child);
+    let app = match agent.as_str() {
+        antigravity::AGENT => agy_event.as_ref().and_then(|agy| agy.app),
+        _ => detect::app_place(&agent),
+    };
+    let stored_place = before
+        .as_ref()
+        .map(|session| session.place.clone())
+        .filter(|known| !known.is_empty() && known != "?");
+    let place = match (app, codex_host) {
         (Some(app), _) => app.to_string(),
         (None, detect::CodexHost::Editor) => "vscode".to_string(),
-        (None, detect::CodexHost::Daemon) => {
-            let stored = before
-                .as_ref()
-                .map(|session| session.place.clone())
-                .filter(|known| !known.is_empty() && known != "?");
-            match stored {
-                Some(known) if !boundary => known,
-                stored => {
-                    detect::codex_place(&cwd, stored.as_deref()).unwrap_or_else(|| "?".to_string())
-                }
+        (None, detect::CodexHost::Daemon) => match stored_place {
+            Some(known) if !boundary => known,
+            stored => {
+                detect::codex_place(&cwd, stored.as_deref()).unwrap_or_else(|| "?".to_string())
             }
-        }
-        (None, detect::CodexHost::Agent) => detect::place(),
+        },
+        // A subagent of agy keeps the place its session already has: the session is
+        // where its root conversation runs.
+        (None, detect::CodexHost::Agent) => match stored_place {
+            Some(known) if agy_child => known,
+            _ => detect::place(),
+        },
     };
 
     // Название от агента ищем до блокировки: опрос zellij небыстрый. События инструментов
@@ -753,10 +784,10 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     };
 
     // Процесс агента запоминается, чтобы потом, если сессия замолчит, проверить, жив ли он.
-    let process = if agent == "claude" {
-        procs::claude_process(&sid)
-    } else {
-        None
+    let process = match agent.as_str() {
+        "claude" => procs::claude_process(&sid),
+        antigravity::AGENT => procs::agy_process(),
+        _ => None,
     };
     // Конец хода Claude Code: не ждёт ли он своих фоновых агентов.
     let waiting_agents = if agent == "claude" && action == Action::Stop {
@@ -786,7 +817,10 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
 
     let lock = store.lock();
     let old = store::read_session(&file);
-    let outcome = step(old.as_ref(), payload, action, &ctx);
+    let mut outcome = step(old.as_ref(), payload, action, &ctx);
+    if let Some(agy) = &agy_event {
+        antigravity::note_agents(&mut outcome.state, agy, ctx.now);
+    }
     store::write_session(&file, &outcome.state)?;
     if let Some(event) = &outcome.event {
         store.append_event(event)?;
@@ -967,6 +1001,32 @@ mod tests {
             agent: "codex".to_string(),
             ..ctx(now)
         }
+    }
+
+    #[test]
+    fn agy_event_without_its_process_drops_the_recorded_one() {
+        let gone = Some(crate::model::AgentProcess { pid: 5, start: 7 });
+        let session = |agent: &str| Session {
+            agent: agent.to_string(),
+            status: Status::Working,
+            process: gone,
+            ..Session::default()
+        };
+        let agy = Context {
+            agent: antigravity::AGENT.to_string(),
+            ..ctx(100)
+        };
+        let tool = |old: &Session, ctx: &Context| {
+            step(Some(old), &Map::new(), Action::Tool, ctx)
+                .state
+                .process
+        };
+        assert_eq!(tool(&session(antigravity::AGENT), &agy), None);
+        let claude = Context {
+            agent: "claude".to_string(),
+            ..ctx(100)
+        };
+        assert_eq!(tool(&session("claude"), &claude), gone);
     }
 
     fn newton() -> Value {

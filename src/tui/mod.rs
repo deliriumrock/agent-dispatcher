@@ -23,6 +23,7 @@ use ratatui::crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
 use self::app::{App, Command, Mode};
 use self::gfx::{CellSize, Gfx};
+use crate::agents;
 use crate::board::{self, Accepted, Board, Row};
 use crate::cli;
 use crate::config::{self, Paths, Settings};
@@ -288,7 +289,10 @@ fn execute(command: Command, app: &mut App, paths: &Paths) {
             };
             match board::rename(&mut row, &title) {
                 Ok(()) => {
-                    if panes::enabled(&board.settings) && !row.session.ended {
+                    if panes::enabled(&board.settings)
+                        && !row.session.ended
+                        && !agents::exited(&row.session)
+                    {
                         panes::apply(&row.session, true);
                     }
                     app.notify(tr!("named: {title}", "названо: {title}", "названо: {title}"), false);

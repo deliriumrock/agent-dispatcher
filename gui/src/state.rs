@@ -6,6 +6,7 @@
 use std::time::SystemTime;
 
 use chrono::Local;
+use disp::agents;
 use disp::board::{self, Accepted, Board, Counts, Row, Sort, Tone, short_place};
 use disp::config::{self, Paths};
 use disp::observe;
@@ -336,7 +337,10 @@ impl State {
         };
         match board::rename(&mut row, title) {
             Ok(()) => {
-                if panes::enabled(&board.settings) && !row.session.ended {
+                if panes::enabled(&board.settings)
+                    && !row.session.ended
+                    && !agents::exited(&row.session)
+                {
                     panes::apply(&row.session, true);
                 }
                 self.notify(tr!("named: {title}", "названо: {title}", "названо: {title}"), false);

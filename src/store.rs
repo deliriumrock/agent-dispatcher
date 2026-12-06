@@ -98,23 +98,16 @@ impl Store {
     /// файл без блокировки: событие лучше обработать без неё, чем потерять.
     /// Блокировка снимается, когда возвращённый файл закрывается.
     pub fn lock(&self) -> Option<File> {
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.paths.lock())
-            .ok()?;
-        let deadline = Instant::now() + LOCK_WAIT;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Some(file),
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                Err(_) => return Some(file),
-            }
-        }
+        let file = open_lock(&self.paths.lock())?;
+        let _ = acquire(&file, LOCK_WAIT);
+        Some(file)
+    }
+
+    /// The lock of the state, or `None` when it cannot be had within three seconds. For
+    /// work that can wait for its next round rather than go on without the lock.
+    pub fn try_lock(&self) -> Option<File> {
+        let file = open_lock(&self.paths.lock())?;
+        acquire(&file, LOCK_WAIT).then_some(file)
     }
 
     /// Замок значка в трее: его держит запущенный `disp-tray`, чтобы второй не появился.
@@ -219,4 +212,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         return Err(err.into());
     }
     Ok(())
+}
+
+/// Opens a lock file, creating it.
+fn open_lock(path: &Path) -> Option<File> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .ok()
+}
+
+/// Waits up to `wait` for the lock of `file`. Returns whether it is held.
+fn acquire(file: &File, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return true,
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
 }
