@@ -3,9 +3,9 @@
 **English** · [Українська](README.uk.md) · [Русский](README.ru.md)
 
 `disp` is a session dispatcher for AI coding agents: Claude Code, Codex CLI,
-Gemini CLI and Antigravity CLI. One table covers every open session: which one is working, which one
-is waiting for you, and which one has finished and waits for you to review the
-result.
+Gemini CLI and Antigravity CLI. One table covers every open session: which one is
+working, which one is waiting for you, and which one has finished and waits for
+you to review the result.
 
 - The agent calls you itself: a desktop or Telegram notification when it hits a
   permission prompt or finishes a long turn.
@@ -19,9 +19,10 @@ result.
 
 ## Install
 
-You need Linux or macOS and Rust 1.90 or newer. Jumping to an agent and answering
-“yes” work through zellij. The process check for silent sessions reads `/proc`
-and exists on Linux only; on macOS such a session is simply shown as “quiet”.
+You need Linux or macOS and Rust 1.90 or newer; the graphical shell needs 1.92.
+Jumping to an agent and answering “yes” work through zellij. The process check for
+silent sessions reads `/proc` and exists on Linux only; on macOS such a session is
+simply shown as “quiet”.
 
 ```sh
 make install          # ~/.local/bin/disp
@@ -140,7 +141,7 @@ disp log         # what happened while you were away
 
 ## Documents
 
-These documents are in Russian:
+These documents are mostly in Russian:
 
 - `dispatcher-v0.md` — the specification: how it works, statuses, installation,
   limitations. The appendices hold the first bash version and the acceptance tests.
