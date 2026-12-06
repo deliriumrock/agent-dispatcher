@@ -732,14 +732,14 @@ pub fn run_with_timeout(command: &mut Command) -> Option<String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if open {
-                    drain(&mut stdout, &mut output, Duration::ZERO, deadline);
+                if open && !read_rest(&mut stdout, &mut output) {
+                    return None;
                 }
                 break status;
             }
             Ok(None) if Instant::now() < deadline => {
                 if open {
-                    open = drain(&mut stdout, &mut output, READ_STEP, deadline);
+                    open = drain(&mut stdout, &mut output, READ_STEP, deadline) != Pipe::Closed;
                 } else {
                     thread::sleep(READ_STEP);
                 }
@@ -760,33 +760,56 @@ pub fn run_with_timeout(command: &mut Command) -> Option<String> {
 /// How long [`run_with_timeout`] waits for output before it looks whether the command
 /// has exited.
 const READ_STEP: Duration = Duration::from_millis(5);
+/// How long the output of a command that has exited may take to read.
+const REST_WAIT: Duration = Duration::from_secs(1);
+
+/// What [`drain`] left the pipe in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pipe {
+    /// Nothing more to read for now.
+    Open,
+    /// At its end, or broken.
+    Closed,
+    /// The time ran out before the pipe was read empty.
+    OutOfTime,
+}
 
 /// Reads into `output` what `pipe` holds, waiting at most `wait` for the first bytes and
-/// never past `deadline`. Returns whether the pipe is still open.
-fn drain(pipe: &mut ChildStdout, output: &mut Vec<u8>, wait: Duration, deadline: Instant) -> bool {
+/// never past `deadline`.
+fn drain(pipe: &mut ChildStdout, output: &mut Vec<u8>, wait: Duration, deadline: Instant) -> Pipe {
     let mut wait = wait;
     let mut chunk = [0u8; 16 * 1024];
-    while Instant::now() < deadline {
+    loop {
+        if Instant::now() >= deadline {
+            return Pipe::OutOfTime;
+        }
         let timeout = Timespec {
             tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: wait.subsec_nanos().into(),
         };
         let mut fds = [PollFd::new(&*pipe, PollFlags::IN)];
         match poll(&mut fds, Some(&timeout)) {
-            Ok(0) => return true,
+            Ok(0) => return Pipe::Open,
             Ok(_) => {}
             Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => return false,
+            Err(_) => return Pipe::Closed,
         }
         match pipe.read(&mut chunk) {
-            Ok(0) => return false,
+            Ok(0) => return Pipe::Closed,
             Ok(count) => output.extend_from_slice(&chunk[..count]),
             Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return false,
+            Err(_) => return Pipe::Closed,
         }
         wait = Duration::ZERO;
     }
-    true
+}
+
+/// Reads the rest of what a command that has exited wrote. All of it is in the pipe by
+/// now, however late the caller comes, so this gets a time of its own rather than what
+/// is left of the command's. `false`: the pipe was not read empty in that time, as when
+/// a helper the command left keeps writing; the output is not taken as complete then.
+fn read_rest(pipe: &mut ChildStdout, output: &mut Vec<u8>) -> bool {
+    drain(pipe, output, Duration::ZERO, Instant::now() + REST_WAIT) != Pipe::OutOfTime
 }
 
 /// Приводит заголовок панели к названию задачи: убирает спиннер в начале и « | проект»
@@ -851,6 +874,30 @@ mod tests {
         failed.args(["-c", "sleep 5 & exit 1"]);
         assert_eq!(run_with_timeout(&mut failed), None);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_output_of_an_exited_command_is_read_whole_however_late() {
+        let spawned = Command::new("sh")
+            .args(["-c", "head -c 49152 /dev/zero"])
+            .stdout(Stdio::piped())
+            .spawn();
+        assert!(spawned.is_ok());
+        let Ok(mut child) = spawned else {
+            return;
+        };
+        let Some(mut pipe) = child.stdout.take() else {
+            return;
+        };
+        // The command has exited, and the caller comes back after its own deadline.
+        assert!(child.wait().is_ok_and(|status| status.success()));
+        let mut output = Vec::new();
+        assert_eq!(
+            drain(&mut pipe, &mut output, Duration::ZERO, Instant::now()),
+            Pipe::OutOfTime
+        );
+        assert!(read_rest(&mut pipe, &mut output));
+        assert_eq!(output.len(), 49152);
     }
 
     #[test]

@@ -488,7 +488,10 @@ pub fn name(args: &[String]) -> u8 {
     for mut row in matching(&board, query) {
         if board::rename(&mut row, &title).is_ok() {
             renamed += 1;
-            if panes::enabled(&board.settings) && !row.session.ended {
+            if panes::enabled(&board.settings)
+                && !row.session.ended
+                && !agents::exited(&row.session)
+            {
                 panes::apply(&row.session, true);
             }
         }
@@ -512,7 +515,10 @@ pub fn label() -> u8 {
     // Убранные строки не подписываются: их запись могла устареть, а панель с тем же
     // номером уже занята другой сессией.
     let open = |row: &Row| {
-        !row.session.ended && !row.session.accepted && panes::target(&row.session.place).is_some()
+        !row.session.ended
+            && !row.session.accepted
+            && !agents::exited(&row.session)
+            && panes::target(&row.session.place).is_some()
     };
     let rows: Vec<Row> = board.rows().into_iter().filter(open).collect();
 
@@ -558,7 +564,10 @@ pub fn label() -> u8 {
 
     let mut labelled = 0;
     for row in &rows {
-        if let Some(session) = store::read_session(&row.path).filter(|session| !session.ended) {
+        // The agy of a session may exit while other panes are labelled: checked again here.
+        if let Some(session) = store::read_session(&row.path)
+            .filter(|session| !session.ended && !agents::exited(session))
+        {
             panes::apply(&session, true);
             labelled += 1;
         }

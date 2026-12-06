@@ -229,7 +229,11 @@ fn close_exited_at(store: &Store, now: i64) {
 }
 
 /// A session of agy that is still open and whose recorded `agy` process is gone.
-fn exited(session: &Session) -> bool {
+///
+/// The process is looked at now, so this is the check to make right before a pane is
+/// labelled for a session: its pane may have gone to another session since the record
+/// was read.
+pub fn exited(session: &Session) -> bool {
     session.agent == antigravity::AGENT
         && !session.ended
         && session.container.is_none()

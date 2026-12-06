@@ -768,6 +768,21 @@ EOF
     "$(calls 'undo-rename-pane -p terminal_9$')/$(calls 'undo-rename-pane -p terminal_11$')"
   check "agy: живые сессии в тех же панелях не закрыты" "false/false" \
     "$(field "agy-$AGS" .ended)/$(field "agy-$AGN" .ended)"
+  # With the lock of the state held elsewhere, an exited session cannot be closed first.
+  # Its pane is still not labelled: its agy is looked at right before the pane is touched.
+  if command -v flock >/dev/null; then
+    AGZ="0c1d2e3f-0000-4000-8000-00000000a6fc"
+    AGY_PANE=12 agp "$AGZ" 31240 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
+    flock "$DISP_STATE_DIR/lock" sleep 7 &
+    locker=$!
+    sleep 0.2
+    labels label
+    labels name "$AGZ" "Архив"
+    check "agy: блокировка занята — сессия не закрыта, название записано, панель не тронута" \
+      "false/Архив/0" \
+      "$(field "agy-$AGZ" .ended)/$(field "agy-$AGZ" .title)/$(calls 'rename-pane -p terminal_12 ')"
+    wait "$locker"
+  fi
   rm -f "$T/agy-hold"
   wait "$hold" "$newer"
 else
