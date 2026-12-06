@@ -91,14 +91,19 @@ up without a restart; a hook of that name that runs anything else is left alone.
 table shows when a turn starts and ends, and the end of a turn as interrupted or
 failed (a spent quota, a limit), with the reason. A turn that leaves work in the
 background stays “working” while that work or a subagent shows signs of life, and at
-most the silence threshold after the last of them. agy reports neither a permission
-prompt nor an Esc in the middle of a turn: a session that waits for your answer
-looks as if it is working, and an interrupted turn stays “working” until the next
-prompt. agy does not report its exit either; on Linux the dispatcher notices that
-the process is gone and marks the session closed, an accepted one included, and
-`disp ok --ended` checks for that itself. The pane keeps its label until another
-session labels it or `disp unlabel` removes it. The hook does not subscribe to
-`PreToolUse`: agy blocks the tool when such a hook fails or prints anything.
+most the silence threshold after the last of them. agy does not tell its hooks when
+it asks you something, so the dispatcher reads the zellij pane of a working agy
+session. When two or more numbered answers, one of them selected, are at the bottom
+of the pane, the session is “waiting”, with a notification, and `disp yes` presses
+Enter there. Only the numbers and the mark of the selected answer are read, so the
+language of the question does not matter. Outside zellij such a session looks as if
+it is working. agy does not report an Esc in the middle of a turn either: an
+interrupted turn stays “working” until the next prompt. agy does not report its exit
+either; on Linux the dispatcher notices that the process is gone and marks the
+session closed, an accepted one included, and `disp ok --ended` checks for that
+itself. The pane keeps its label until another session labels it or `disp unlabel`
+removes it. The hook does not subscribe to `PreToolUse`: agy blocks the tool when
+such a hook fails or prints anything.
 
 Agents that a session starts itself are listed under its row: Claude Code
 subagents (type and task description), Codex child agents (name and task) and

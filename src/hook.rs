@@ -180,6 +180,7 @@ pub fn step(
     }
     s.updated = ctx.now;
     s.ended = false;
+    s.unseen = None;
 
     // Ход, который ждал фоновой работы, продолжился или кончился: ждать больше нечего.
     // Инструменты и субагенты ожидание не прерывают: это работа тех же агентов. Не прерывает
@@ -296,7 +297,11 @@ pub fn step(
         Action::Ask => {
             let tool = pick(payload, &["tool_name"]).map_or_else(|| "?".to_string(), value_text);
             let tool = clip(&oneline(&tool), 40);
-            let detail = if thread.is_empty() {
+            // A question read from the screen of the agent is shown as it is asked.
+            let question = text_of(payload, &["question"]);
+            let detail = if !question.is_empty() {
+                clip(&oneline(&question), 80)
+            } else if thread.is_empty() {
                 tr!("permission: {tool}", "разрешение: {tool}", "дозвіл: {tool}")
             } else {
                 let name = asker_name(&s, &thread, payload);

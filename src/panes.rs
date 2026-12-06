@@ -97,6 +97,13 @@ pub fn titles(zellij: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// What the pane at `place` shows now, as plain text; `None` when the place is not a
+/// zellij pane or zellij does not answer in time.
+pub fn screen(place: &str) -> Option<String> {
+    let (zellij, pane) = target(place)?;
+    run_with_timeout(action(zellij).args(["dump-screen", "-p", &format!("terminal_{pane}")]))
+}
+
 /// Снимает подписи диспетчера со всех панелей сессии zellij. Возвращает, сколько снято.
 pub fn clear_all(zellij: &str) -> usize {
     let labelled: Vec<String> = titles(zellij)

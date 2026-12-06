@@ -809,6 +809,52 @@ EOF
     "/0" "$(field "agy-$AGK" '.title // ""')/$(grep -c 'rename-pane -p terminal_13 ' "$ZK/calls" || true)"
   rm -f "$T/agy-hold"
   wait "$hold" "$newer"
+  # agy tells its hooks nothing of a question it asks, so the sweep reads its pane: a
+  # question with numbered answers, one of them selected, at the bottom makes the session
+  # wait. Once the pane has shown no question on two sweeps in a row, it works again.
+  ZQ="$T/screenzj"
+  mkdir -p "$ZQ"
+  cat >"$ZQ/zellij" <<EOF
+#!/bin/sh
+echo "\$*" >>"$ZQ/calls"
+case "\$*" in
+  *"dump-screen -p terminal_14") cat "$ZQ/screen" ;;
+  *list-sessions*) echo main ;;
+esac
+EOF
+  chmod +x "$ZQ/zellij"
+  sweep() { env PATH="$ZQ:$PATH" "$DISP" "${@:-ls}" >/dev/null; }
+  AGW="0c1d2e3f-0000-4000-8000-00000000a6fe"
+  printf 'Running the tests\n\n> \n' >"$ZQ/screen"
+  touch "$T/agy-hold4"
+  AGY_PANE=14 AGY_HOLD="$T/agy-hold4" agp "$AGW" 31260 PreInvocation &
+  asking=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGW" .status)" = working ] && break; sleep 0.1; done
+  printf 'Found two issues:\n1. The cache leaks\n2. The lock is held too long\n' >"$ZQ/screen"
+  sweep
+  check "agy: нумерованный список в ответе — не вопрос" "working" "$(field "agy-$AGW" .status)"
+  asked_before=$(grep -c '✋' "$NOTES" 2>/dev/null || true)
+  printf 'Allow creation of this file?\n> 1. Yes, allow creation\n  2. No, deny creation\n\n  ↑/↓ Navigate\nesc to cancel\n' \
+    >"$ZQ/screen"
+  sweep
+  sweep
+  check "agy: вопрос с вариантами на экране — ждёт, вопрос в строке, уведомление одно" \
+    "waiting/Allow creation of this file?/$((asked_before + 1))/true" \
+    "$(field "agy-$AGW" '"\(.status)/\(.detail)"')/$(grep -c '✋' "$NOTES")/$(field "agy-$AGW" '.process.pid > 0')"
+  has "agy: в уведомлении вопрос и место" "Antigravity ждёт тебя · Allow creation of this file? · zellij:main#14" \
+    "$(grep '✋' "$NOTES" | tail -n 1)"
+  sweep yes "$AGW"
+  check "agy: disp yes нажимает Enter в её панели" "1" "$(grep -c 'write -p terminal_14 13' "$ZQ/calls")"
+  printf 'Created the file.\n\n> \n' >"$ZQ/screen"
+  DISP_NOW=31280 sweep
+  DISP_NOW=31280 sweep
+  check "agy: вопроса нет на взглядах в одну секунду — ещё ждёт" "waiting/31280" \
+    "$(field "agy-$AGW" '"\(.status)/\(.unseen)"')"
+  DISP_NOW=31281 sweep
+  check "agy: вопроса нет и секундой позже — снова работает" "working//null" \
+    "$(field "agy-$AGW" '"\(.status)/\(.detail)/\(.unseen)"')"
+  rm -f "$T/agy-hold4"
+  wait "$asking"
 else
   # Without /proc (macOS) the process is not known, and the session stays open.
   check "agy: без /proc процесс не запоминается" "null" "$(field "agy-$AGP" .process)"

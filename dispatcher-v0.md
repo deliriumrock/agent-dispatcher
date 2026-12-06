@@ -258,7 +258,7 @@ disp unlabel         снять эти подписи со всех панеле
 - **Конец сессии Codex** приходит событием SessionEnd только при штатном закрытии (или через 30 минут простоя без клиента). Убитую сессию Codex в zellij проверка процессов через 30 минут покажет как ПРЕРВАНА: окна Codex в её каталоге больше нет. В VS Code окна нет и у живой сессии, там строка останется «молчит», её снимает `disp ok -f`.
 - **Прерывание по Esc.** В Codex приходит событие Interrupt: строка становится ГОТОВО с пометкой «ход прерван» и ждёт приёмки. В Claude Code события остановки нет: строка останется «работает»; обычно её чинит уведомление о простое, а если его не было, через 30 минут проверка процессов покажет «завис».
 - **Проверка процессов молчащей сессии** (с 0.8.004) отличает долгую команду от зависшего или закрытого агента, но видит только Claude Code и Codex. Процесс Claude Code запоминает хук; у записей, сделанных до 0.8.004, его нет, и они «молчат», пока не придёт следующее событие. Gemini всегда «молчит». Порог молчания меняется через `DISP_STALE_MIN`.
-- **Antigravity CLI** (since 0.8.034) reports neither a permission prompt nor an Esc in the middle of a turn nor the end of the session. A session that waits for your answer looks as if it is working, an interrupted turn stays "working" until the next prompt, and `disp yes` has nothing to answer. The hook records the `agy` process; the sweep, and `disp ok`, `disp name` and `disp label` before they select, mark the session closed once that process is gone, an accepted one too (Linux only: on macOS such a session stays open until `disp ok`). The label of its pane stays until another session labels the pane or `disp unlabel` removes it: the exit is noticed late, when the pane may belong to another session or carry a title set by hand. A turn held for background work ends after `DISP_STALE_MIN` without events and without changes of its transcript or of the transcripts of its working subagents, as a Claude Code turn held for a server does.
+- **Antigravity CLI** (since 0.8.034) reports neither a question it asks nor an Esc in the middle of a turn nor the end of the session. Since 0.8.035 the sweep reads the zellij pane of a working agy session instead (`zellij action dump-screen`, `antigravity::choice`): two or more answers numbered from 1, exactly one of them marked as selected (`>`, `❯`, `›` and the like), at the bottom of the pane with at most four lines of hints below and no part of the prompt box among them (a horizontal rule, a bare prompt mark), make the session "waiting", with the notification of a permission request, and `disp yes` presses Enter there. Words are not read, so any language works; a numbered list in a reply has no selected item, and a request of the user echoed as `> 1. …` stands above the prompt box, which agy hides while it asks, so neither is taken for a question. A waiting session works again when a hook event comes or when two looks in different seconds, by any process, find no question (`Session::unseen`); one look could catch a redraw. Idle and finished sessions are not looked at, since a menu then is one the user opened. Outside zellij a question still looks like work, and an interrupted turn stays "working" until the next prompt. The hook records the `agy` process; the sweep, and `disp ok`, `disp name` and `disp label` before they select, mark the session closed once that process is gone, an accepted one too (Linux only: on macOS such a session stays open until `disp ok`). The label of its pane stays until another session labels the pane or `disp unlabel` removes it: the exit is noticed late, when the pane may belong to another session or carry a title set by hand. A turn held for background work ends after `DISP_STALE_MIN` without events and without changes of its transcript or of the transcripts of its working subagents, as a Claude Code turn held for a server does.
 - **Агенты в контейнерах** (с 0.8.013) видны без хуков, но грубее: у Codex нет «ждёт разрешения», подзадач и субагентов не видно ни у кого. Контейнеры на другой машине (Codespaces, удалённый Docker) не видны. Агента под другим пользователем без доступа к `docker`/`podman` не видно.
 - **Работа вне агентов не видна**: ручные задачи, CI, рендеры. Для них нужен реестр задач (Backlog.md), это отдельный слой.
 
@@ -2136,6 +2136,52 @@ EOF
     "/0" "$(field "agy-$AGK" '.title // ""')/$(grep -c 'rename-pane -p terminal_13 ' "$ZK/calls" || true)"
   rm -f "$T/agy-hold"
   wait "$hold" "$newer"
+  # agy tells its hooks nothing of a question it asks, so the sweep reads its pane: a
+  # question with numbered answers, one of them selected, at the bottom makes the session
+  # wait. Once the pane has shown no question on two sweeps in a row, it works again.
+  ZQ="$T/screenzj"
+  mkdir -p "$ZQ"
+  cat >"$ZQ/zellij" <<EOF
+#!/bin/sh
+echo "\$*" >>"$ZQ/calls"
+case "\$*" in
+  *"dump-screen -p terminal_14") cat "$ZQ/screen" ;;
+  *list-sessions*) echo main ;;
+esac
+EOF
+  chmod +x "$ZQ/zellij"
+  sweep() { env PATH="$ZQ:$PATH" "$DISP" "${@:-ls}" >/dev/null; }
+  AGW="0c1d2e3f-0000-4000-8000-00000000a6fe"
+  printf 'Running the tests\n\n> \n' >"$ZQ/screen"
+  touch "$T/agy-hold4"
+  AGY_PANE=14 AGY_HOLD="$T/agy-hold4" agp "$AGW" 31260 PreInvocation &
+  asking=$!
+  for _ in $(seq 50); do [ "$(field "agy-$AGW" .status)" = working ] && break; sleep 0.1; done
+  printf 'Found two issues:\n1. The cache leaks\n2. The lock is held too long\n' >"$ZQ/screen"
+  sweep
+  check "agy: нумерованный список в ответе — не вопрос" "working" "$(field "agy-$AGW" .status)"
+  asked_before=$(grep -c '✋' "$NOTES" 2>/dev/null || true)
+  printf 'Allow creation of this file?\n> 1. Yes, allow creation\n  2. No, deny creation\n\n  ↑/↓ Navigate\nesc to cancel\n' \
+    >"$ZQ/screen"
+  sweep
+  sweep
+  check "agy: вопрос с вариантами на экране — ждёт, вопрос в строке, уведомление одно" \
+    "waiting/Allow creation of this file?/$((asked_before + 1))/true" \
+    "$(field "agy-$AGW" '"\(.status)/\(.detail)"')/$(grep -c '✋' "$NOTES")/$(field "agy-$AGW" '.process.pid > 0')"
+  has "agy: в уведомлении вопрос и место" "Antigravity ждёт тебя · Allow creation of this file? · zellij:main#14" \
+    "$(grep '✋' "$NOTES" | tail -n 1)"
+  sweep yes "$AGW"
+  check "agy: disp yes нажимает Enter в её панели" "1" "$(grep -c 'write -p terminal_14 13' "$ZQ/calls")"
+  printf 'Created the file.\n\n> \n' >"$ZQ/screen"
+  DISP_NOW=31280 sweep
+  DISP_NOW=31280 sweep
+  check "agy: вопроса нет на взглядах в одну секунду — ещё ждёт" "waiting/31280" \
+    "$(field "agy-$AGW" '"\(.status)/\(.unseen)"')"
+  DISP_NOW=31281 sweep
+  check "agy: вопроса нет и секундой позже — снова работает" "working//null" \
+    "$(field "agy-$AGW" '"\(.status)/\(.detail)/\(.unseen)"')"
+  rm -f "$T/agy-hold4"
+  wait "$asking"
 else
   # Without /proc (macOS) the process is not known, and the session stays open.
   check "agy: без /proc процесс не запоминается" "null" "$(field "agy-$AGP" .process)"

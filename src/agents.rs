@@ -26,8 +26,10 @@ use crate::hook::{self, Action, Context};
 use crate::model::{Session, Status, SubAgent};
 use crate::notify;
 use crate::observe;
+use crate::panes;
 use crate::procs;
 use crate::store::{self, Store};
+use crate::tr;
 
 /// Сколько законченных агентов одной сессии помнить: у ревью кода их бывает несколько
 /// десятков. Работающие помнятся все.
@@ -71,6 +73,8 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
                 finish(store, settings, &file, &session, now, |old: &Session| {
                     agy_held_too_long(old, now, stale)
                 });
+            } else {
+                agy_asks(store, settings, &file, &session, now);
             }
             continue;
         }
@@ -268,6 +272,90 @@ fn agy_held_too_long(session: &Session, now: i64, stale: i64) -> bool {
         .filter_map(|path| modified(&path))
         .fold(session.updated, i64::max);
     now - quiet_since >= stale
+}
+
+/// Reads the pane of a working or waiting session of agy, which tells its hooks nothing
+/// of a question it asks: a permission prompt, a choice between ways to go on. The screen
+/// is the only sign of it (`antigravity::choice`).
+///
+/// A working session whose pane shows such a question waits for you, as after a
+/// `PermissionRequest`, with the same notification, and `disp yes` presses Enter there.
+/// A waiting session whose pane shows no question got its answer and works again, but
+/// only on the second such look in a later second (`Session::unseen`): one look could
+/// catch the pane while agy redraws it. A session that is idle or done is not looked at:
+/// a menu then is one you opened yourself.
+///
+/// Under the lock the record must be as it was when the pane was read: a hook that came
+/// in meanwhile knows better than the screen.
+fn agy_asks(store: &Store, settings: &Settings, file: &Path, seen: &Session, now: i64) {
+    if !matches!(seen.status, Status::Working | Status::Waiting) {
+        return;
+    }
+    let Some(screen) = panes::screen(&seen.place) else {
+        return;
+    };
+    let asked = antigravity::choice(&screen);
+    // A step of the session, or `None` for a change of the mark of a look without the
+    // question only.
+    let action = match (&asked, seen.status, seen.unseen) {
+        (Some(_), Status::Working, _) => Some(Action::Ask),
+        (None, Status::Waiting, Some(first)) if now > first => Some(Action::Tool),
+        (None, Status::Waiting, None) | (Some(_), Status::Waiting, Some(_)) => None,
+        _ => return,
+    };
+    let lock = store.lock();
+    let Some(old) = store::read_session(file) else {
+        return;
+    };
+    if old.updated != seen.updated
+        || old.status != seen.status
+        || old.place != seen.place
+        || old.unseen != seen.unseen
+        || old.ended
+    {
+        return;
+    }
+    let Some(action) = action else {
+        let mut marked = old;
+        marked.unseen = asked.is_none().then_some(now);
+        // Not written: the next look marks it again.
+        let _ = store::write_session(file, &marked);
+        return;
+    };
+    let mut payload = serde_json::Map::new();
+    if let Some(choice) = &asked {
+        let question = if choice.question.is_empty() {
+            let count = choice.answers;
+            tr!(
+                "a choice of {count} answers",
+                "выбор из {count} ответов",
+                "вибір з {count} відповідей"
+            )
+        } else {
+            choice.question.clone()
+        };
+        payload.insert("question".to_string(), question.into());
+    }
+    // No hook is behind this change: the agent's process stays as recorded.
+    let ctx = Context {
+        agent: old.agent.clone(),
+        sid: old.session_id.clone(),
+        place: old.place.clone(),
+        process: old.process,
+        now,
+        ..Context::default()
+    };
+    let outcome = hook::step(Some(&old), &payload, action, &ctx);
+    if store::write_session(file, &outcome.state).is_err() {
+        return;
+    }
+    if let Some(event) = &outcome.event {
+        let _ = store.append_event(event);
+    }
+    drop(lock);
+    if let Some(note) = &outcome.note {
+        notify::send(note, settings);
+    }
 }
 
 /// Ends a turn that waited for background work as a `Stop` of the agent would: the

@@ -286,6 +286,11 @@ pub struct Session {
     /// which of a start and an end in the same second came first.
     #[serde(default, skip_serializing_if = "is_false")]
     pub turn_over: bool,
+    /// When the sweep first found no question on the pane of an agy session that waits on
+    /// one (`crate::agents`). A second look without it, in a later second and possibly by
+    /// another process, ends the wait. Any change of the session clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen: Option<i64>,
     /// Контейнер, в котором идёт сессия (начало его идентификатора), если её ведёт
     /// наблюдатель (`crate::observe`), а не хуки.
     #[serde(default, skip_serializing_if = "Option::is_none")]
