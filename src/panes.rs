@@ -188,8 +188,12 @@ pub fn focus(session: &Session) -> Result<String, String> {
 /// «да», и Enter выбирает его. Нажимать можно только пока агент ждёт: иначе Enter ушёл бы
 /// в поле ввода и отправил то, что там набрано. Поэтому вызывающий передаёт только что
 /// перечитанную запись сессии.
+///
+/// agy tells nothing of its questions, so for it the pane itself must show one now
+/// (`crate::agents::agy_question`), whatever the record says.
 pub fn approve(session: &Session) -> Result<String, String> {
-    if session.status != Status::Waiting || session.ended {
+    let agy = session.agent == crate::antigravity::AGENT;
+    if !agy && (session.status != Status::Waiting || session.ended) {
         return Err(tr!(
             "the agent is not asking anything now",
             "агент сейчас ничего не спрашивает",
@@ -197,6 +201,9 @@ pub fn approve(session: &Session) -> Result<String, String> {
         ));
     }
     let (mut command, _zellij, pane) = pane_action(session)?;
+    if agy {
+        crate::agents::agy_question(session)?;
+    }
     command.args(["write", "-p", &format!("terminal_{pane}"), "13"]);
     match run_with_timeout(&mut command) {
         Some(_) => {

@@ -325,96 +325,150 @@ pub struct Choice {
     /// The line above the answers, such as "Allow creation of this file?"; empty if the
     /// answers start the screen.
     pub question: String,
-    /// How many answers there are: two or more.
-    pub answers: usize,
+    /// The first line of every answer, without its number: "Yes, allow creation". Two
+    /// or more.
+    pub answers: Vec<String>,
+}
+
+impl Choice {
+    /// What a session shows while it waits on this question: the question, or its
+    /// answers when there is no question line, on one line of at most 80 characters.
+    /// Only the agent's own words go into it, so processes that speak different
+    /// languages (`DISP_LANG`) agree on it.
+    pub fn detail(&self) -> String {
+        let text = if self.question.is_empty() {
+            self.answers.join(" / ")
+        } else {
+            self.question.clone()
+        };
+        clip(&oneline(&text), 80)
+    }
 }
 
 /// Marks that terminal programs draw before the selected answer of a menu.
 const CURSORS: [char; 7] = ['>', '❯', '›', '▶', '▸', '→', '➜'];
-/// Borders a program may draw around a menu.
+/// Borders a program may draw at the sides of a menu.
 const BORDERS: [char; 3] = ['│', '┃', '║'];
+/// Characters a horizontal rule is drawn with, as around the prompt box of agy.
+const RULES: [char; 3] = ['─', '━', '═'];
 /// How many lines with text may follow the last answer: hints on the keys, a status
-/// line. Blank lines between them do not count.
+/// line, the bottom of a box. Blank lines between them do not count.
 const AFTER_ANSWERS: usize = 4;
 /// How many more lines a long answer may wrap onto.
 const ANSWER_LINES: usize = 3;
-/// Characters a horizontal rule is drawn with, as around the prompt box of agy.
-const RULES: [char; 3] = ['─', '━', '═'];
+
+/// A line of a pane without the borders at its sides: its text and how far that text is
+/// indented.
+struct Line<'a> {
+    text: &'a str,
+    indent: usize,
+}
+
+/// An answer line of a menu: `1. Yes`, `> 2) No`.
+struct Answer<'a> {
+    number: usize,
+    selected: bool,
+    /// The column of its number: a line indented further is the answer wrapped.
+    column: usize,
+    text: &'a str,
+}
 
 /// Finds a question with numbered answers at the bottom of `screen`, the text of a pane.
 ///
 /// The answers are numbered from 1 with no gap, there are two or more of them, and
-/// exactly one is marked as selected (`> 1. Yes`). Only hints may follow them, not the
-/// prompt box, which agy hides while it asks. A numbered list in a reply has no selected
-/// item, and your own request is echoed as `> 1. …` above the prompt box, so neither is
-/// taken for a question.
+/// exactly one is marked as selected (`> 1. Yes`). An answer may wrap onto lines
+/// indented past its number. Below the last one only a few lines of hints may follow,
+/// and no part of the prompt box, which agy hides while it asks. A numbered list in a
+/// reply has no selected item, and your own request is echoed as `> 1. …` above the
+/// prompt box, so neither is taken for a question.
 pub fn choice(screen: &str) -> Option<Choice> {
-    let lines: Vec<&str> = screen.lines().map(bare).collect();
-    let end = lines.iter().rposition(|line| !line.is_empty())? + 1;
+    let lines: Vec<Line> = screen.lines().map(unboxed).collect();
+    let end = lines.iter().rposition(|line| !line.text.is_empty())? + 1;
     let lines = &lines[..end];
     let last = lines.iter().rposition(|line| answer(line).is_some())?;
-    let after: Vec<&str> = lines[last + 1..]
+    let tail = answer(&lines[last])?;
+    if tail.number < 2 {
+        return None;
+    }
+    let wrapped = lines[last + 1..]
         .iter()
-        .copied()
-        .filter(|line| !line.is_empty())
+        .take_while(|line| !line.text.is_empty() && line.indent > tail.column)
+        .count();
+    let footer: Vec<&str> = lines[last + 1 + wrapped..]
+        .iter()
+        .map(|line| line.text)
+        .filter(|text| !text.is_empty())
         .collect();
-    if after.len() > AFTER_ANSWERS || after.iter().any(|line| prompt_box(line)) {
+    if wrapped > ANSWER_LINES
+        || footer.len() > AFTER_ANSWERS
+        || footer.iter().any(|text| prompt_box(text))
+    {
         return None;
     }
-    let (answers, mark) = answer(lines[last])?;
-    if answers < 2 {
-        return None;
-    }
-    let mut selected = usize::from(mark);
-    let mut expected = answers;
+    let mut answers = vec![tail.text.to_string()];
+    let mut selected = usize::from(tail.selected);
+    let mut expected = tail.number;
     let mut wrapped = 0;
     let mut first = last;
     while expected > 1 {
         first = first.checked_sub(1)?;
-        let line = lines[first];
+        let line = &lines[first];
         match answer(line) {
-            Some((number, mark)) if number + 1 == expected => {
-                selected += usize::from(mark);
-                expected = number;
+            Some(above) if above.number + 1 == expected => {
+                selected += usize::from(above.selected);
+                expected = above.number;
                 wrapped = 0;
+                answers.push(above.text.to_string());
             }
             Some(_) => return None,
-            None if line.is_empty() || wrapped == ANSWER_LINES => return None,
+            None if line.text.is_empty() || wrapped == ANSWER_LINES => return None,
             None => wrapped += 1,
         }
     }
     if selected != 1 {
         return None;
     }
+    answers.reverse();
     let question = lines[..first]
         .iter()
         .rev()
-        .find(|line| !line.is_empty())
-        .map_or_else(String::new, |line| (*line).to_string());
+        .find(|line| !line.text.is_empty())
+        .map_or_else(String::new, |line| line.text.to_string());
     Some(Choice { question, answers })
 }
 
-/// A line of a pane without its indent, its trailing spaces and the borders of a box.
-fn bare(line: &str) -> &str {
-    line.trim()
-        .trim_matches(|ch: char| BORDERS.contains(&ch))
-        .trim()
+/// A line of a pane without the borders of a box at its sides and without trailing
+/// spaces; the indent is counted after the left border.
+fn unboxed(raw: &str) -> Line<'_> {
+    let trimmed = raw
+        .trim_end()
+        .trim_end_matches(|ch: char| BORDERS.contains(&ch))
+        .trim_end();
+    let inner = trimmed
+        .trim_start()
+        .strip_prefix(|ch: char| BORDERS.contains(&ch))
+        .unwrap_or(trimmed);
+    let text = inner.trim_start();
+    Line {
+        text,
+        indent: inner.chars().count() - text.chars().count(),
+    }
 }
 
 /// A line of the prompt box: a horizontal rule, or the prompt mark alone.
-fn prompt_box(line: &str) -> bool {
-    let rule = line.chars().count() >= 3 && line.chars().all(|ch| RULES.contains(&ch));
-    let prompt = line.chars().count() == 1 && line.chars().all(|ch| CURSORS.contains(&ch));
+fn prompt_box(text: &str) -> bool {
+    let rule = text.chars().count() >= 3 && text.chars().all(|ch| RULES.contains(&ch));
+    let prompt = text.chars().count() == 1 && text.chars().all(|ch| CURSORS.contains(&ch));
     rule || prompt
 }
 
-/// The number of an answer line (`1. Yes`, `> 2) No`) and whether it is selected;
-/// `None` for any other line.
-fn answer(line: &str) -> Option<(usize, bool)> {
-    let (selected, rest) = match line.chars().next() {
-        Some(mark) if CURSORS.contains(&mark) => (true, line[mark.len_utf8()..].trim_start()),
-        _ => (false, line),
+/// The answer on `line`; `None` for any other line.
+fn answer<'a>(line: &Line<'a>) -> Option<Answer<'a>> {
+    let (selected, rest) = match line.text.chars().next() {
+        Some(mark) if CURSORS.contains(&mark) => (true, line.text[mark.len_utf8()..].trim_start()),
+        _ => (false, line.text),
     };
+    let column = line.indent + line.text.chars().count() - rest.chars().count();
     let digits = rest.chars().take_while(char::is_ascii_digit).count();
     if digits == 0 || digits > 2 {
         return None;
@@ -425,7 +479,13 @@ fn answer(line: &str) -> Option<(usize, bool)> {
         .strip_prefix('.')
         .or_else(|| after.strip_prefix(')'))?;
     let starts_with_space = text.starts_with(' ');
-    (number > 0 && starts_with_space && !text.trim().is_empty()).then_some((number, selected))
+    let text = text.trim();
+    (number > 0 && starts_with_space && !text.is_empty()).then_some(Answer {
+        number,
+        selected,
+        column,
+        text,
+    })
 }
 
 #[cfg(test)]
@@ -461,7 +521,7 @@ esc to cancel                             Orchestrator · Gemini 4 Carbon · hig
             choice(ASKS),
             Some(Choice {
                 question: "Allow creation of this file?".to_string(),
-                answers: 2,
+                answers: texts(&["Yes, allow creation", "No, deny creation"]),
             })
         );
         // The cursor may be on another answer, a long answer may wrap, and a box may
@@ -478,9 +538,40 @@ esc to cancel                             Orchestrator · Gemini 4 Carbon · hig
             choice(wrapped),
             Some(Choice {
                 question: "Run this command?".to_string(),
-                answers: 3,
+                answers: texts(&[
+                    "Yes",
+                    "Yes, and do not ask again for commands that",
+                    "No, and tell agy what to do differently",
+                ]),
             })
         );
+        // The last answer wraps too, in a narrow pane, above the bottom of the box and
+        // two hints.
+        let narrow = "\\
+╭──────────────────────╮
+│ Run `make release`?  │
+│ ❯ 1. Yes             │
+│   2. No, and tell    │
+│      agy what to do  │
+│      differently     │
+╰──────────────────────╯
+  ↑/↓ to navigate
+  esc to cancel
+";
+        assert_eq!(
+            choice(narrow).map(|choice| choice.answers),
+            Some(texts(&["Yes", "No, and tell"]))
+        );
+        // Without a question line the answers stand for it.
+        let bare = Choice {
+            question: String::new(),
+            answers: texts(&["Yes", "No"]),
+        };
+        assert_eq!(bare.detail(), "Yes / No");
+    }
+
+    fn texts(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| (*line).to_string()).collect()
     }
 
     #[test]
@@ -494,15 +585,15 @@ esc to cancel                             Orchestrator · Gemini 4 Carbon · hig
             [
                 Some(Choice {
                     question: "Разрешить создать этот файл?".to_string(),
-                    answers: 2,
+                    answers: texts(&["Да, создать", "Нет, отказать"]),
                 }),
                 Some(Choice {
                     question: "Дозволити запуск команди?".to_string(),
-                    answers: 2,
+                    answers: texts(&["Так", "Ні, і поясню чому"]),
                 }),
                 Some(Choice {
                     question: "このファイルを作成しますか？".to_string(),
-                    answers: 3,
+                    answers: texts(&["はい", "いいえ", "常に許可"]),
                 }),
             ]
         );

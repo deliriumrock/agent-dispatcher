@@ -13,15 +13,15 @@
 //! сам продолжит ход; если же он молчит, а его транскрипт кончается концом ответа, ход
 //! завершает сверка (`finish`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::antigravity;
-use crate::config::{self, Settings, env_nonempty};
+use crate::config::{self, Paths, Settings, env_nonempty};
 use crate::hook::{self, Action, Context};
 use crate::model::{Session, Status, SubAgent};
 use crate::notify;
@@ -52,11 +52,13 @@ pub fn sweep(store: &Store) {
 fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
     let stale = settings.int("DISP_STALE_MIN", 30) * 60;
     close_exited_at(store, now);
-    let open: Vec<(PathBuf, Session)> = store
-        .all()
-        .into_iter()
+    let all = store.all();
+    let open: Vec<(PathBuf, Session)> = all
+        .iter()
         .filter(|(_, session)| tracked(session))
+        .cloned()
         .collect();
+    let mut reads = PaneReads::new();
     let parents: HashMap<String, i64> = open
         .iter()
         .filter(|(_, session)| session.agent == "codex")
@@ -69,12 +71,12 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
     };
     for (file, session) in open {
         if session.agent == antigravity::AGENT {
-            if agy_held_too_long(&session, now, stale) {
+            // A question on the pane is looked for first: a turn that asks is not silent.
+            let quiet = agy_asks(store, settings, &file, &session, &all, &mut reads, now);
+            if quiet && agy_held_too_long(&session, now, stale) {
                 finish(store, settings, &file, &session, now, |old: &Session| {
                     agy_held_too_long(old, now, stale)
                 });
-            } else {
-                agy_asks(store, settings, &file, &session, now);
             }
             continue;
         }
@@ -274,67 +276,158 @@ fn agy_held_too_long(session: &Session, now: i64, stale: i64) -> bool {
     now - quiet_since >= stale
 }
 
+/// How long a look at a pane waits for the lock of the state: what it saw can wait for
+/// the next sweep, the sweep should not wait for it.
+const LOOK_LOCK_WAIT: Duration = Duration::from_millis(200);
+
+/// How long one sweep may spend reading panes. zellij can hang, and a sweep must not
+/// wait for it once per pane: whatever commands and panels trigger the sweep wait too.
+const READ_BUDGET: Duration = Duration::from_secs(2);
+
+/// The panes one sweep reads, within `READ_BUDGET`. A zellij session that failed to
+/// answer once is not asked again in the same sweep.
+struct PaneReads {
+    until: Instant,
+    failed: HashSet<String>,
+}
+
+impl PaneReads {
+    fn new() -> Self {
+        PaneReads {
+            until: Instant::now() + READ_BUDGET,
+            failed: HashSet::new(),
+        }
+    }
+
+    /// The screen of the pane at `place`; `None` when it could not be read or this sweep
+    /// has no time left for it.
+    fn screen(&mut self, place: &str) -> Option<String> {
+        let (zellij, _) = panes::target(place)?;
+        if Instant::now() >= self.until || self.failed.contains(zellij) {
+            return None;
+        }
+        let screen = panes::screen(place);
+        if screen.is_none() {
+            self.failed.insert(zellij.to_string());
+        }
+        screen
+    }
+}
+
+/// Whether the pane of the agy session `session` shows that session now, so that a
+/// question on it is the session's own.
+///
+/// A recorded process tells it on Linux: it must run in the foreground of its terminal,
+/// neither stopped (Ctrl+Z) nor in the background. Where that cannot be told — no
+/// `/proc`, no terminal, no process recorded — the session must be the only open one in
+/// its pane that may be in front. A pane with two such sessions is ambiguous, and
+/// neither of them is taken to be asked.
+pub fn in_front(session: &Session, all: &[(PathBuf, Session)]) -> bool {
+    if let Some(front) = session.process.and_then(procs::in_front) {
+        return front;
+    }
+    if session.process.is_some_and(procs::gone) {
+        return false;
+    }
+    !all.iter().any(|(_, other)| {
+        (other.agent != session.agent || other.session_id != session.session_id)
+            && !other.ended
+            && other.place == session.place
+            && other.process.and_then(procs::in_front) != Some(false)
+    })
+}
+
 /// Reads the pane of a working or waiting session of agy, which tells its hooks nothing
 /// of a question it asks: a permission prompt, a choice between ways to go on. The screen
-/// is the only sign of it (`antigravity::choice`).
+/// is the only sign of it (`antigravity::choice`). Returns whether the turn may be ended
+/// for silence: not while a question is on the pane. A pane that cannot be read does not
+/// keep the turn, or a turn outside a live zellij would never end.
 ///
-/// A working session whose pane shows such a question waits for you, as after a
-/// `PermissionRequest`, with the same notification, and `disp yes` presses Enter there.
-/// A waiting session whose pane shows no question got its answer and works again, but
-/// only on the second such look in a later second (`Session::unseen`): one look could
-/// catch the pane while agy redraws it. A session that is idle or done is not looked at:
-/// a menu then is one you opened yourself.
+/// - A working session whose pane shows a question waits for you (`Action::Asked`), with
+///   the notification of a permission request. Another question in place of the one
+///   shown replaces it, with a notification of its own.
+/// - A waiting session whose pane shows no question got its answer and works again
+///   (`Action::Answered`), but only on the second such look in a later second
+///   (`Session::unseen`): one look could catch the pane while agy redraws it.
+/// - A session that is idle or done is not looked at: a menu then is one you opened.
+///   Nor is a session that its pane does not show now ([`in_front`]).
 ///
-/// Under the lock the record must be as it was when the pane was read: a hook that came
-/// in meanwhile knows better than the screen.
-fn agy_asks(store: &Store, settings: &Settings, file: &Path, seen: &Session, now: i64) {
-    if !matches!(seen.status, Status::Working | Status::Waiting) {
-        return;
+/// The change is made only under the lock, and only to the record the pane was read
+/// for: still open and not accepted, with the same revision (`Session::rev`). A hook
+/// that came in meanwhile knows better than the screen. When the lock is busy, the next
+/// sweep looks again.
+fn agy_asks(
+    store: &Store,
+    settings: &Settings,
+    file: &Path,
+    seen: &Session,
+    all: &[(PathBuf, Session)],
+    reads: &mut PaneReads,
+    now: i64,
+) -> bool {
+    if !matches!(seen.status, Status::Working | Status::Waiting)
+        || panes::target(&seen.place).is_none()
+        || !in_front(seen, all)
+    {
+        return true;
     }
-    let Some(screen) = panes::screen(&seen.place) else {
-        return;
+    let Some(screen) = reads.screen(&seen.place) else {
+        return true;
     };
-    let asked = antigravity::choice(&screen);
-    // A step of the session, or `None` for a change of the mark of a look without the
-    // question only.
-    let action = match (&asked, seen.status, seen.unseen) {
-        (Some(_), Status::Working, _) => Some(Action::Ask),
-        (None, Status::Waiting, Some(first)) if now > first => Some(Action::Tool),
-        (None, Status::Waiting, None) | (Some(_), Status::Waiting, Some(_)) => None,
+    let detail = antigravity::choice(&screen).map(|choice| choice.detail());
+    let quiet = detail.is_none();
+    look(store, settings, file, seen, detail, now);
+    quiet
+}
+
+/// Applies a look at the pane of the agy session `seen` (see [`agy_asks`]): `detail` is
+/// what the question on it gives the session to show, `None` without a question.
+fn look(
+    store: &Store,
+    settings: &Settings,
+    file: &Path,
+    seen: &Session,
+    detail: Option<String>,
+    now: i64,
+) {
+    // A step of the session, or a new mark of a look without the question.
+    let change = match (&detail, seen.status, seen.unseen) {
+        (Some(_), Status::Working, _) => Ok(Action::Asked),
+        (Some(detail), Status::Waiting, _) if *detail != seen.detail => Ok(Action::Asked),
+        (Some(_), Status::Waiting, Some(_)) => Err(None),
+        (None, Status::Waiting, None) => Err(Some(now)),
+        (None, Status::Waiting, Some(first)) if now > first => Ok(Action::Answered),
         _ => return,
     };
-    let lock = store.lock();
+    let Some(lock) = store.try_lock_for(LOOK_LOCK_WAIT) else {
+        return;
+    };
     let Some(old) = store::read_session(file) else {
         return;
     };
-    if old.updated != seen.updated
+    if !tracked(&old)
+        || old.rev != seen.rev
+        || old.updated != seen.updated
         || old.status != seen.status
         || old.place != seen.place
+        || old.detail != seen.detail
         || old.unseen != seen.unseen
-        || old.ended
     {
         return;
     }
-    let Some(action) = action else {
-        let mut marked = old;
-        marked.unseen = asked.is_none().then_some(now);
-        // Not written: the next look marks it again.
-        let _ = store::write_session(file, &marked);
-        return;
+    let action = match change {
+        Ok(action) => action,
+        Err(mark) => {
+            let mut marked = old;
+            marked.unseen = mark;
+            // Not written: the next look marks it again.
+            let _ = store::write_session(file, &marked);
+            return;
+        }
     };
     let mut payload = serde_json::Map::new();
-    if let Some(choice) = &asked {
-        let question = if choice.question.is_empty() {
-            let count = choice.answers;
-            tr!(
-                "a choice of {count} answers",
-                "выбор из {count} ответов",
-                "вибір з {count} відповідей"
-            )
-        } else {
-            choice.question.clone()
-        };
-        payload.insert("question".to_string(), question.into());
+    if let Some(detail) = detail {
+        payload.insert("question".to_string(), detail.into());
     }
     // No hook is behind this change: the agent's process stays as recorded.
     let ctx = Context {
@@ -356,6 +449,47 @@ fn agy_asks(store: &Store, settings: &Settings, file: &Path, seen: &Session, now
     if let Some(note) = &outcome.note {
         notify::send(note, settings);
     }
+}
+
+/// Checks, right before Enter goes to the pane of an agy session, that the pane shows
+/// this session and a question of it now, and that this is the question the session
+/// shows, if it shows one. The record alone is not enough: since the last sweep the
+/// question may have been answered, and Enter would send whatever is typed in the
+/// prompt, or replaced by another one; a working record may not show its question yet.
+/// A pane that cannot be read is left alone.
+pub fn agy_question(session: &Session) -> Result<antigravity::Choice, String> {
+    let place = &session.place;
+    let all = Store::new(Paths::from_env()).all();
+    if !in_front(session, &all) {
+        return Err(tr!(
+            "pane {place} does not show this agy session now",
+            "панель {place} сейчас показывает не эту сессию agy",
+            "панель {place} зараз показує не цю сесію agy"
+        ));
+    }
+    let Some(screen) = panes::screen(place) else {
+        return Err(tr!(
+            "could not read pane {place}",
+            "не удалось прочитать панель {place}",
+            "не вдалося прочитати панель {place}"
+        ));
+    };
+    let Some(choice) = antigravity::choice(&screen) else {
+        return Err(tr!(
+            "the agent is not asking anything now",
+            "агент сейчас ничего не спрашивает",
+            "агент зараз нічого не питає"
+        ));
+    };
+    let detail = choice.detail();
+    if session.status == Status::Waiting && !session.detail.is_empty() && detail != session.detail {
+        return Err(tr!(
+            "the question has changed: {detail}",
+            "вопрос сменился: {detail}",
+            "питання змінилося: {detail}"
+        ));
+    }
+    Ok(choice)
 }
 
 /// Ends a turn that waited for background work as a `Stop` of the agent would: the
@@ -981,6 +1115,182 @@ mod tests {
             pid: std::process::id(),
             start,
         })
+    }
+
+    /// A working session of agy in pane 7 that holds its turn for background work.
+    fn asking_session(scratch: &Scratch) -> (Store, Settings, PathBuf) {
+        let (store, settings) = scratch.store();
+        let session = Session {
+            status: Status::Working,
+            place: "zellij:main#7".to_string(),
+            awaiting: Some(110),
+            held: 1,
+            rev: 5,
+            ..agy_session("asks", None)
+        };
+        let file = store.session_file(antigravity::AGENT, "asks");
+        assert!(store::write_session(&file, &session).is_ok());
+        (store, settings, file)
+    }
+
+    #[test]
+    fn a_question_on_the_pane_is_waited_on_and_keeps_the_background_work() {
+        let scratch = Scratch::new("agyasks");
+        let (store, settings, file) = asking_session(&scratch);
+        let read = || store::read_session(&file).unwrap_or_default();
+        let question = |text: &str| Some(text.to_string());
+        look(
+            &store,
+            &settings,
+            &file,
+            &read(),
+            question("Create this file?"),
+            200,
+        );
+        let asked = read();
+        assert_eq!(
+            (
+                asked.status,
+                asked.detail.as_str(),
+                asked.awaiting,
+                asked.held
+            ),
+            (Status::Waiting, "Create this file?", Some(110), 1)
+        );
+        // Another question in its place replaces it.
+        look(
+            &store,
+            &settings,
+            &file,
+            &read(),
+            question("Overwrite the file?"),
+            201,
+        );
+        assert_eq!(read().detail, "Overwrite the file?");
+        // Gone: one look marks it, a second one in the same second does not count.
+        look(&store, &settings, &file, &read(), None, 300);
+        look(&store, &settings, &file, &read(), None, 300);
+        assert_eq!((read().status, read().unseen), (Status::Waiting, Some(300)));
+        // Seen again: the mark goes.
+        look(
+            &store,
+            &settings,
+            &file,
+            &read(),
+            question("Overwrite the file?"),
+            301,
+        );
+        assert_eq!((read().status, read().unseen), (Status::Waiting, None));
+        look(&store, &settings, &file, &read(), None, 302);
+        look(&store, &settings, &file, &read(), None, 303);
+        let answered = read();
+        assert_eq!(
+            (
+                answered.status,
+                answered.detail.as_str(),
+                answered.awaiting,
+                answered.held,
+                answered.unseen
+            ),
+            (Status::Working, "", Some(110), 1, None)
+        );
+    }
+
+    #[test]
+    fn a_look_overtaken_by_another_change_is_dropped() {
+        let scratch = Scratch::new("agystale");
+        let (store, settings, file) = asking_session(&scratch);
+        let read = || store::read_session(&file).unwrap_or_default();
+        // A hook event in the same second after the pane was read: only the revision
+        // tells.
+        let seen = read();
+        let mut moved = seen.clone();
+        moved.rev += 1;
+        assert!(store::write_session(&file, &moved).is_ok());
+        look(
+            &store,
+            &settings,
+            &file,
+            &seen,
+            Some("Create?".to_string()),
+            100,
+        );
+        assert_eq!(read().status, Status::Working);
+        // The session was accepted after the pane was read.
+        let seen = read();
+        let mut accepted = seen.clone();
+        accepted.accepted = true;
+        assert!(store::write_session(&file, &accepted).is_ok());
+        look(
+            &store,
+            &settings,
+            &file,
+            &seen,
+            Some("Create?".to_string()),
+            100,
+        );
+        assert_eq!((read().status, read().accepted), (Status::Working, true));
+        // The lock is busy: nothing is written without it.
+        accepted.accepted = false;
+        assert!(store::write_session(&file, &accepted).is_ok());
+        let held = store.lock();
+        look(
+            &store,
+            &settings,
+            &file,
+            &read(),
+            Some("Create?".to_string()),
+            100,
+        );
+        assert_eq!(read().status, Status::Working);
+        drop(held);
+        look(
+            &store,
+            &settings,
+            &file,
+            &read(),
+            Some("Create?".to_string()),
+            100,
+        );
+        assert_eq!(read().status, Status::Waiting);
+    }
+
+    #[test]
+    fn a_pane_shows_the_only_session_that_may_be_in_front() {
+        let pane = |sid: &str, place: &str| Session {
+            status: Status::Working,
+            place: place.to_string(),
+            ..agy_session(sid, None)
+        };
+        let one = pane("one", "zellij:main#7");
+        let all = |sessions: Vec<Session>| -> Vec<(PathBuf, Session)> {
+            sessions
+                .into_iter()
+                .map(|session| (PathBuf::new(), session))
+                .collect()
+        };
+        assert!(in_front(&one, &all(vec![one.clone()])));
+        // Another open session in the same pane, without a process to tell: ambiguous.
+        let other = pane("other", "zellij:main#7");
+        assert!(!in_front(&one, &all(vec![one.clone(), other.clone()])));
+        assert!(!in_front(&other, &all(vec![one.clone(), other.clone()])));
+        // A closed one, or one in another pane, does not count.
+        let closed = Session {
+            ended: true,
+            ..other.clone()
+        };
+        let elsewhere = pane("elsewhere", "zellij:main#8");
+        assert!(in_front(&one, &all(vec![one.clone(), closed, elsewhere])));
+        // One whose process is gone does not count, and is not in front itself.
+        let Some(alive) = this_process() else {
+            return;
+        };
+        let gone = Session {
+            process: Some(crate::model::AgentProcess { start: 0, ..alive }),
+            ..other
+        };
+        assert!(in_front(&one, &all(vec![one.clone(), gone.clone()])));
+        assert!(!in_front(&gone, &all(vec![one, gone.clone()])));
     }
 
     fn agy_session(sid: &str, process: Option<crate::model::AgentProcess>) -> Session {

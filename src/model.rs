@@ -291,6 +291,11 @@ pub struct Session {
     /// another process, ends the wait. Any change of the session clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unseen: Option<i64>,
+    /// How many times the session has changed state (`hook::step`): every event of a
+    /// hook and every change the sweep makes counts, several in one second too. The sweep
+    /// compares it to tell whether the record is still the one it looked at.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev: i64,
     /// Контейнер, в котором идёт сессия (начало его идентификатора), если её ведёт
     /// наблюдатель (`crate::observe`), а не хуки.
     #[serde(default, skip_serializing_if = "Option::is_none")]

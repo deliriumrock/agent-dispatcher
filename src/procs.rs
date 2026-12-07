@@ -133,6 +133,43 @@ fn gone_in(proc: &Path, process: AgentProcess) -> bool {
         && read_stat(proc, process.pid).is_none_or(|stat| stat.start != process.start)
 }
 
+/// Whether the recorded process is what its terminal shows now: it runs, and its
+/// process group is the foreground group of its controlling terminal. `Some(false)` for
+/// a process that is gone, stopped (Ctrl+Z) or in the background; `None` where this
+/// cannot be told: no `/proc` (macOS), or a process without a controlling terminal.
+pub fn in_front(process: AgentProcess) -> Option<bool> {
+    in_front_in(Path::new("/proc"), process)
+}
+
+fn in_front_in(proc: &Path, process: AgentProcess) -> Option<bool> {
+    if !proc.join("stat").exists() {
+        return None;
+    }
+    let Ok(stat) = fs::read_to_string(proc.join(process.pid.to_string()).join("stat")) else {
+        return Some(false);
+    };
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
+    // After the name: state (field 3), …, process group (5), terminal (7), its foreground
+    // group (8), …, start time (22).
+    let number = |index: usize| {
+        fields
+            .get(index)
+            .and_then(|field| field.parse::<i64>().ok())
+    };
+    let start = fields.get(19).and_then(|field| field.parse::<u64>().ok());
+    if start != Some(process.start) || matches!(fields.first(), Some(&("T" | "t" | "Z" | "X"))) {
+        return Some(false);
+    }
+    let (group, terminal, front) = (number(2)?, number(4)?, number(5)?);
+    if terminal == 0 || front <= 0 {
+        return None;
+    }
+    Some(group == front)
+}
+
 fn agy_process_from(proc: &Path, parent: u32) -> Option<AgentProcess> {
     let mut pid = parent;
     for _ in 0..4 {
@@ -515,6 +552,39 @@ mod tests {
             start: 50,
         };
         assert!(!gone_in(&proc.root, alive));
+        // In front of its terminal: its group is the foreground group of terminal 34816.
+        let front = |pid: u32, state: &str, group: i64, terminal: i64, foreground: i64| {
+            let stat = format!(
+                "{pid} (agy) {state} 1 {group} {group} {terminal} {foreground} 0 0 0 0 0 0 0 0 0 0 0 0 0 50 0\n"
+            );
+            assert!(fs::create_dir_all(proc.root.join(pid.to_string())).is_ok());
+            assert!(fs::write(proc.root.join(pid.to_string()).join("stat"), stat).is_ok());
+            in_front_in(&proc.root, AgentProcess { pid, start: 50 })
+        };
+        assert_eq!(front(401, "S", 401, 34816, 401), Some(true));
+        assert_eq!(front(402, "S", 402, 34816, 999), Some(false));
+        assert_eq!(front(403, "T", 403, 34816, 403), Some(false));
+        assert_eq!(front(404, "S", 404, 0, -1), None);
+        assert_eq!(
+            in_front_in(
+                &proc.root,
+                AgentProcess {
+                    pid: 405,
+                    start: 50
+                }
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            in_front_in(
+                &proc.root,
+                AgentProcess {
+                    pid: 401,
+                    start: 49
+                }
+            ),
+            Some(false)
+        );
         assert!(gone_in(&proc.root, AgentProcess { start: 49, ..alive }));
         assert!(gone_in(&proc.root, AgentProcess { pid: 300, ..alive }));
         assert!(!gone_in(

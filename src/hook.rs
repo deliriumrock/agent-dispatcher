@@ -67,6 +67,12 @@ pub enum Action {
     Interrupt,
     /// Сессия закрыта.
     End,
+    /// The pane of the session shows a question for it: payload `question`, the detail
+    /// to show. No hook reports this; the sweep reads it from the screen of agy, which
+    /// tells its hooks nothing of its questions (`crate::agents`).
+    Asked,
+    /// The question seen on the pane is gone from it.
+    Answered,
 }
 
 impl Action {
@@ -181,6 +187,7 @@ pub fn step(
     s.updated = ctx.now;
     s.ended = false;
     s.unseen = None;
+    s.rev = s.rev.wrapping_add(1);
 
     // Ход, который ждал фоновой работы, продолжился или кончился: ждать больше нечего.
     // Инструменты и субагенты ожидание не прерывают: это работа тех же агентов. Не прерывает
@@ -189,6 +196,8 @@ pub fn step(
     let paused = s.awaiting.is_some();
     let idle_notice =
         action == Action::Notice && text_of(payload, &["notification_type"]) == "idle_prompt";
+    // A question on the screen stops the turn for a while, but the background work it
+    // waits for goes on.
     if !matches!(
         action,
         Action::Tool
@@ -196,6 +205,8 @@ pub fn step(
             | Action::SubagentDown
             | Action::TaskNew
             | Action::TaskDone
+            | Action::Asked
+            | Action::Answered
     ) && !idle_notice
     {
         s.awaiting = None;
@@ -212,7 +223,11 @@ pub fn step(
     // The session itself goes on: a turn it ended while a child agent waited is no longer
     // its last word. A request from the agent itself continues the turn, too.
     if action == Action::Prompt
-        || (thread.is_empty() && matches!(action, Action::Tool | Action::Ask))
+        || (thread.is_empty()
+            && matches!(
+                action,
+                Action::Tool | Action::Ask | Action::Asked | Action::Answered
+            ))
         || s.asks.is_empty()
     {
         s.turn_over = false;
@@ -297,11 +312,7 @@ pub fn step(
         Action::Ask => {
             let tool = pick(payload, &["tool_name"]).map_or_else(|| "?".to_string(), value_text);
             let tool = clip(&oneline(&tool), 40);
-            // A question read from the screen of the agent is shown as it is asked.
-            let question = text_of(payload, &["question"]);
-            let detail = if !question.is_empty() {
-                clip(&oneline(&question), 80)
-            } else if thread.is_empty() {
+            let detail = if thread.is_empty() {
                 tr!("permission: {tool}", "разрешение: {tool}", "дозвіл: {tool}")
             } else {
                 let name = asker_name(&s, &thread, payload);
@@ -323,6 +334,28 @@ pub fn step(
             s.status = Status::Waiting;
             s.detail = detail;
             s.accepted = false;
+        }
+        Action::Asked => {
+            let detail = clip(&oneline(&text_of(payload, &["question"])), 80);
+            // Another question in place of the one shown is news as well.
+            if before != Status::Waiting || s.detail != detail {
+                note_text = Some(waiting_note(&label, who, &detail, place));
+            }
+            s.asks.insert(String::new(), detail.clone());
+            s.status = Status::Waiting;
+            s.detail = detail;
+            s.accepted = false;
+        }
+        Action::Answered => {
+            s.asks.shift_remove("");
+            match s.asks.values().last() {
+                Some(asked) => s.detail = asked.clone(),
+                None if before == Status::Waiting => {
+                    s.status = Status::Working;
+                    s.detail.clear();
+                }
+                None => {}
+            }
         }
         Action::Notice => {
             let kind = text_of(payload, &["notification_type"]);
@@ -1036,6 +1069,50 @@ mod tests {
 
     fn newton() -> Value {
         json!({"tool_name": "exec_command", "agent_id": "child-1", "agent_type": "default"})
+    }
+
+    #[test]
+    fn a_question_on_the_screen_is_news_once_per_question() {
+        let ctx = Context {
+            agent: antigravity::AGENT.to_string(),
+            sid: "s".to_string(),
+            place: "zellij:main#7".to_string(),
+            now: 200,
+            ..Context::default()
+        };
+        let working = Session {
+            status: Status::Working,
+            awaiting: Some(110),
+            held: 1,
+            ..Session::default()
+        };
+        let ask = |old: &Session, question: &str| {
+            let mut payload = Map::new();
+            payload.insert("question".to_string(), question.into());
+            step(Some(old), &payload, Action::Asked, &ctx)
+        };
+        let asked = ask(&working, "Create this file?");
+        assert_eq!(asked.state.status, Status::Waiting);
+        assert!(asked.note.is_some());
+        assert_eq!(asked.state.rev, working.rev + 1);
+        let again = ask(&asked.state, "Create this file?");
+        assert!(again.note.is_none());
+        let other = ask(&again.state, "Overwrite the file?");
+        assert!(
+            other
+                .note
+                .is_some_and(|note| note.text.contains("Overwrite the file?"))
+        );
+        let answered = step(Some(&other.state), &Map::new(), Action::Answered, &ctx);
+        assert_eq!(
+            (
+                answered.state.status,
+                answered.state.awaiting,
+                answered.state.held,
+                answered.state.asks.is_empty()
+            ),
+            (Status::Working, Some(110), 1, true)
+        );
     }
 
     #[test]

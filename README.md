@@ -94,8 +94,9 @@ background stays “working” while that work or a subagent shows signs of life
 most the silence threshold after the last of them. agy does not tell its hooks when
 it asks you something, so the dispatcher reads the zellij pane of a working agy
 session. When two or more numbered answers, one of them selected, are at the bottom
-of the pane, the session is “waiting”, with a notification, and `disp yes` presses
-Enter there. Only the numbers and the mark of the selected answer are read, so the
+of the pane, the session is “waiting”, with a notification. `disp yes` reads the
+pane again and presses Enter only if a question is there and it is the one the table
+shows. Only the numbers and the mark of the selected answer are read, so the
 language of the question does not matter. Outside zellij such a session looks as if
 it is working. agy does not report an Esc in the middle of a turn either: an
 interrupted turn stays “working” until the next prompt. agy does not report its exit

@@ -106,8 +106,13 @@ impl Store {
     /// The lock of the state, or `None` when it cannot be had within three seconds. For
     /// work that can wait for its next round rather than go on without the lock.
     pub fn try_lock(&self) -> Option<File> {
+        self.try_lock_for(LOCK_WAIT)
+    }
+
+    /// The lock of the state, or `None` when it cannot be had within `wait`.
+    pub fn try_lock_for(&self, wait: Duration) -> Option<File> {
         let file = open_lock(&self.paths.lock())?;
-        acquire(&file, LOCK_WAIT).then_some(file)
+        acquire(&file, wait).then_some(file)
     }
 
     /// Замок значка в трее: его держит запущенный `disp-tray`, чтобы второй не появился.
