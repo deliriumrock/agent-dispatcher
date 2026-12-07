@@ -86,12 +86,25 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|agent| Found {
+                    finished: !agent.running
+                        && agent
+                            .transcript
+                            .as_deref()
+                            .is_some_and(|log| observe::codex_turn_over(Path::new(log))),
                     agent,
                     marked: false,
                 })
                 .collect(),
             _ => continue,
         };
+        let over: Vec<String> = found
+            .iter()
+            .filter(|found| found.finished && session.asks.contains_key(&found.agent.id))
+            .map(|found| found.agent.id.clone())
+            .collect();
+        if !over.is_empty() {
+            close_asks(store, &file, &session, &over, now);
+        }
         if held_too_long(&session, &found, now, stale) {
             finish(store, settings, &file, &session, now, |old: &Session| {
                 claude_held_too_long(old, now, stale)
@@ -119,6 +132,56 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
 struct Found {
     agent: SubAgent,
     marked: bool,
+    /// Its own log shows its turn over: completed or aborted, not just silent.
+    finished: bool,
+}
+
+/// Closes the open questions of child agents whose own logs show their turn over
+/// (`over`), as a `SubagentStop` of each would close it. Codex reports no end of a child
+/// agent, and a turn aborted while it asked runs no tool that would answer the question:
+/// without this the session would wait on it for good, even with its own turn done.
+///
+/// Under the lock the session must be as the sweep saw it; without the lock nothing is
+/// written, and the next sweep tries again.
+fn close_asks(store: &Store, file: &Path, seen: &Session, over: &[String], now: i64) {
+    let Some(_lock) = store.try_lock() else {
+        return;
+    };
+    let Some(mut state) = store::read_session(file).filter(tracked) else {
+        return;
+    };
+    if state.updated != seen.updated {
+        return;
+    }
+    let ctx = Context {
+        agent: state.agent.clone(),
+        sid: state.session_id.clone(),
+        place: state.place.clone(),
+        process: state.process,
+        now,
+        ..Context::default()
+    };
+    // The sweep does not learn whether Codex reported the end of the agent as well: the
+    // count of running subagents stays as the hooks left it.
+    let subagents = state.subagents;
+    let mut events = Vec::new();
+    for id in over {
+        if !state.asks.contains_key(id) {
+            continue;
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("agent_id".to_string(), id.clone().into());
+        let outcome = hook::step(Some(&state), &payload, Action::SubagentDown, &ctx);
+        state = outcome.state;
+        events.extend(outcome.event);
+    }
+    state.subagents = subagents;
+    if store::write_session(file, &state).is_err() {
+        return;
+    }
+    for event in &events {
+        let _ = store.append_event(event);
+    }
 }
 
 /// Ход ждал фоновой работы, она кончилась, а Claude Code уже `GRACE_SEC` молчит и сам
@@ -444,7 +507,11 @@ fn claude_agent(dir: &Path, id: String, now: i64, stale: i64) -> Option<Found> {
     // Отметку об окончании Claude Code ставит агентам, запущенным инструментом Agent:
     // у них в meta.json есть `toolUseId`.
     let marked = meta.get("toolUseId").is_some_and(Value::is_string);
-    Some(Found { agent, marked })
+    Some(Found {
+        agent,
+        marked,
+        finished: false,
+    })
 }
 
 /// Закончен ли ответ: последняя запись разговора в последних `tail` байтах транскрипта
@@ -494,6 +561,7 @@ fn unix(time: SystemTime) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::config::Paths;
+    use indexmap::IndexMap;
 
     /// Каталог с файлами во временном каталоге системы.
     struct Scratch(PathBuf);
@@ -667,6 +735,80 @@ mod tests {
             transcript: Some(transcript.to_string_lossy().into_owned()),
             ..Session::default()
         }
+    }
+
+    #[test]
+    fn a_question_of_a_codex_child_whose_turn_is_over_is_closed() {
+        let scratch = Scratch::new("codexask");
+        let (store, settings) = scratch.store();
+        let spawn = |id: &str| {
+            format!(
+                concat!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{id}","timestamp":"2026-12-07T06:47:26.000Z","#,
+                    r#""source":{{"subagent":{{"thread_spawn":{{"parent_thread_id":"p1","depth":1,"#,
+                    r#""agent_path":"/root/{id}","agent_nickname":"{id}","agent_role":null}}}}}}}}}}"#,
+                    "\n"
+                ),
+                id = id
+            )
+        };
+        let started = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
+        let aborted = r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#;
+        let day = "codex/sessions/2026/12/07";
+        // Meitner asked and its turn was aborted; Fermat asked and still works on it; the
+        // rollout of Curie shows no turn yet.
+        let log = scratch.write(
+            &format!("{day}/rollout-1-meitner.jsonl"),
+            &format!("{}{started}\n{aborted}\n", spawn("meitner")),
+        );
+        scratch.write(
+            &format!("{day}/rollout-2-fermat.jsonl"),
+            &format!("{}{started}\n", spawn("fermat")),
+        );
+        scratch.write(&format!("{day}/rollout-3-curie.jsonl"), &spawn("curie"));
+        let now = modified(&log).unwrap_or(0);
+        let mut asks = IndexMap::new();
+        asks.insert(
+            "meitner".to_string(),
+            "permission for meitner: Bash".to_string(),
+        );
+        let parent = Session {
+            agent: "codex".to_string(),
+            session_id: "p1".to_string(),
+            status: Status::Waiting,
+            detail: "permission for meitner: Bash".to_string(),
+            asks: asks.clone(),
+            turn_over: true,
+            turn_started: Some(now - 300),
+            done_at: Some(now - 60),
+            updated: now - 60,
+            ..Session::default()
+        };
+        let file = store.session_file("codex", "p1");
+        assert!(store::write_session(&file, &parent).is_ok());
+        sweep_at(&store, &settings, now, &scratch.0.join("codex"));
+        let closed = store::read_session(&file).unwrap_or_default();
+        assert_eq!(
+            (closed.status, closed.asks.len(), closed.detail.as_str()),
+            (Status::Done, 0, "")
+        );
+        // A child that still works, however long it waits, or whose turn is not seen yet
+        // keeps its question open.
+        let mut waiting = parent;
+        waiting.asks = IndexMap::from([
+            (
+                "fermat".to_string(),
+                "permission for fermat: Bash".to_string(),
+            ),
+            (
+                "curie".to_string(),
+                "permission for curie: Bash".to_string(),
+            ),
+        ]);
+        assert!(store::write_session(&file, &waiting).is_ok());
+        sweep_at(&store, &settings, now + 3600, &scratch.0.join("codex"));
+        let still = store::read_session(&file).unwrap_or_default();
+        assert_eq!((still.status, still.asks.len()), (Status::Waiting, 2));
     }
 
     #[test]

@@ -554,7 +554,7 @@ pub(crate) fn codex_children(
                 updated
             },
             updated,
-            transcript: None,
+            transcript: Some(rollout.to_string_lossy().into_owned()),
         });
     }
     out
@@ -619,23 +619,41 @@ fn codex_child(rollout: &Path) -> Option<Child> {
     child
 }
 
+/// Whether the turn of a Codex session is over by its rollout: its last turn event is
+/// `task_complete` or `turn_aborted`. A rollout that is only silent, or shows no turn at
+/// all, does not count.
+pub(crate) fn codex_turn_over(rollout: &Path) -> bool {
+    matches!(
+        codex_turn(rollout).0.as_deref(),
+        Some("task_complete" | "turn_aborted")
+    )
+}
+
 /// Идёт ли ход в сессии Codex: последнее из `task_started`, `task_complete`,
-/// `turn_aborted` в журнале. Пока журнал не менялся, ответ берётся из памяти.
+/// `turn_aborted` в журнале.
 fn codex_state(rollout: &Path) -> State {
+    let (last, whole) = codex_turn(rollout);
+    turn_state(last.as_deref(), whole)
+}
+
+/// The last turn event of a Codex rollout, and whether the whole rollout was read. While
+/// the rollout does not change, the answer comes from memory.
+fn codex_turn(rollout: &Path) -> (Option<String>, bool) {
     type Stamp = (u64, SystemTime);
-    static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, State)>>> =
+    type Turn = (Option<String>, bool);
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Turn)>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let stamp = fs::metadata(rollout)
         .ok()
         .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
     if let Some(stamp) = stamp
-        && let Some((known, state)) = CACHE
+        && let Some((known, turn)) = CACHE
             .lock()
             .ok()
             .and_then(|cache| cache.get(rollout).cloned())
         && known == stamp
     {
-        return state;
+        return turn;
     }
     let (lines, whole) = tail_lines(rollout, TAIL_BYTES);
     // Слова могут встретиться и в тексте сообщения: событием считается только тип.
@@ -647,11 +665,10 @@ fn codex_state(rollout: &Path) -> State {
             .flatten()
             .filter(|kind| TURN_EVENTS.contains(&kind.as_str()))
     });
-    let state = turn_state(last.as_deref(), whole);
     if let (Some(stamp), Ok(mut cache)) = (stamp, CACHE.lock()) {
-        cache.insert(rollout.to_path_buf(), (stamp, state.clone()));
+        cache.insert(rollout.to_path_buf(), (stamp, (last.clone(), whole)));
     }
-    state
+    (last, whole)
 }
 
 /// Состояние сессии Codex по последнему событию хода; `whole` — журнал прочитан целиком.

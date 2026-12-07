@@ -558,6 +558,16 @@ cx 22330 PostToolUse '"tool_name":"exec_command"'
 check "родитель продолжил после конца хода: сессия всё ещё ждёт" "waiting" "$(field "codex-$CX" .status)"
 cx 22340 PostToolUse '"tool_name":"exec_command","agent_id":"child-1","agent_type":"default"'
 check "агент получил ответ, родитель продолжает: работает" "working" "$(field "codex-$CX" .status)"
+# Codex reports no end of a child agent: a turn aborted while the agent asked leaves its
+# question open, and the sweep closes it once the rollout of the agent shows the turn over.
+cx 22400 PermissionRequest '"tool_name":"exec_command","agent_id":"child-1","agent_type":"default"'
+cx 22410 Stop '"last_assistant_message":"Проверил"'
+DISP_NOW=22420 "$DISP" ls >/dev/null
+check "ход агента ещё идёт: его вопрос открыт" "waiting" "$(field "codex-$CX" .status)"
+printf '%s\n' '{"type":"event_msg","payload":{"type":"turn_aborted"}}' >>"$CODEX_HOME/sessions/2026/11/22/rollout-x-child-1.jsonl"
+DISP_NOW=22430 "$DISP" ls >/dev/null
+check "ход агента прерван: сверка закрывает вопрос, ход родителя окончен — готово" "done//{}" \
+  "$(field "codex-$CX" '"\(.status)/\(.detail)/\(.asks // {})"')"
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code перечисляет на конце хода фоновые задачи: когда они кончатся, он сам продолжит

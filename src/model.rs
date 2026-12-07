@@ -156,7 +156,8 @@ pub struct SubAgent {
     /// Когда агент последний раз что-то записал, unix-секунды.
     #[serde(default)]
     pub updated: i64,
-    /// The transcript of the agent, when its own events name it (Antigravity CLI).
+    /// The agent's own log: the transcript of an Antigravity CLI subagent, as its events
+    /// name it, or the rollout of a Codex child agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
 }
