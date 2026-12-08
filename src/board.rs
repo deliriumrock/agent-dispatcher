@@ -825,6 +825,7 @@ mod tests {
             running,
             started: 400,
             updated: 900,
+            transcript: None,
         };
         let mut working = row(Status::Working, false);
         working.session.bg = 2;

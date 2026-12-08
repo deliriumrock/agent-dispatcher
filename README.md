@@ -2,10 +2,10 @@
 
 **English** · [Українська](README.uk.md) · [Русский](README.ru.md)
 
-`disp` is a session dispatcher for AI coding agents: Claude Code, Codex CLI and
-Gemini CLI. One table covers every open session: which one is working, which one
-is waiting for you, and which one has finished and waits for you to review the
-result.
+`disp` is a session dispatcher for AI coding agents: Claude Code, Codex CLI,
+Gemini CLI and Antigravity CLI. One table covers every open session: which one is
+working, which one is waiting for you, and which one has finished and waits for
+you to review the result.
 
 - The agent calls you itself: a desktop or Telegram notification when it hits a
   permission prompt or finishes a long turn.
@@ -19,13 +19,14 @@ result.
 
 ## Install
 
-You need Linux or macOS and Rust 1.90 or newer. Jumping to an agent and answering
-“yes” work through zellij. The process check for silent sessions reads `/proc`
-and exists on Linux only; on macOS such a session is simply shown as “quiet”.
+You need Linux or macOS and Rust 1.90 or newer; the graphical shell needs 1.92.
+Jumping to an agent and answering “yes” work through zellij. The process check for
+silent sessions reads `/proc` and exists on Linux only; on macOS such a session is
+simply shown as “quiet”.
 
 ```sh
 make install          # ~/.local/bin/disp
-disp install claude   # hooks into the agent settings; same for codex and gemini
+disp install claude   # hooks into the agent settings; same for codex, gemini and agy
 disp doctor           # which agents already send events
 ```
 
@@ -84,12 +85,35 @@ has no terminal pane, so the dispatcher can neither answer “yes” nor jump to
 and refuses both: answer in the app. Ordinary chats in these apps send no hooks
 and are not visible.
 
+Antigravity CLI (`agy`) has fewer hook events than the other agents. `disp install
+agy` writes a hook named `disp` into `~/.gemini/config/hooks.json`, and agy picks it
+up without a restart; a hook of that name that runs anything else is left alone. The
+table shows when a turn starts and ends, and the end of a turn as interrupted or
+failed (a spent quota, a limit), with the reason. A turn that leaves work in the
+background stays “working” while that work or a subagent shows signs of life, and at
+most the silence threshold after the last of them. agy does not tell its hooks when
+it asks you something, so the dispatcher reads the zellij pane of a working agy
+session. When two or more numbered answers, one of them selected, are at the bottom
+of the pane, the session is “waiting”, with a notification. `disp yes` and the “yes”
+buttons read the pane again and press Enter only if the question there is the one
+the table showed, the file it asks about included, and its first answer is selected.
+A session that is idle or done gets no Enter: a menu in its pane is one you opened.
+Only the numbers and the mark of the selected answer are read, so the language of
+the question does not matter. Outside zellij such a session looks as if it is
+working. agy does not report an Esc in the middle of a turn either: an interrupted
+turn stays “working” until the next prompt. agy does not report its exit either; on
+Linux the dispatcher notices that the process is gone and marks the session closed,
+an accepted one included, and `disp ok --ended` checks for that itself. The pane
+keeps its label until another session labels it or `disp unlabel` removes it. The
+hook does not subscribe to `PreToolUse`: agy blocks the tool when such a hook fails
+or prints anything.
+
 Agents that a session starts itself are listed under its row: Claude Code
-subagents (type and task description) and Codex child agents (name and task).
-The row shows the running ones with how long they have run. The details
-(`disp show`, Enter in the panel) list every agent of the current turn, with
-finished ones marked ✓, and the tray menu shows the running ones. The SUB column
-counts running agents (`a2`).
+subagents (type and task description), Codex child agents (name and task) and
+Antigravity CLI subagents (task). The row shows the running ones with how long they
+have run. The details (`disp show`, Enter in the panel) list every agent of the
+current turn, with finished ones marked ✓, and the tray menu shows the running
+ones. The SUB column counts running agents (`a2`).
 
 If Claude Code finishes its answer while its background work still runs (agents,
 a command such as tests, a monitor or a workflow), the session shows as “◐ bg
@@ -125,7 +149,7 @@ disp log         # what happened while you were away
 
 ## Documents
 
-These documents are in Russian:
+These documents are mostly in Russian:
 
 - `dispatcher-v0.md` — the specification: how it works, statuses, installation,
   limitations. The appendices hold the first bash version and the acceptance tests.

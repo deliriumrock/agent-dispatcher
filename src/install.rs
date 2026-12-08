@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use crate::antigravity;
 use crate::config::env_nonempty;
 use crate::error::{Error, Result};
 use crate::store::stage;
@@ -56,6 +57,22 @@ const GEMINI_EVENTS: [&str; 6] = [
     "AfterAgent",
     "SessionEnd",
 ];
+
+/// Events of Antigravity CLI. `PreToolUse` is left out on purpose: agy does not run the
+/// tool when a hook of that event fails or prints anything, and disp has nothing to
+/// learn there that `PostToolUse` does not tell.
+const AGY_EVENTS: [&str; 5] = [
+    "SessionStart",
+    "PreInvocation",
+    "PostInvocation",
+    "PostToolUse",
+    "Stop",
+];
+/// The name of the disp hook in the hooks file of Antigravity CLI.
+const AGY_HOOK: &str = "disp";
+/// What follows the call of disp in a hook of Antigravity CLI: the hook prints nothing
+/// and succeeds even when the program is gone, so agy never takes it for an answer.
+const AGY_TAIL: &str = " >/dev/null 2>&1 || true";
 
 /// Куда подключаются хуки агента и что сказать пользователю после подключения.
 struct Target {
@@ -107,7 +124,7 @@ impl Me {
 
     /// The hook command for an agent.
     fn command(&self, agent: &str) -> String {
-        format!("{} hook {agent}", self.quoted())
+        hook_command(&self.quoted(), agent)
     }
 
     /// What the program word of a hook command points at; `None` when it is not disp.
@@ -140,6 +157,24 @@ impl Me {
         env::split_paths(self.path.as_ref()?)
             .map(|dir| dir.join(name))
             .find(|candidate| candidate.is_file())
+    }
+}
+
+/// The hook command that calls `program` for an agent.
+fn hook_command(program: &str, agent: &str) -> String {
+    if agent == antigravity::AGENT {
+        format!("{program} hook {agent}{AGY_TAIL}")
+    } else {
+        format!("{program} hook {agent}")
+    }
+}
+
+/// The agent a name on the command line stands for: `antigravity` is `agy`.
+fn agent_name(name: &str) -> &str {
+    if name == "antigravity" {
+        antigravity::AGENT
+    } else {
+        name
     }
 }
 
@@ -179,6 +214,21 @@ fn block(agent: &str, command: &str) -> Option<Value> {
                 );
             }
         }
+        // agy keeps named hooks side by side, each with its events. Tool events take a
+        // group with a matcher, the others a plain list of handlers.
+        antigravity::AGENT => {
+            let handler = json!({ "type": "command", "command": command, "timeout": 10 });
+            let mut events = Map::new();
+            for event in AGY_EVENTS {
+                let entry = if event == "PostToolUse" {
+                    json!([{ "matcher": "*", "hooks": [handler.clone()] }])
+                } else {
+                    json!([handler.clone()])
+                };
+                events.insert(event.to_string(), entry);
+            }
+            return Some(json!({ AGY_HOOK: events }));
+        }
         _ => return None,
     }
     Some(json!({ "hooks": hooks }))
@@ -186,16 +236,19 @@ fn block(agent: &str, command: &str) -> Option<Value> {
 
 /// `disp config <агент>`: напечатать блок хуков.
 pub fn config(args: &[String]) -> u8 {
-    match args.first().and_then(|agent| config_block(agent)) {
+    match args
+        .first()
+        .and_then(|agent| config_block(agent_name(agent)))
+    {
         Some(block) => {
             emit(&format!("{}\n", pretty(&block)));
             0
         }
         None => {
             warn(t!(
-                "usage: disp config claude|codex|gemini",
-                "использование: disp config claude|codex|gemini",
-                "використання: disp config claude|codex|gemini"
+                "usage: disp config claude|codex|gemini|agy",
+                "использование: disp config claude|codex|gemini|agy",
+                "використання: disp config claude|codex|gemini|agy"
             ));
             2
         }
@@ -209,13 +262,13 @@ pub fn config(args: &[String]) -> u8 {
 /// in place, and a repeated disp hook is removed. Foreign hooks and all other keys stay
 /// as they are. The previous file is kept next to the settings as `<file>.bak-disp`.
 pub fn install(args: &[String]) -> u8 {
-    let agent = args.first().map(String::as_str).unwrap_or_default();
+    let agent = agent_name(args.first().map(String::as_str).unwrap_or_default());
     let me = Me::current();
     let (Some(target), Some(block)) = (target(agent), block(agent, &me.command(agent))) else {
         warn(t!(
-            "usage: disp install claude|codex|gemini",
-            "использование: disp install claude|codex|gemini",
-            "використання: disp install claude|codex|gemini"
+            "usage: disp install claude|codex|gemini|agy",
+            "использование: disp install claude|codex|gemini|agy",
+            "використання: disp install claude|codex|gemini|agy"
         ));
         return 2;
     };
@@ -266,6 +319,14 @@ fn target(agent: &str) -> Option<Target> {
                 "Нові сесії Gemini CLI підхоплять хуки під час запуску."
             ),
         },
+        antigravity::AGENT => Target {
+            file: path("DISP_AGY_HOOKS", ".gemini/config/hooks.json"),
+            hint: t!(
+                "Antigravity CLI picks up the hooks without a restart, open sessions included.",
+                "Antigravity CLI подхватит хуки без перезапуска, и в открытых сессиях тоже.",
+                "Antigravity CLI підхопить хуки без перезапуску, і у відкритих сесіях теж."
+            ),
+        },
         _ => return None,
     })
 }
@@ -281,7 +342,19 @@ fn apply(file: &Path, agent: &str, block: &Value, me: &Me) -> Result<(String, bo
             "не вдалося записати {shown}: {err}"
         ))
     };
-    let existing = fs::read(file).unwrap_or_default();
+    // Only a missing file is a fresh start. A file that cannot be read (no permission, a
+    // directory in its place) would otherwise be taken for an empty one and overwritten.
+    let existing = match fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            return Err(Error::Msg(tr!(
+                "could not read {shown}: {err}, nothing changed",
+                "не удалось прочитать {shown}: {err}, ничего не изменено",
+                "не вдалося прочитати {shown}: {err}, нічого не змінено"
+            )));
+        }
+    };
     if existing.is_empty() {
         if let Some(parent) = file.parent() {
             fs::create_dir_all(parent).map_err(|err| not_written(&err))?;
@@ -301,7 +374,25 @@ fn apply(file: &Path, agent: &str, block: &Value, me: &Me) -> Result<(String, bo
         ))
     };
     let mut doc: Value = serde_json::from_slice(&existing).map_err(|_| unreadable())?;
-    let change = merge(&mut doc, block, agent, me).ok_or_else(unreadable)?;
+    let change = if agent == antigravity::AGENT {
+        merge_agy(&mut doc, block, me)
+    } else {
+        merge(&mut doc, block, agent, me)
+    }
+    .ok_or_else(unreadable)?;
+    if change == Change::Foreign {
+        return Err(Error::Msg(tr!(
+            "{shown} already has a hook named \"{AGY_HOOK}\" that runs other commands, \
+             nothing changed. Rename that hook, or add the block from `disp config {agent}` \
+             under another name",
+            "в {shown} уже есть хук с именем «{AGY_HOOK}», который запускает другие команды, \
+             ничего не изменено. Переименуй тот хук или добавь блок из `disp config {agent}` \
+             под другим именем",
+            "у {shown} уже є хук з іменем «{AGY_HOOK}», який запускає інші команди, нічого не \
+             змінено. Перейменуй той хук або додай блок із `disp config {agent}` під іншим \
+             іменем"
+        )));
+    }
     if change == Change::None {
         let message = tr!(
             "disp hooks are already in {shown}, nothing to change",
@@ -414,6 +505,8 @@ enum Change {
     Added,
     /// A hook of an earlier install was repaired or a repeat was removed.
     Updated,
+    /// The place of the disp hook is taken by a foreign one: nothing may change.
+    Foreign,
 }
 
 /// Brings the disp hooks of one agent in line with the block.
@@ -455,6 +548,83 @@ fn merge(doc: &mut Value, block: &Value, agent: &str, me: &Me) -> Option<Change>
         }
     }
     Some(change)
+}
+
+/// Brings the disp hook of Antigravity CLI in line with the block.
+///
+/// agy keeps named hooks side by side (`{"<name>": {"<event>": [...]}}`), and the user
+/// names them. disp writes the one named `disp` whole, so a hook of an earlier install
+/// gets the path of this program and the events of this version — but only when every
+/// command in it is a call of disp for agy. A hook of that name that runs anything else
+/// is the user's own: it stays as it is ([`Change::Foreign`]). Hooks under other names
+/// stay as they are too. A stable name of this program that the hook already uses (a
+/// link kept by a package manager, `disp` from `PATH`) stays, as for the other agents,
+/// and so does an `enabled` the user set. `None` when the document is not an object of
+/// hooks.
+fn merge_agy(doc: &mut Value, wanted_block: &Value, me: &Me) -> Option<Change> {
+    let hooks = doc.as_object_mut()?;
+    let present = hooks.get(AGY_HOOK);
+    if present.is_some_and(|present| !present.is_object()) {
+        return None;
+    }
+    let calls = present.map(|present| agy_calls(present, me));
+    if calls
+        .as_ref()
+        .is_some_and(|calls| calls.iter().any(Option::is_none))
+    {
+        return Some(Change::Foreign);
+    }
+    let alias = calls
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|(kind, _)| *kind == Kind::Alias)
+        .map(|(_, program)| program);
+    let mut wanted = match alias {
+        Some(program) => block(
+            antigravity::AGENT,
+            &hook_command(&program, antigravity::AGENT),
+        )?,
+        None => wanted_block.clone(),
+    }
+    .get(AGY_HOOK)?
+    .clone();
+    if let Some(enabled) = present.and_then(|present| present.get("enabled")) {
+        wanted
+            .as_object_mut()?
+            .insert("enabled".to_string(), enabled.clone());
+    }
+    let change = match present {
+        None => Change::Added,
+        Some(present) if *present == wanted => Change::None,
+        Some(_) => Change::Updated,
+    };
+    hooks.insert(AGY_HOOK.to_string(), wanted);
+    Some(change)
+}
+
+/// Every handler of a named hook of Antigravity CLI as a call of disp for agy: what its
+/// program word points at and the word as written. `None` for a handler that is not
+/// such a call.
+fn agy_calls(hook: &Value, me: &Me) -> Vec<Option<(Kind, String)>> {
+    let handlers = hook
+        .as_object()
+        .into_iter()
+        .flat_map(|events| events.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .flat_map(|entry| match entry.get("hooks").and_then(Value::as_array) {
+            Some(group) => group.iter().collect::<Vec<_>>(),
+            None => vec![entry],
+        });
+    handlers
+        .map(|handler| {
+            let command = handler.get("command")?.as_str()?;
+            let call_text = command.strip_suffix(" || true").unwrap_or(command);
+            let call = disp_call(call_text, antigravity::AGENT, me)?;
+            Some((call.kind, call_text[call.program].to_string()))
+        })
+        .collect()
 }
 
 /// Puts the disp hooks of one event in order and returns whether anything changed.
@@ -1254,5 +1424,162 @@ mod tests {
         );
         assert_eq!(block["hooks"].as_object().map(Map::len), Some(9));
         assert!(config_block("roo").is_none());
+    }
+
+    #[test]
+    fn agy_hook_is_a_named_block_that_never_fails_or_prints() {
+        let me = me("/bin/disp");
+        let block = block("agy", &me.command("agy")).unwrap_or_default();
+        let command = "/bin/disp hook agy >/dev/null 2>&1 || true";
+        assert_eq!(block.pointer("/disp/Stop/0/command"), Some(&json!(command)));
+        assert_eq!(
+            block.pointer("/disp/PostToolUse/0"),
+            Some(&json!({"matcher": "*", "hooks": [
+                {"type": "command", "command": command, "timeout": 10}
+            ]}))
+        );
+        // A failing or talking PreToolUse hook would stop every tool of the agent.
+        assert_eq!(block.pointer("/disp/PreToolUse"), None);
+        assert_eq!(block["disp"].as_object().map(Map::len), Some(5));
+        assert_eq!(agent_name("antigravity"), "agy");
+        assert!(config_block(agent_name("antigravity")).is_some());
+    }
+
+    #[test]
+    fn agy_merge_keeps_foreign_hooks_and_repairs_its_own() {
+        let old = me("/nix/store/aaa-disp/bin/disp");
+        let new = me("/nix/store/bbb-disp/bin/disp");
+        let block_of = |me: &Me| block("agy", &me.command("agy")).unwrap_or_default();
+        let foreign =
+            json!({"PreToolUse": [{"matcher": "*", "hooks": [{"command": "./lint.sh"}]}]});
+        let mut doc = json!({"lint": foreign});
+        assert_eq!(
+            merge_agy(&mut doc, &block_of(&old), &old),
+            Some(Change::Added)
+        );
+        assert_eq!(
+            merge_agy(&mut doc, &block_of(&old), &old),
+            Some(Change::None)
+        );
+        assert_eq!(doc["lint"], foreign);
+
+        // The user switched the hook off; an update moves the program.
+        doc["disp"]["enabled"] = json!(false);
+        assert_eq!(
+            merge_agy(&mut doc, &block_of(&new), &new),
+            Some(Change::Updated)
+        );
+        assert_eq!(
+            doc.pointer("/disp/Stop/0/command"),
+            Some(&json!(
+                "/nix/store/bbb-disp/bin/disp hook agy >/dev/null 2>&1 || true"
+            ))
+        );
+        assert_eq!(doc.pointer("/disp/enabled"), Some(&json!(false)));
+        assert_eq!(doc["lint"], foreign);
+
+        assert_eq!(merge_agy(&mut json!([]), &block_of(&new), &new), None);
+        assert_eq!(
+            merge_agy(&mut json!({"disp": 1}), &block_of(&new), &new),
+            None
+        );
+    }
+
+    #[test]
+    fn agy_merge_leaves_a_foreign_hook_of_the_same_name_alone() {
+        let me = me("/bin/disp");
+        let wanted = block("agy", &me.command("agy")).unwrap_or_default();
+        let theirs = json!({"disp": {"PreToolUse": [{"matcher": "*", "hooks": [
+            {"command": "./check-project.sh"}
+        ]}]}});
+        let mut doc = theirs.clone();
+        assert_eq!(merge_agy(&mut doc, &wanted, &me), Some(Change::Foreign));
+        assert_eq!(doc, theirs);
+        // One foreign handler next to disp calls is enough to keep the hook.
+        let mut mixed = wanted.clone();
+        if let Some(stop) = mixed["disp"]["Stop"].as_array_mut() {
+            stop.push(json!({"command": "notify-send done"}));
+        }
+        let before = mixed.clone();
+        assert_eq!(merge_agy(&mut mixed, &wanted, &me), Some(Change::Foreign));
+        assert_eq!(mixed, before);
+
+        let dir = scratch("agy-foreign");
+        let file = dir.join("hooks.json");
+        assert!(fs::write(&file, format!("{}\n", pretty(&theirs))).is_ok());
+        assert!(apply(&file, "agy", &wanted, &me).is_err());
+        assert_eq!(read_json(&file), theirs);
+        assert!(!backup_path(&file, 0).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_settings_file_is_left_alone() {
+        let dir = scratch("unreadable");
+        let file = dir.join("hooks.json");
+        let theirs = "{\"lint\": {\"Stop\": [{\"command\": \"./check.sh\"}]}}\n";
+        assert!(fs::write(&file, theirs).is_ok());
+        assert!(fs::set_permissions(&file, fs::Permissions::from_mode(0o200)).is_ok());
+        let me = me("/bin/disp");
+        let block = block("agy", &me.command("agy")).unwrap_or_default();
+        // A superuser reads the file anyway; the guard is for everyone else.
+        if fs::read(&file).is_err() {
+            assert!(apply(&file, "agy", &block, &me).is_err());
+            assert!(!backup_path(&file, 0).exists());
+        }
+        assert!(fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).is_ok());
+        if !backup_path(&file, 0).exists() {
+            assert_eq!(fs::read_to_string(&file).unwrap_or_default(), theirs);
+        }
+        // A directory in place of the file is not an empty file either.
+        let taken = dir.join("taken.json");
+        assert!(fs::create_dir_all(&taken).is_ok());
+        assert!(apply(&taken, "agy", &block, &me).is_err());
+        assert!(taken.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_merge_keeps_a_stable_name_of_this_program() {
+        let dir = scratch("agy-stable");
+        let (store, bin) = (dir.join("store"), dir.join("bin"));
+        for made in [&store, &bin] {
+            assert!(fs::create_dir_all(made).is_ok());
+        }
+        assert!(fs::write(store.join("disp"), "program").is_ok());
+        assert!(symlink(store.join("disp"), bin.join("disp")).is_ok());
+        let me = Me {
+            exe: fs::canonicalize(store.join("disp")).unwrap_or_default(),
+            home: Some(dir.display().to_string()),
+            path: Some(bin.clone().into_os_string()),
+        };
+        let wanted = block("agy", &me.command("agy")).unwrap_or_default();
+        let mut doc = block("agy", &hook_command("disp", "agy")).unwrap_or_default();
+        assert_eq!(merge_agy(&mut doc, &wanted, &me), Some(Change::None));
+        assert_eq!(
+            doc.pointer("/disp/SessionStart/0/command"),
+            Some(&json!("disp hook agy >/dev/null 2>&1 || true"))
+        );
+        // The stable name may stand in any handler, not only the first one.
+        let mut doc = wanted.clone();
+        doc["disp"]["Stop"][0]["command"] = json!(hook_command("disp", "agy"));
+        assert_eq!(merge_agy(&mut doc, &wanted, &me), Some(Change::Updated));
+        assert_eq!(
+            doc.pointer("/disp/SessionStart/0/command"),
+            Some(&json!("disp hook agy >/dev/null 2>&1 || true"))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_install_writes_the_global_hooks_file() {
+        let dir = scratch("agy-file");
+        let file = dir.join("config/hooks.json");
+        let me = me("/bin/disp");
+        let block = block("agy", &me.command("agy")).unwrap_or_default();
+        assert!(apply(&file, "agy", &block, &me).is_ok_and(|(_, changed)| changed));
+        assert_eq!(read_json(&file), block);
+        assert!(apply(&file, "agy", &block, &me).is_ok_and(|(_, changed)| !changed));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

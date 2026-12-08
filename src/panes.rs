@@ -6,14 +6,17 @@
 //! ставит программа; после `undo-rename-pane` заголовок программы возвращается.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::config::{Settings, env_nonempty};
-use crate::detect::run_with_timeout;
+use crate::config::{Paths, Settings, env_nonempty};
+use crate::detect::{Unanswered, run_until, run_with_timeout};
 use crate::model::{Session, Status};
 use crate::notify;
+use crate::store::{self, Store};
 use crate::text::clip;
 use crate::tr;
 
@@ -97,6 +100,23 @@ pub fn titles(zellij: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// What the pane at `place` shows now, as plain text; `None` when the place is not a
+/// zellij pane or zellij does not answer in time.
+pub fn screen(place: &str) -> Option<String> {
+    let (zellij, pane) = target(place)?;
+    run_with_timeout(action(zellij).args(["dump-screen", "-p", &format!("terminal_{pane}")]))
+}
+
+/// What the pane at `place` shows now, read by `deadline`. `Late` when zellij did not
+/// answer by then; `Failed` when the place is not a zellij pane or zellij failed.
+pub fn screen_until(place: &str, deadline: Instant) -> Result<String, Unanswered> {
+    let (zellij, pane) = target(place).ok_or(Unanswered::Failed)?;
+    run_until(
+        action(zellij).args(["dump-screen", "-p", &format!("terminal_{pane}")]),
+        deadline,
+    )
+}
+
 /// Снимает подписи диспетчера со всех панелей сессии zellij. Возвращает, сколько снято.
 pub fn clear_all(zellij: &str) -> usize {
     let labelled: Vec<String> = titles(zellij)
@@ -175,21 +195,58 @@ pub fn focus(session: &Session) -> Result<String, String> {
     }
 }
 
-/// Отвечает агенту вариантом по умолчанию: нажимает Enter в его панели zellij.
+/// Answers the agent of the session in file `path` with its default answer: presses
+/// Enter in its zellij pane.
 ///
-/// Когда агент спрашивает разрешение, у Claude Code и Codex подсвечен первый вариант,
-/// «да», и Enter выбирает его. Нажимать можно только пока агент ждёт: иначе Enter ушёл бы
-/// в поле ввода и отправил то, что там набрано. Поэтому вызывающий передаёт только что
-/// перечитанную запись сессии.
-pub fn approve(session: &Session) -> Result<String, String> {
-    if session.status != Status::Waiting || session.ended {
+/// When Claude Code or Codex asks for permission, the first answer, "yes", is selected,
+/// and Enter chooses it. Enter may go only while the agent waits: otherwise it would
+/// send whatever is typed in the prompt. So the record is read again here, under the
+/// lock of the state, and without the lock no Enter goes at all: nothing may change the
+/// record while it is checked and Enter goes.
+///
+/// agy tells nothing of its questions, so for it the pane itself must show one now
+/// (`crate::agents::agy_question`), whatever the record says, and it must be the
+/// question that was shown to you: `shown` is `Session::shown_question` of the row
+/// you answered, as the list showed it, and empty when it showed no question. Reading
+/// the pane takes a while, and a hook that waited too long for the lock goes on without
+/// it, so after the pane everything the records decide is checked once more
+/// (`crate::agents::agy_still_asked`).
+pub fn approve(path: &Path, shown: &str) -> Result<String, String> {
+    approve_in(&Store::new(Paths::from_env()), path, shown)
+}
+
+/// [`approve`] with the state in `store`.
+pub(crate) fn approve_in(store: &Store, path: &Path, shown: &str) -> Result<String, String> {
+    let Some(_lock) = store.try_lock() else {
+        return Err(tr!(
+            "the list is busy: try again in a moment",
+            "список занят: попробуй через мгновение",
+            "список зайнятий: спробуй за мить"
+        ));
+    };
+    let gone = || {
+        tr!(
+            "this session is no longer in the list",
+            "этой сессии уже нет в списке",
+            "цієї сесії вже немає в списку"
+        )
+    };
+    let Some(session) = store::read_session(path) else {
+        return Err(gone());
+    };
+    let agy = session.agent == crate::antigravity::AGENT;
+    if !agy && (session.status != Status::Waiting || session.ended) {
         return Err(tr!(
             "the agent is not asking anything now",
             "агент сейчас ничего не спрашивает",
             "агент зараз нічого не питає"
         ));
     }
-    let (mut command, _zellij, pane) = pane_action(session)?;
+    let (mut command, _zellij, pane) = pane_action(&session)?;
+    if agy {
+        crate::agents::agy_question(store, &session, shown)?;
+        crate::agents::agy_still_asked(store, path, &session, shown)?;
+    }
     command.args(["write", "-p", &format!("terminal_{pane}"), "13"]);
     match run_with_timeout(&mut command) {
         Some(_) => {

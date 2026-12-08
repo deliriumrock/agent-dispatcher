@@ -3,12 +3,13 @@
 
 use std::env;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Map, Value};
 
 use crate::config::{Settings, env_nonempty};
@@ -707,31 +708,125 @@ fn pane_title(zellij: &str, pane: &str) -> Option<String> {
 
 /// Запускает команду и возвращает её stdout; `None`, если она не запустилась,
 /// завершилась ошибкой или не уложилась в отведённое время.
+///
+/// The output is read while the command runs: an answer longer than the pipe holds
+/// (64 KiB on Linux) would otherwise keep the command from exiting until the timeout.
+/// Once the command has exited, what the pipe holds is read and the pipe is closed: a
+/// helper it left running with the same output is not waited for, and nothing stays
+/// behind to read from it.
 pub fn run_with_timeout(command: &mut Command) -> Option<String> {
+    run_until(command, Instant::now() + ZELLIJ_TIMEOUT).ok()
+}
+
+/// Why a command run with a deadline gave no output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unanswered {
+    /// It could not start, failed, or wrote no text.
+    Failed,
+    /// It had not finished by the deadline and was killed.
+    Late,
+}
+
+/// Runs `command` as [`run_with_timeout`] does, until `deadline` instead of for
+/// `ZELLIJ_TIMEOUT`, and tells a command that failed from one that was late.
+pub fn run_until(command: &mut Command, deadline: Instant) -> Result<String, Unanswered> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
-    let deadline = Instant::now() + ZELLIJ_TIMEOUT;
+        .map_err(|_| Unanswered::Failed)?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Unanswered::Failed);
+    };
+    let mut output = Vec::new();
+    let mut open = true;
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-            _ => {
+            Ok(Some(status)) => {
+                if open && !read_rest(&mut stdout, &mut output) {
+                    return Err(Unanswered::Failed);
+                }
+                break status;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                if open {
+                    open = drain(&mut stdout, &mut output, READ_STEP, deadline) != Pipe::Closed;
+                } else {
+                    thread::sleep(READ_STEP);
+                }
+            }
+            waited => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(match waited {
+                    Ok(None) => Unanswered::Late,
+                    _ => Unanswered::Failed,
+                });
             }
         }
     };
     if !status.success() {
-        return None;
+        return Err(Unanswered::Failed);
     }
-    let mut output = String::new();
-    child.stdout.take()?.read_to_string(&mut output).ok()?;
-    Some(output)
+    String::from_utf8(output).map_err(|_| Unanswered::Failed)
+}
+
+/// How long [`run_with_timeout`] waits for output before it looks whether the command
+/// has exited.
+const READ_STEP: Duration = Duration::from_millis(5);
+/// How long the output of a command that has exited may take to read.
+const REST_WAIT: Duration = Duration::from_secs(1);
+
+/// What [`drain`] left the pipe in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pipe {
+    /// Nothing more to read for now.
+    Open,
+    /// At its end, or broken.
+    Closed,
+    /// The time ran out before the pipe was read empty.
+    OutOfTime,
+}
+
+/// Reads into `output` what `pipe` holds, waiting at most `wait` for the first bytes and
+/// never past `deadline`.
+fn drain(pipe: &mut ChildStdout, output: &mut Vec<u8>, wait: Duration, deadline: Instant) -> Pipe {
+    let mut wait = wait;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        if Instant::now() >= deadline {
+            return Pipe::OutOfTime;
+        }
+        let timeout = Timespec {
+            tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: wait.subsec_nanos().into(),
+        };
+        let mut fds = [PollFd::new(&*pipe, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return Pipe::Open,
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return Pipe::Closed,
+        }
+        match pipe.read(&mut chunk) {
+            Ok(0) => return Pipe::Closed,
+            Ok(count) => output.extend_from_slice(&chunk[..count]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Pipe::Closed,
+        }
+        wait = Duration::ZERO;
+    }
+}
+
+/// Reads the rest of what a command that has exited wrote. All of it is in the pipe by
+/// now, however late the caller comes, so this gets a time of its own rather than what
+/// is left of the command's. `false`: the pipe was not read empty in that time, as when
+/// a helper the command left keeps writing; the output is not taken as complete then.
+fn read_rest(pipe: &mut ChildStdout, output: &mut Vec<u8>) -> bool {
+    drain(pipe, output, Duration::ZERO, Instant::now() + REST_WAIT) != Pipe::OutOfTime
 }
 
 /// Приводит заголовок панели к названию задачи: убирает спиннер в начале и « | проект»
@@ -784,6 +879,55 @@ pub fn which(program: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::fakeproc::FakeProc;
+
+    #[test]
+    fn a_helper_left_with_the_output_is_not_waited_for() {
+        // The command exits at once; the helper it leaves holds the pipe for seconds.
+        let started = Instant::now();
+        let mut done = Command::new("sh");
+        done.args(["-c", "echo ready; sleep 5 &"]);
+        assert_eq!(run_with_timeout(&mut done).as_deref(), Some("ready\n"));
+        let mut failed = Command::new("sh");
+        failed.args(["-c", "sleep 5 & exit 1"]);
+        assert_eq!(run_with_timeout(&mut failed), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn the_output_of_an_exited_command_is_read_whole_however_late() {
+        // Small enough for any pipe: the command must be able to exit before it is read.
+        let spawned = Command::new("sh")
+            .args(["-c", "head -c 512 /dev/zero"])
+            .stdout(Stdio::piped())
+            .spawn();
+        assert!(spawned.is_ok());
+        let Ok(mut child) = spawned else {
+            return;
+        };
+        let Some(mut pipe) = child.stdout.take() else {
+            return;
+        };
+        // The command has exited, and the caller comes back after its own deadline.
+        assert!(child.wait().is_ok_and(|status| status.success()));
+        let mut output = Vec::new();
+        assert_eq!(
+            drain(&mut pipe, &mut output, Duration::ZERO, Instant::now()),
+            Pipe::OutOfTime
+        );
+        assert!(read_rest(&mut pipe, &mut output));
+        assert_eq!(output.len(), 512);
+    }
+
+    #[test]
+    fn a_long_answer_is_read_whole() {
+        // More than a pipe holds: the command must not wait for room until the timeout.
+        let mut command = Command::new("sh");
+        command.args(["-c", "yes 0123456789 | head -c 200000"]);
+        let started = Instant::now();
+        let output = run_with_timeout(&mut command).unwrap_or_default();
+        assert_eq!(output.len(), 200_000);
+        assert!(started.elapsed() < ZELLIJ_TIMEOUT);
+    }
 
     #[test]
     fn empty_git_directory_is_not_a_repository() {

@@ -6,6 +6,7 @@
 use std::time::SystemTime;
 
 use chrono::Local;
+use disp::agents;
 use disp::board::{self, Accepted, Board, Counts, Row, Sort, Tone, short_place};
 use disp::config::{self, Paths};
 use disp::observe;
@@ -336,7 +337,10 @@ impl State {
         };
         match board::rename(&mut row, title) {
             Ok(()) => {
-                if panes::enabled(&board.settings) && !row.session.ended {
+                if panes::enabled(&board.settings)
+                    && !row.session.ended
+                    && !agents::exited(&row.session)
+                {
                     panes::apply(&row.session, true);
                 }
                 self.notify(tr!("named: {title}", "названо: {title}", "названо: {title}"), false);
@@ -366,14 +370,17 @@ impl State {
 
     /// Отвечает агенту выбранной сессии вариантом по умолчанию.
     fn approve(&mut self) {
-        let Some((_board, lock, row)) = self.fresh() else {
+        // The question the row showed: Enter must answer that one, not another that a
+        // sweep elsewhere found meanwhile. `panes::approve` reads the record again under
+        // the lock.
+        let Some(row) = self.selected_row() else {
             return;
         };
-        match panes::approve(&row.session) {
+        let (path, shown) = (row.path.clone(), row.session.shown_question());
+        match panes::approve(&path, &shown) {
             Ok(text) => self.notify(text, false),
             Err(text) => self.notify(text, true),
         }
-        drop(lock);
         self.reload();
     }
 

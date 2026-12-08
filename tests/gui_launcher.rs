@@ -7,18 +7,30 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// One sandbox at a time. A test writes its stub programs while another test thread may
+/// be starting `disp`: the forked child then holds the stub open for writing until it
+/// execs, and running that stub fails with ETXTBSY ("Text file busy").
+static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Sandbox {
     dir: PathBuf,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl Sandbox {
     fn new(name: &str) -> Self {
+        // A test that failed while holding the lock leaves it poisoned; the next one goes on.
+        let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = std::env::temp_dir().join(format!("disp-gui-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).expect("каталог песочницы");
         fs::write(dir.join("env"), "").expect("файл настроек");
-        let sandbox = Sandbox { dir };
+        let sandbox = Sandbox {
+            dir,
+            _serial: serial,
+        };
         sandbox.script("disp-gui");
         sandbox.script("term-everything");
         sandbox.script("disp-tray");

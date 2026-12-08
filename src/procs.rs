@@ -114,6 +114,77 @@ fn claude_process_from(
     })
 }
 
+/// The Antigravity CLI process that ran the hook. agy runs a hook command with `sh -c`,
+/// so the agent is the parent of the shell that started this program; a level or two
+/// more is allowed for a wrapper. `None` when no `agy` is among them: the hook was run
+/// by hand or by the Antigravity app.
+pub fn agy_process() -> Option<AgentProcess> {
+    agy_process_from(Path::new("/proc"), std::os::unix::process::parent_id())
+}
+
+/// Whether the agent process is gone: no process with its number and start time.
+/// `false` where `/proc` cannot tell (macOS).
+pub fn gone(process: AgentProcess) -> bool {
+    gone_in(Path::new("/proc"), process)
+}
+
+fn gone_in(proc: &Path, process: AgentProcess) -> bool {
+    proc.join("stat").exists()
+        && read_stat(proc, process.pid).is_none_or(|stat| stat.start != process.start)
+}
+
+/// Whether the recorded process is what its terminal shows now: it runs, and its
+/// process group is the foreground group of its controlling terminal. `Some(false)` for
+/// a process that is gone, stopped (Ctrl+Z) or in the background; `None` where this
+/// cannot be told: no `/proc` (macOS), or a process without a controlling terminal.
+pub fn in_front(process: AgentProcess) -> Option<bool> {
+    in_front_in(Path::new("/proc"), process)
+}
+
+fn in_front_in(proc: &Path, process: AgentProcess) -> Option<bool> {
+    if !proc.join("stat").exists() {
+        return None;
+    }
+    let Ok(stat) = fs::read_to_string(proc.join(process.pid.to_string()).join("stat")) else {
+        return Some(false);
+    };
+    let fields: Vec<&str> = stat
+        .get(stat.rfind(')')? + 1..)?
+        .split_whitespace()
+        .collect();
+    // After the name: state (field 3), …, process group (5), terminal (7), its foreground
+    // group (8), …, start time (22).
+    let number = |index: usize| {
+        fields
+            .get(index)
+            .and_then(|field| field.parse::<i64>().ok())
+    };
+    let start = fields.get(19).and_then(|field| field.parse::<u64>().ok());
+    if start != Some(process.start) || matches!(fields.first(), Some(&("T" | "t" | "Z" | "X"))) {
+        return Some(false);
+    }
+    let (group, terminal, front) = (number(2)?, number(4)?, number(5)?);
+    if terminal == 0 || front <= 0 {
+        return None;
+    }
+    Some(group == front)
+}
+
+fn agy_process_from(proc: &Path, parent: u32) -> Option<AgentProcess> {
+    let mut pid = parent;
+    for _ in 0..4 {
+        let stat = read_stat(proc, pid)?;
+        if stat.comm == "agy" {
+            return Some(AgentProcess {
+                pid,
+                start: stat.start,
+            });
+        }
+        pid = stat.ppid;
+    }
+    None
+}
+
 /// Процесс из `/proc/<pid>/stat`.
 #[derive(Clone, Debug)]
 pub(crate) struct Proc {
@@ -194,6 +265,12 @@ impl Procs {
             "codex" => self
                 .codex_command(sid)
                 .unwrap_or_else(|| self.codex_window(session)),
+            // An agy that is alive yet silent may run a command or wait for a permission
+            // answer: agy reports neither, so only its end is known.
+            crate::antigravity::AGENT => match session.process {
+                Some(process) if !self.alive(process) => Activity::Gone,
+                _ => Activity::Unknown,
+            },
             _ => Activity::Unknown,
         }
     }
@@ -446,6 +523,88 @@ mod tests {
                 since: 1_000_003,
             }
         );
+    }
+
+    #[test]
+    fn agy_is_found_above_the_hook_shell_and_only_its_end_is_known() {
+        let proc = FakeProc::new("agy");
+        proc.add_at(100, 1, &["/home/u/.local/bin/agy"], "/w", &[], 50);
+        proc.add_at(
+            110,
+            100,
+            &["sh", "-c", "disp hook agy || true"],
+            "/w",
+            &[],
+            60,
+        );
+        proc.add_at(200, 1, &["zsh"], "/w", &[], 70);
+        assert_eq!(
+            agy_process_from(&proc.root, 110),
+            Some(AgentProcess {
+                pid: 100,
+                start: 50,
+            })
+        );
+        assert_eq!(agy_process_from(&proc.root, 200), None);
+
+        let alive = AgentProcess {
+            pid: 100,
+            start: 50,
+        };
+        assert!(!gone_in(&proc.root, alive));
+        // In front of its terminal: its group is the foreground group of terminal 34816.
+        let front = |pid: u32, state: &str, group: i64, terminal: i64, foreground: i64| {
+            let stat = format!(
+                "{pid} (agy) {state} 1 {group} {group} {terminal} {foreground} 0 0 0 0 0 0 0 0 0 0 0 0 0 50 0\n"
+            );
+            assert!(fs::create_dir_all(proc.root.join(pid.to_string())).is_ok());
+            assert!(fs::write(proc.root.join(pid.to_string()).join("stat"), stat).is_ok());
+            in_front_in(&proc.root, AgentProcess { pid, start: 50 })
+        };
+        assert_eq!(front(401, "S", 401, 34816, 401), Some(true));
+        assert_eq!(front(402, "S", 402, 34816, 999), Some(false));
+        assert_eq!(front(403, "T", 403, 34816, 403), Some(false));
+        assert_eq!(front(404, "S", 404, 0, -1), None);
+        assert_eq!(
+            in_front_in(
+                &proc.root,
+                AgentProcess {
+                    pid: 405,
+                    start: 50
+                }
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            in_front_in(
+                &proc.root,
+                AgentProcess {
+                    pid: 401,
+                    start: 49
+                }
+            ),
+            Some(false)
+        );
+        assert!(gone_in(&proc.root, AgentProcess { start: 49, ..alive }));
+        assert!(gone_in(&proc.root, AgentProcess { pid: 300, ..alive }));
+        assert!(!gone_in(
+            &proc.root.join("none"),
+            AgentProcess { pid: 300, ..alive }
+        ));
+
+        let procs = Procs::scan_in(&proc.root, 100);
+        let mut s = session("agy", "c1", "/w", "zellij:dev#1");
+        assert_eq!(procs.activity(&s), Activity::Unknown);
+        s.process = Some(AgentProcess {
+            pid: 100,
+            start: 50,
+        });
+        assert_eq!(procs.activity(&s), Activity::Unknown);
+        s.process = Some(AgentProcess {
+            pid: 100,
+            start: 49,
+        });
+        assert_eq!(procs.activity(&s), Activity::Gone);
     }
 
     #[test]

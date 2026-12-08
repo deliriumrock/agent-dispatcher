@@ -14,10 +14,11 @@ use chrono::{DateTime, Local};
 use serde_json::Value;
 
 use crate::VERSION;
+use crate::agents;
 use crate::board::{self, Accepted, Board, Counts, Row, agent_text, or_question, status_name};
 use crate::config::{Paths, env_nonempty};
 use crate::detect::{self, which};
-use crate::model::Status;
+use crate::model::{Session, Status};
 use crate::observe;
 use crate::panes;
 use crate::store::{self, Store};
@@ -349,6 +350,9 @@ pub fn ok(args: &[String]) -> u8 {
     }
     let is_force = |arg: &String| arg == "-f" || arg == "--force";
     let force = args.iter().any(is_force);
+    // agy sends no end of the session: an exited one is closed here, so that
+    // `--ended` finds it even when no panel has swept since.
+    agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
     let _lock = board.store.lock();
     let (mut accepted, mut skipped) = (0, 0);
@@ -441,13 +445,9 @@ pub fn yes(args: &[String]) -> u8 {
             return 1;
         }
     };
-    // Enter уходит в панель агента: решаем по только что перечитанной записи.
-    let _lock = board.store.lock();
-    let Some(session) = store::read_session(&row.path) else {
-        warn(&not_found(query));
-        return 1;
-    };
-    match panes::approve(&session) {
+    // No list showed a question here: the one the record showed a moment ago is meant.
+    // `panes::approve` reads the record again under the lock.
+    match panes::approve(&row.path, &row.session.shown_question()) {
         Ok(text) => {
             emit(&format!("{text}\n"));
             0
@@ -476,13 +476,18 @@ pub fn name(args: &[String]) -> u8 {
         return usage();
     }
     let title = words.join(" ");
+    // A session whose agy has exited is closed first: its pane is not its own any more.
+    agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
     let _lock = board.store.lock();
     let mut renamed = 0;
     for mut row in matching(&board, query) {
         if board::rename(&mut row, &title).is_ok() {
             renamed += 1;
-            if panes::enabled(&board.settings) && !row.session.ended {
+            if panes::enabled(&board.settings)
+                && !row.session.ended
+                && !agents::exited(&row.session)
+            {
                 panes::apply(&row.session, true);
             }
         }
@@ -500,21 +505,35 @@ pub fn name(args: &[String]) -> u8 {
 /// У сессии, названия которой диспетчер ещё не знает, оно берётся из заголовка панели:
 /// иначе подпись заменила бы понятный заголовок программы именем задачи.
 pub fn label() -> u8 {
+    // A session whose agy has exited is closed first, so that its pane is not labelled.
+    agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
     // Убранные строки не подписываются: их запись могла устареть, а панель с тем же
     // номером уже занята другой сессией.
     let open = |row: &Row| {
-        !row.session.ended && !row.session.accepted && panes::target(&row.session.place).is_some()
+        !row.session.ended
+            && !row.session.accepted
+            && !agents::exited(&row.session)
+            && panes::target(&row.session.place).is_some()
     };
     let rows: Vec<Row> = board.rows().into_iter().filter(open).collect();
 
+    // A session that has closed, moved or lost its agy since the list was read has left
+    // its pane: its label is not taken off there, and a title read from there is not its.
+    let still_there = |row: &Row, session: &Session| {
+        !session.ended && session.place == row.session.place && !agents::exited(session)
+    };
+    let fresh = |row: &Row| {
+        store::read_session(&row.path).is_some_and(|session| still_there(row, &session))
+    };
+
     // Прежняя подпись скрывает заголовок программы: сначала снимаем её.
-    let untitled: Vec<&Row> = rows
-        .iter()
-        .filter(|row| row.session.title.is_empty())
-        .collect();
-    for row in &untitled {
-        panes::clear(&row.session.place, true);
+    let mut untitled: Vec<&Row> = Vec::new();
+    for row in rows.iter().filter(|row| row.session.title.is_empty()) {
+        if fresh(row) {
+            panes::clear(&row.session.place, true);
+            untitled.push(row);
+        }
     }
     let mut listings: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut found: Vec<(&Row, String)> = Vec::new();
@@ -540,6 +559,7 @@ pub fn label() -> u8 {
         for (row, title) in found {
             if let Some(mut session) = store::read_session(&row.path)
                 && session.title.is_empty()
+                && still_there(row, &session)
             {
                 session.title = title;
                 session.tsrc = Some("agent".to_string());
@@ -550,7 +570,10 @@ pub fn label() -> u8 {
 
     let mut labelled = 0;
     for row in &rows {
-        if let Some(session) = store::read_session(&row.path).filter(|session| !session.ended) {
+        // The agy of a session may exit while other panes are labelled: checked again here.
+        if let Some(session) = store::read_session(&row.path)
+            .filter(|session| !session.ended && !agents::exited(session))
+        {
             panes::apply(&session, true);
             labelled += 1;
         }
@@ -1004,7 +1027,7 @@ pub fn doctor() -> u8 {
     out.push_str(&format!("Telegram:  {telegram}\n"));
 
     let rows = board.rows();
-    for agent in ["claude", "codex", "gemini"] {
+    for agent in ["claude", "codex", "gemini", "agy"] {
         let last = rows
             .iter()
             .filter(|row| row.session.agent == agent)
@@ -1071,10 +1094,10 @@ pub fn usage() -> String {
                      (they update by themselves with DISP_PANE_LABEL=1 in the settings)
   disp unlabel       remove these labels from all panes
   disp repair        fix the task of records from older versions (the panel does it itself)
-  disp install <claude|codex|gemini>  connect the hooks to the agent settings
+  disp install <claude|codex|gemini|agy>  connect the hooks to the agent settings
                      (adds what is missing, after an update repairs the path in its own
                      hooks, keeps .bak-disp copies)
-  disp config <claude|codex|gemini>   print the hook block for the agent
+  disp config <claude|codex|gemini|agy>   print the hook block for the agent
   disp doctor        check the environment and which agents send events
   disp hook <agent>  called by the agent hooks, not needed by hand
 
@@ -1108,10 +1131,10 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
                      (сами обновляются при DISP_PANE_LABEL=1 в настройках)
   disp unlabel       снять эти подписи со всех панелей
   disp repair        исправить задачу у записей прежних версий (панель делает это сама)
-  disp install <claude|codex|gemini>  подключить хуки к настройкам агента
+  disp install <claude|codex|gemini|agy>  подключить хуки к настройкам агента
                      (добавляет недостающее, после обновления чинит путь в своих хуках,
                      хранит копии .bak-disp)
-  disp config <claude|codex|gemini>   напечатать блок хуков для агента
+  disp config <claude|codex|gemini|agy>   напечатать блок хуков для агента
   disp doctor        проверка окружения и того, какие агенты шлют события
   disp hook <agent>  вызывается хуками агента, вручную не нужен
 
@@ -1145,10 +1168,10 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
                      (самі оновлюються з DISP_PANE_LABEL=1 у налаштуваннях)
   disp unlabel       зняти ці підписи з усіх панелей
   disp repair        виправити завдання в записах попередніх версій (панель робить це сама)
-  disp install <claude|codex|gemini>  підключити хуки до налаштувань агента
+  disp install <claude|codex|gemini|agy>  підключити хуки до налаштувань агента
                      (додає відсутнє, після оновлення лагодить шлях у своїх хуках,
                      зберігає копії .bak-disp)
-  disp config <claude|codex|gemini>   надрукувати блок хуків для агента
+  disp config <claude|codex|gemini|agy>   надрукувати блок хуків для агента
   disp doctor        перевірка оточення й того, які агенти надсилають події
   disp hook <agent>  викликається хуками агента, вручну не потрібен
 

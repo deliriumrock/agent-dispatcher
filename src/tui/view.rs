@@ -1316,6 +1316,7 @@ mod tests {
             running,
             started: 580,
             updated: 990,
+            transcript: None,
         };
         let mut app = app();
         let mut rows = app.rows.clone();

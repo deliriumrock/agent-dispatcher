@@ -31,8 +31,11 @@ pub enum Level {
 /// Что делает пункт меню.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Ответить ждущему агенту «да»: Enter в его панели.
-    Approve(String),
+    /// Answer “yes” to a waiting agent: Enter in its pane. `question` is the question the
+    /// menu showed (`Session::shown_question`: its number and key): a click that comes
+    /// after the menu was rebuilt for another question, or for the same one asked anew,
+    /// still answers only the one it showed.
+    Approve { key: String, question: String },
     /// Перевести фокус zellij в панель сессии.
     Focus(String),
     /// Убрать сессию из списка: результат посмотрен.
@@ -47,7 +50,7 @@ impl Action {
     /// Идентификатор пункта меню: вид действия и ключ сессии.
     pub fn id(&self) -> String {
         match self {
-            Action::Approve(key) => format!("approve:{key}"),
+            Action::Approve { key, question } => format!("approve:{question}:{key}"),
             Action::Focus(key) => format!("focus:{key}"),
             Action::Remove(key) => format!("remove:{key}"),
             Action::Open => "open".to_string(),
@@ -58,7 +61,13 @@ impl Action {
     /// Действие по идентификатору пункта меню; `None` для чужих идентификаторов.
     pub fn parse(id: &str) -> Option<Action> {
         match id.split_once(':') {
-            Some(("approve", key)) => Some(Action::Approve(key.to_string())),
+            Some(("approve", rest)) => {
+                let (question, key) = rest.split_once(':')?;
+                Some(Action::Approve {
+                    key: key.to_string(),
+                    question: question.to_string(),
+                })
+            }
             Some(("focus", key)) => Some(Action::Focus(key.to_string())),
             Some(("remove", key)) => Some(Action::Remove(key.to_string())),
             None if id == "open" => Some(Action::Open),
@@ -70,7 +79,7 @@ impl Action {
     /// Ключ сессии, над которой выполняется действие.
     pub fn key(&self) -> Option<&str> {
         match self {
-            Action::Approve(key) | Action::Focus(key) | Action::Remove(key) => Some(key),
+            Action::Approve { key, .. } | Action::Focus(key) | Action::Remove(key) => Some(key),
             Action::Open | Action::Quit => None,
         }
     }
@@ -222,7 +231,14 @@ fn entry(row: &Row, now: i64) -> Entry {
     let mut actions = Vec::new();
     if s.status == Status::Waiting && !s.ended {
         let label = tr!("Answer “yes”", "Ответить «да»", "Відповісти «так»");
-        actions.push((label, Action::Approve(key.clone())));
+        let question = s.shown_question();
+        actions.push((
+            label,
+            Action::Approve {
+                key: key.clone(),
+                question,
+            },
+        ));
     }
     if !s.ended && panes::target(&s.place).is_some() {
         let label = tr!("Go to the pane", "Перейти к панели", "Перейти до панелі");
@@ -292,6 +308,7 @@ mod tests {
                 running: true,
                 started: NOW - 420,
                 updated: NOW - 5,
+                transcript: None,
             },
             SubAgent {
                 id: "a2".to_string(),
@@ -397,9 +414,33 @@ mod tests {
     }
 
     #[test]
+    fn a_yes_carries_the_question_the_menu_showed() {
+        let mut waiting = row("s1", Status::Waiting, "zellij:dev#1", "x");
+        waiting.session.question_key = "0f1e2d3c4b5a6978".to_string();
+        waiting.session.question_no = 4;
+        waiting.session.started = 31000;
+        let tray = Tray::from_rows(&[waiting], NOW);
+        let approve = tray.sections[0].entries[0]
+            .actions
+            .iter()
+            .find_map(|(_, action)| match action {
+                Action::Approve { question, .. } => Some(question.clone()),
+                _ => None,
+            });
+        assert_eq!(approve.as_deref(), Some("31000.4#0f1e2d3c4b5a6978"));
+    }
+
+    #[test]
     fn action_ids_round_trip() {
         let actions = [
-            Action::Approve("claude-0193-ab".to_string()),
+            Action::Approve {
+                key: "claude-0193-ab".to_string(),
+                question: String::new(),
+            },
+            Action::Approve {
+                key: "agy-c1".to_string(),
+                question: "31000.4#0f1e2d3c4b5a6978".to_string(),
+            },
             Action::Focus("codex-x:y".to_string()),
             Action::Remove("gemini-1".to_string()),
             Action::Open,

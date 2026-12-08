@@ -2,6 +2,7 @@
 //!
 //! Хук никогда не мешает агенту: код возврата всегда 0, в stdout ничего не пишется
 //! (Gemini CLI ждёт там JSON и получает пустой объект), ошибки уходят в `hook.log`.
+//! Antigravity CLI gets nothing at all: it reads `{}` on `PreToolUse` as a refusal.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -14,6 +15,7 @@ use chrono::Local;
 use serde_json::{Map, Value};
 
 use crate::agents;
+use crate::antigravity;
 use crate::config::{self, Paths, Settings};
 use crate::detect;
 use crate::error::Result;
@@ -65,6 +67,12 @@ pub enum Action {
     Interrupt,
     /// Сессия закрыта.
     End,
+    /// The pane of the session shows a question for it: payload `question`, the detail
+    /// to show. No hook reports this; the sweep reads it from the screen of agy, which
+    /// tells its hooks nothing of its questions (`crate::agents`).
+    Asked,
+    /// The question seen on the pane is gone from it.
+    Answered,
 }
 
 impl Action {
@@ -168,7 +176,9 @@ pub fn step(
     if !ctx.transcript.is_empty() {
         s.transcript = Some(ctx.transcript.clone());
     }
-    if ctx.process.is_some() {
+    // An event of agy whose hook did not find its agy drops the recorded one: an agy that
+    // has exited since must not close the session this event shows to be alive.
+    if ctx.process.is_some() || ctx.agent == antigravity::AGENT {
         s.process = ctx.process;
     }
     if s.started == 0 {
@@ -176,6 +186,7 @@ pub fn step(
     }
     s.updated = ctx.now;
     s.ended = false;
+    s.rev = s.rev.wrapping_add(1);
 
     // Ход, который ждал фоновой работы, продолжился или кончился: ждать больше нечего.
     // Инструменты и субагенты ожидание не прерывают: это работа тех же агентов. Не прерывает
@@ -184,6 +195,8 @@ pub fn step(
     let paused = s.awaiting.is_some();
     let idle_notice =
         action == Action::Notice && text_of(payload, &["notification_type"]) == "idle_prompt";
+    // A question on the screen stops the turn for a while, but the background work it
+    // waits for goes on.
     if !matches!(
         action,
         Action::Tool
@@ -191,6 +204,8 @@ pub fn step(
             | Action::SubagentDown
             | Action::TaskNew
             | Action::TaskDone
+            | Action::Asked
+            | Action::Answered
     ) && !idle_notice
     {
         s.awaiting = None;
@@ -207,7 +222,11 @@ pub fn step(
     // The session itself goes on: a turn it ended while a child agent waited is no longer
     // its last word. A request from the agent itself continues the turn, too.
     if action == Action::Prompt
-        || (thread.is_empty() && matches!(action, Action::Tool | Action::Ask))
+        || (thread.is_empty()
+            && matches!(
+                action,
+                Action::Tool | Action::Ask | Action::Asked | Action::Answered
+            ))
         || s.asks.is_empty()
     {
         s.turn_over = false;
@@ -217,6 +236,7 @@ pub fn step(
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
+        antigravity::AGENT => "Antigravity",
         other => other,
     };
     let place = &ctx.place;
@@ -266,7 +286,9 @@ pub fn step(
             }
         }
         Action::Tool => {
-            // Инструмент фонового субагента не оживляет законченный ход.
+            // A tool of a background child agent does not revive an ended turn, neither a
+            // finished one nor a failed one: the failure stays in sight until the session
+            // itself goes on.
             let own_tool = thread.is_empty();
             // A tool ran, so the thread that ran it got its answer. Another thread may
             // still be waiting for one.
@@ -275,8 +297,8 @@ pub fn step(
                 s.detail = asked.clone();
             } else if answered && !own_tool && before == Status::Waiting {
                 go_on(&mut s);
-            } else if matches!(before, Status::Waiting | Status::Idle | Status::Error)
-                || (before == Status::Done && own_tool)
+            } else if matches!(before, Status::Waiting | Status::Idle)
+                || (matches!(before, Status::Done | Status::Error) && own_tool)
             {
                 s.status = Status::Working;
                 s.detail.clear();
@@ -308,9 +330,39 @@ pub fn step(
                 s.turn_over = true;
             }
             s.asks.insert(thread.clone(), detail.clone());
+            match text_of(payload, &["turn_id"]) {
+                turn if turn.is_empty() => s.ask_turns.shift_remove(&thread),
+                turn => s.ask_turns.insert(thread.clone(), turn),
+            };
             s.status = Status::Waiting;
             s.detail = detail;
             s.accepted = false;
+        }
+        Action::Asked => {
+            let detail = clip(&oneline(&text_of(payload, &["question"])), 80);
+            let key = text_of(payload, &["key"]);
+            // Another question in place of the one shown is news as well, even in the
+            // same words: about another file, say. Each gets a number of its own.
+            if before != Status::Waiting || s.detail != detail || s.question_key != key {
+                note_text = Some(waiting_note(&label, who, &detail, place));
+                s.question_no = s.question_no.wrapping_add(1);
+            }
+            s.asks.insert(String::new(), detail.clone());
+            s.status = Status::Waiting;
+            s.detail = detail;
+            s.question_key = key;
+            s.accepted = false;
+        }
+        Action::Answered => {
+            s.asks.shift_remove("");
+            match s.asks.values().last() {
+                Some(asked) => s.detail = asked.clone(),
+                None if before == Status::Waiting => {
+                    s.status = Status::Working;
+                    s.detail.clear();
+                }
+                None => {}
+            }
         }
         Action::Notice => {
             let kind = text_of(payload, &["notification_type"]);
@@ -481,6 +533,21 @@ pub fn step(
         s.tsrc = Some("agent".to_string());
     }
 
+    // The key of a question on the screen goes with the session's own request.
+    if !s.asks.contains_key("") {
+        s.question_key.clear();
+    }
+    // A look that missed the question on the screen (`Session::unseen`) still counts
+    // while that very question stays open: an event of a child agent leaves it as it is,
+    // so the next look without the question ends it. A look that saw the question, or
+    // anything that closed it, starts the count anew.
+    let same_question = old.is_some_and(|old| {
+        old.asks.contains_key("") && s.asks.contains_key("") && old.question_key == s.question_key
+    });
+    if action == Action::Asked || !same_question {
+        s.unseen = None;
+    }
+    s.ask_turns.retain(|thread, _| s.asks.contains_key(thread));
     let ended = action == Action::End;
     let event = (from != s.status.as_str() || ended).then(|| JournalEvent {
         ts: ctx.now,
@@ -634,11 +701,26 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         dump_payload(store, &agent, parsed.as_ref());
     }
     let empty = Map::new();
-    let payload = parsed.as_ref().and_then(Value::as_object).unwrap_or(&empty);
+    let raw_payload = parsed.as_ref().and_then(Value::as_object).unwrap_or(&empty);
 
-    let event = match text_of(payload, &["hook_event_name"]) {
-        name if name.is_empty() => event_arg.to_string(),
-        name => name,
+    // Antigravity CLI names its events and fields its own way: they are translated into
+    // the shape of the other agents first.
+    let translated;
+    let mut agy_event = None;
+    let (event, payload) = if agent == antigravity::AGENT {
+        let Some(agy) = antigravity::translate(raw_payload) else {
+            return Ok(());
+        };
+        translated = agy.payload.clone();
+        let name = agy.name.clone();
+        agy_event = Some(agy);
+        (name, &translated)
+    } else {
+        let event = match text_of(raw_payload, &["hook_event_name"]) {
+            name if name.is_empty() => event_arg.to_string(),
+            name => name,
+        };
+        (event, raw_payload)
     };
     let Some(action) = Action::from_event(&event) else {
         return Ok(());
@@ -708,32 +790,41 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     };
 
     // Where the session runs. An app with a window of its own (Claude Desktop, the ChatGPT
-    // app, an editor extension) comes first: the session has no terminal pane, whatever
-    // pane the app was started from. Codex 0.169 runs hooks in its shared background
-    // process, whose environment is that of the pane it once started from, so the place
-    // of a Codex session is looked up by its interface process: at turn boundaries and
-    // while it is unknown. Hooks of a session in VS Code run in the extension's server.
+    // app, an editor extension, the Antigravity app) comes first: the session has no
+    // terminal pane, whatever pane the app was started from. Codex 0.169 runs hooks in its
+    // shared background process, whose environment is that of the pane it once started
+    // from, so the place of a Codex session is looked up by its interface process: at turn
+    // boundaries and while it is unknown. Hooks of a session in VS Code run in the
+    // extension's server.
     let codex_host = if agent == "codex" {
         detect::codex_host()
     } else {
         detect::CodexHost::Agent
     };
-    let place = match (detect::app_place(&agent), codex_host) {
+    let agy_child = agy_event.as_ref().is_some_and(|agy| agy.child);
+    let app = match agent.as_str() {
+        antigravity::AGENT => agy_event.as_ref().and_then(|agy| agy.app),
+        _ => detect::app_place(&agent),
+    };
+    let stored_place = before
+        .as_ref()
+        .map(|session| session.place.clone())
+        .filter(|known| !known.is_empty() && known != "?");
+    let place = match (app, codex_host) {
         (Some(app), _) => app.to_string(),
         (None, detect::CodexHost::Editor) => "vscode".to_string(),
-        (None, detect::CodexHost::Daemon) => {
-            let stored = before
-                .as_ref()
-                .map(|session| session.place.clone())
-                .filter(|known| !known.is_empty() && known != "?");
-            match stored {
-                Some(known) if !boundary => known,
-                stored => {
-                    detect::codex_place(&cwd, stored.as_deref()).unwrap_or_else(|| "?".to_string())
-                }
+        (None, detect::CodexHost::Daemon) => match stored_place {
+            Some(known) if !boundary => known,
+            stored => {
+                detect::codex_place(&cwd, stored.as_deref()).unwrap_or_else(|| "?".to_string())
             }
-        }
-        (None, detect::CodexHost::Agent) => detect::place(),
+        },
+        // A subagent of agy keeps the place its session already has: the session is
+        // where its root conversation runs.
+        (None, detect::CodexHost::Agent) => match stored_place {
+            Some(known) if agy_child => known,
+            _ => detect::place(),
+        },
     };
 
     // Название от агента ищем до блокировки: опрос zellij небыстрый. События инструментов
@@ -753,10 +844,10 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     };
 
     // Процесс агента запоминается, чтобы потом, если сессия замолчит, проверить, жив ли он.
-    let process = if agent == "claude" {
-        procs::claude_process(&sid)
-    } else {
-        None
+    let process = match agent.as_str() {
+        "claude" => procs::claude_process(&sid),
+        antigravity::AGENT => procs::agy_process(),
+        _ => None,
     };
     // Конец хода Claude Code: не ждёт ли он своих фоновых агентов.
     let waiting_agents = if agent == "claude" && action == Action::Stop {
@@ -786,7 +877,10 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
 
     let lock = store.lock();
     let old = store::read_session(&file);
-    let outcome = step(old.as_ref(), payload, action, &ctx);
+    let mut outcome = step(old.as_ref(), payload, action, &ctx);
+    if let Some(agy) = &agy_event {
+        antigravity::note_agents(&mut outcome.state, agy, ctx.now);
+    }
     store::write_session(&file, &outcome.state)?;
     if let Some(event) = &outcome.event {
         store.append_event(event)?;
@@ -969,8 +1063,183 @@ mod tests {
         }
     }
 
+    #[test]
+    fn agy_event_without_its_process_drops_the_recorded_one() {
+        let gone = Some(crate::model::AgentProcess { pid: 5, start: 7 });
+        let session = |agent: &str| Session {
+            agent: agent.to_string(),
+            status: Status::Working,
+            process: gone,
+            ..Session::default()
+        };
+        let agy = Context {
+            agent: antigravity::AGENT.to_string(),
+            ..ctx(100)
+        };
+        let tool = |old: &Session, ctx: &Context| {
+            step(Some(old), &Map::new(), Action::Tool, ctx)
+                .state
+                .process
+        };
+        assert_eq!(tool(&session(antigravity::AGENT), &agy), None);
+        let claude = Context {
+            agent: "claude".to_string(),
+            ..ctx(100)
+        };
+        assert_eq!(tool(&session("claude"), &claude), gone);
+    }
+
     fn newton() -> Value {
         json!({"tool_name": "exec_command", "agent_id": "child-1", "agent_type": "default"})
+    }
+
+    #[test]
+    fn a_question_on_the_screen_is_news_once_per_question() {
+        let ctx = Context {
+            agent: antigravity::AGENT.to_string(),
+            sid: "s".to_string(),
+            place: "zellij:main#7".to_string(),
+            now: 200,
+            ..Context::default()
+        };
+        let working = Session {
+            status: Status::Working,
+            awaiting: Some(110),
+            held: 1,
+            ..Session::default()
+        };
+        let ask_about = |old: &Session, question: &str, key: &str| {
+            let mut payload = Map::new();
+            payload.insert("question".to_string(), question.into());
+            payload.insert("key".to_string(), key.into());
+            step(Some(old), &payload, Action::Asked, &ctx)
+        };
+        let ask = |old: &Session, question: &str| ask_about(old, question, question);
+        let asked = ask(&working, "Create this file?");
+        assert_eq!(asked.state.status, Status::Waiting);
+        assert!(asked.note.is_some());
+        assert_eq!(asked.state.rev, working.rev + 1);
+        let again = ask(&asked.state, "Create this file?");
+        assert!(again.note.is_none());
+        // The same question still open keeps its number; another one gets the next.
+        assert_eq!(again.state.question_no, asked.state.question_no);
+        assert_eq!(asked.state.question_no, working.question_no + 1);
+        let other = ask(&again.state, "Overwrite the file?");
+        assert!(
+            other
+                .note
+                .is_some_and(|note| note.text.contains("Overwrite the file?"))
+        );
+        // The same words about another file: news again, and the key follows.
+        let same_words = ask_about(&other.state, "Overwrite the file?", "another file");
+        assert!(same_words.note.is_some());
+        assert_eq!(same_words.state.question_key, "another file");
+        let answered = step(Some(&same_words.state), &Map::new(), Action::Answered, &ctx);
+        assert_eq!(
+            (
+                answered.state.status,
+                answered.state.awaiting,
+                answered.state.held,
+                answered.state.asks.is_empty(),
+                answered.state.question_key.is_empty()
+            ),
+            (Status::Working, Some(110), 1, true, true)
+        );
+        // Asked again after it was answered: the same words and key, a new number.
+        let anew = ask_about(&answered.state, "Overwrite the file?", "another file");
+        assert!(anew.note.is_some());
+        assert_eq!(anew.state.question_key, same_words.state.question_key);
+        assert_eq!(anew.state.question_no, same_words.state.question_no + 1);
+    }
+
+    #[test]
+    fn a_look_that_missed_the_question_counts_while_it_stays_open() {
+        let ctx = Context {
+            agent: antigravity::AGENT.to_string(),
+            sid: "s".to_string(),
+            place: "zellij:main#7".to_string(),
+            now: 300,
+            ..Context::default()
+        };
+        let mut payload = Map::new();
+        payload.insert("question".to_string(), "Run the tests?".into());
+        payload.insert("key".to_string(), "k1".into());
+        let working = Session {
+            status: Status::Working,
+            ..Session::default()
+        };
+        let mut missed = step(Some(&working), &payload, Action::Asked, &ctx).state;
+        missed.unseen = Some(290);
+        // A tool of a child agent leaves the session's own question open: the look that
+        // missed it still counts.
+        let child = step(
+            Some(&missed),
+            &json!({"agent_id": "child-1"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            Action::Tool,
+            &ctx,
+        );
+        assert_eq!(
+            (child.state.status, child.state.unseen),
+            (Status::Waiting, Some(290))
+        );
+        // A look that saw the question, and the session's own tool, start anew.
+        let seen = step(Some(&child.state), &payload, Action::Asked, &ctx);
+        assert_eq!(seen.state.unseen, None);
+        let own = step(Some(&child.state), &Map::new(), Action::Tool, &ctx);
+        assert_eq!((own.state.unseen, own.state.asks.is_empty()), (None, true));
+    }
+
+    #[test]
+    fn the_turn_of_a_request_is_kept_while_it_is_open() {
+        let started = apply(
+            None,
+            "UserPromptSubmit",
+            json!({"prompt": "x"}),
+            &codex(1000),
+        );
+        let ask = |turn: &str| json!({"tool_name": "exec_command", "agent_id": "child-1", "agent_type": "default", "turn_id": turn});
+        let asked = apply(
+            Some(&started.state),
+            "PermissionRequest",
+            ask("turn-a"),
+            &codex(1100),
+        );
+        assert_eq!(
+            asked.state.ask_turns.get("child-1").map(String::as_str),
+            Some("turn-a")
+        );
+        // The same thread asks again in its next turn: the request is of that turn now.
+        let again = apply(
+            Some(&asked.state),
+            "PermissionRequest",
+            ask("turn-b"),
+            &codex(1200),
+        );
+        assert_eq!(
+            again.state.ask_turns.get("child-1").map(String::as_str),
+            Some("turn-b")
+        );
+        // A request without a turn keeps none, and a closed request takes its turn along.
+        let bare = json!({"tool_name": "exec_command", "agent_id": "child-1"});
+        let unknown = apply(
+            Some(&again.state),
+            "PermissionRequest",
+            bare.clone(),
+            &codex(1300),
+        );
+        assert!(unknown.state.ask_turns.is_empty());
+        let asked = apply(
+            Some(&unknown.state),
+            "PermissionRequest",
+            ask("turn-c"),
+            &codex(1400),
+        );
+        let answered = apply(Some(&asked.state), "PostToolUse", bare, &codex(1410));
+        assert!(answered.state.asks.is_empty());
+        assert!(answered.state.ask_turns.is_empty());
     }
 
     #[test]
