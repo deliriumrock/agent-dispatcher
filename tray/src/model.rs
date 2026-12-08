@@ -31,9 +31,10 @@ pub enum Level {
 /// Что делает пункт меню.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Ответить ждущему агенту «да»: Enter в его панели. `question` is the key of the
-    /// question the menu showed (`Session::question_key`): a click that comes after the
-    /// menu was rebuilt for another question still answers only the one it showed.
+    /// Answer “yes” to a waiting agent: Enter in its pane. `question` is the question the
+    /// menu showed (`Session::shown_question`: its number and key): a click that comes
+    /// after the menu was rebuilt for another question, or for the same one asked anew,
+    /// still answers only the one it showed.
     Approve { key: String, question: String },
     /// Перевести фокус zellij в панель сессии.
     Focus(String),
@@ -230,7 +231,7 @@ fn entry(row: &Row, now: i64) -> Entry {
     let mut actions = Vec::new();
     if s.status == Status::Waiting && !s.ended {
         let label = tr!("Answer “yes”", "Ответить «да»", "Відповісти «так»");
-        let question = s.question_key.clone();
+        let question = s.shown_question();
         actions.push((
             label,
             Action::Approve {
@@ -416,6 +417,7 @@ mod tests {
     fn a_yes_carries_the_question_the_menu_showed() {
         let mut waiting = row("s1", Status::Waiting, "zellij:dev#1", "x");
         waiting.session.question_key = "0f1e2d3c4b5a6978".to_string();
+        waiting.session.question_no = 4;
         let tray = Tray::from_rows(&[waiting], NOW);
         let approve = tray.sections[0].entries[0]
             .actions
@@ -424,7 +426,7 @@ mod tests {
                 Action::Approve { question, .. } => Some(question.clone()),
                 _ => None,
             });
-        assert_eq!(approve.as_deref(), Some("0f1e2d3c4b5a6978"));
+        assert_eq!(approve.as_deref(), Some("4#0f1e2d3c4b5a6978"));
     }
 
     #[test]
@@ -436,7 +438,7 @@ mod tests {
             },
             Action::Approve {
                 key: "agy-c1".to_string(),
-                question: "0f1e2d3c4b5a6978".to_string(),
+                question: "4#0f1e2d3c4b5a6978".to_string(),
             },
             Action::Focus("codex-x:y".to_string()),
             Action::Remove("gemini-1".to_string()),

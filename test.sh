@@ -884,6 +884,17 @@ EOF
   asks "Run the tests?"
   sweep yes "$AGW"
   check "agy: вопрос виден раньше сверки — disp yes отвечает по экрану" "2" "$(enters)"
+  # The same question asked again is another request: it gets the next number, so a
+  # "yes" chosen for the first one does not answer it.
+  sweep
+  first=$(field "agy-$AGW" '"\(.question_no)/\(.question_key)"')
+  calm
+  DISP_NOW=31282 sweep
+  DISP_NOW=31283 sweep
+  asks "Run the tests?"
+  sweep
+  check "agy: тот же вопрос снова — тот же ключ, следующий номер" "$((${first%%/*} + 1))/${first#*/}" \
+    "$(field "agy-$AGW" '"\(.question_no)/\(.question_key)"')"
   # A question is told by its whole block, the file and its preview too: the same words
   # about another file are another question. Enter goes only with the first answer
   # selected, the one a "yes" means.

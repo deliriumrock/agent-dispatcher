@@ -339,9 +339,10 @@ pub fn step(
             let detail = clip(&oneline(&text_of(payload, &["question"])), 80);
             let key = text_of(payload, &["key"]);
             // Another question in place of the one shown is news as well, even in the
-            // same words: about another file, say.
+            // same words: about another file, say. Each gets a number of its own.
             if before != Status::Waiting || s.detail != detail || s.question_key != key {
                 note_text = Some(waiting_note(&label, who, &detail, place));
+                s.question_no = s.question_no.wrapping_add(1);
             }
             s.asks.insert(String::new(), detail.clone());
             s.status = Status::Waiting;
@@ -1106,6 +1107,9 @@ mod tests {
         assert_eq!(asked.state.rev, working.rev + 1);
         let again = ask(&asked.state, "Create this file?");
         assert!(again.note.is_none());
+        // The same question still open keeps its number; another one gets the next.
+        assert_eq!(again.state.question_no, asked.state.question_no);
+        assert_eq!(asked.state.question_no, working.question_no + 1);
         let other = ask(&again.state, "Overwrite the file?");
         assert!(
             other
@@ -1127,6 +1131,11 @@ mod tests {
             ),
             (Status::Working, Some(110), 1, true, true)
         );
+        // Asked again after it was answered: the same words and key, a new number.
+        let anew = ask_about(&answered.state, "Overwrite the file?", "another file");
+        assert!(anew.note.is_some());
+        assert_eq!(anew.state.question_key, same_words.state.question_key);
+        assert_eq!(anew.state.question_no, same_words.state.question_no + 1);
     }
 
     #[test]

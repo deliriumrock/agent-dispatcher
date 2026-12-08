@@ -202,8 +202,8 @@ pub fn focus(session: &Session) -> Result<String, String> {
 ///
 /// agy tells nothing of its questions, so for it the pane itself must show one now
 /// (`crate::agents::agy_question`), whatever the record says, and it must be the
-/// question that was shown to you: `shown` is `Session::question_key` of the row you
-/// answered, as the list showed it, and empty when it showed no question.
+/// question that was shown to you: `shown` is `Session::shown_question` of the row
+/// you answered, as the list showed it, and empty when it showed no question.
 pub fn approve(session: &Session, shown: &str) -> Result<String, String> {
     let agy = session.agent == crate::antigravity::AGENT;
     if !agy && (session.status != Status::Waiting || session.ended) {

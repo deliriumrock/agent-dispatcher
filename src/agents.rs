@@ -490,13 +490,13 @@ fn look(
 
 /// Checks, right before Enter goes to the pane of an agy session, that Enter answers
 /// the question you were shown. `session` is the record just read again, `shown` the
-/// key of the question its row showed (`Session::question_key`; empty when it showed
-/// none).
+/// question its row showed (`Session::shown_question`: its number and key; empty when
+/// it showed none).
 ///
 /// - The session is at work: a menu on the pane of a session that is idle or done is
 ///   one you opened, not a question of the agent.
-/// - The record still shows the question its row showed: another process may have seen
-///   another question since.
+/// - The record still shows the question its row showed, by number too: another
+///   process may have seen another question since, or the same one asked anew.
 /// - The pane shows this session ([`in_front`]) and a question of it now. The record
 ///   alone is not enough: since the last sweep the question may have been answered, and
 ///   Enter would send whatever is typed in the prompt, or replaced by another one; a
@@ -515,7 +515,7 @@ pub fn agy_question(session: &Session, shown: &str) -> Result<antigravity::Choic
             "сесія agy не працює: меню в її панелі — не її питання"
         ));
     }
-    if session.question_key != shown {
+    if session.shown_question() != shown {
         let detail = &session.detail;
         return Err(tr!(
             "the question has changed since it was shown: {detail}",
@@ -546,7 +546,7 @@ pub fn agy_question(session: &Session, shown: &str) -> Result<antigravity::Choic
         ));
     };
     let detail = choice.detail();
-    if !shown.is_empty() && choice.key != shown {
+    if !session.question_key.is_empty() && choice.key != session.question_key {
         return Err(tr!(
             "the question has changed: {detail}",
             "вопрос сменился: {detail}",
@@ -1386,11 +1386,16 @@ mod tests {
             place: "zellij:main#7".to_string(),
             detail: "Allow creation of this file?".to_string(),
             question_key: "review".to_string(),
+            question_no: 3,
             ..agy_session("shown", None)
         };
+        assert_eq!(waiting.shown_question(), "3#review");
         // Another process saw another question after the row was drawn.
-        let changed = agy_question(&waiting, "release");
+        let changed = agy_question(&waiting, "3#release");
         assert!(changed.is_err_and(|text| text.contains("Allow creation of this file?")));
+        // The same question was answered and asked anew since: another request.
+        let anew = agy_question(&waiting, "2#review");
+        assert!(anew.is_err_and(|text| text.contains("Allow creation of this file?")));
         // The row showed no question, the record has one by now.
         let unseen = agy_question(&waiting, "");
         assert!(unseen.is_err_and(|text| text.contains("Allow creation of this file?")));

@@ -452,7 +452,7 @@ pub fn yes(args: &[String]) -> u8 {
         return 1;
     };
     // No list showed a question here: the one the record shows is meant.
-    match panes::approve(&session, &session.question_key) {
+    match panes::approve(&session, &session.shown_question()) {
         Ok(text) => {
             emit(&format!("{text}\n"));
             0

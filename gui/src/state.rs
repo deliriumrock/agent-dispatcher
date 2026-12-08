@@ -374,7 +374,7 @@ impl State {
         // sweep elsewhere found meanwhile.
         let shown = self
             .selected_row()
-            .map(|row| row.session.question_key.clone())
+            .map(|row| row.session.shown_question())
             .unwrap_or_default();
         let Some((_board, lock, row)) = self.fresh() else {
             return;

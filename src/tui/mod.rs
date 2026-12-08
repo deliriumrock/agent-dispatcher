@@ -245,7 +245,7 @@ fn execute(command: Command, app: &mut App, paths: &Paths) {
             // a sweep elsewhere found meanwhile.
             let shown = app
                 .selected_row()
-                .map(|row| row.session.question_key.clone())
+                .map(|row| row.session.shown_question())
                 .unwrap_or_default();
             // Нажатие уходит в панель агента: решаем по только что перечитанной записи.
             let Some((_board, _lock, row)) = fresh(app) else {
