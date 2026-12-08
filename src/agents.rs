@@ -383,9 +383,10 @@ fn in_front_by(
 ///   Nor is a session that its pane does not show now ([`in_front`]).
 ///
 /// The change is made only under the lock, and only to the record the pane was read
-/// for: still open and not accepted, with the same revision (`Session::rev`). A hook
-/// that came in meanwhile knows better than the screen. When the lock is busy, the next
-/// sweep looks again.
+/// for: still open and not accepted, with the same revision (`Session::rev`), and still
+/// the only session the pane may show, by the records as they are under the lock. A
+/// hook that came in meanwhile knows better than the screen. When the lock is busy, the
+/// next sweep looks again.
 fn agy_asks(
     store: &Store,
     settings: &Settings,
@@ -443,6 +444,11 @@ fn look(
         || old.question_key != seen.question_key
         || old.unseen != seen.unseen
     {
+        return;
+    }
+    // Another conversation may have come to the pane while it was read: the screen may
+    // be its own. The records are read again under the lock, as hooks write them.
+    if !in_front(&old, &store.all()) {
         return;
     }
     let action = match change {
@@ -566,7 +572,9 @@ pub fn agy_question(session: &Session, shown: &str) -> Result<antigravity::Choic
 /// session is not enough: under the lock everything the decision rested on is checked
 /// again (`still`, on fresh files), and the session must be untouched since the sweep
 /// saw it: the same revision (`Session::rev`), still open and not accepted. A session
-/// you removed from the list meanwhile (`disp ok`) stays removed.
+/// you removed from the list meanwhile (`disp ok`) stays removed. Without the lock
+/// nothing is written, and the next sweep tries again: what is checked is only worth
+/// anything while no one else may write.
 fn finish(
     store: &Store,
     settings: &Settings,
@@ -575,7 +583,9 @@ fn finish(
     now: i64,
     still: impl Fn(&Session) -> bool,
 ) -> bool {
-    let lock = store.lock();
+    let Some(lock) = store.try_lock() else {
+        return false;
+    };
     let Some(old) = store::read_session(file) else {
         return false;
     };
@@ -1299,6 +1309,46 @@ mod tests {
         assert_eq!(second.detail, first.detail);
         assert_ne!(second.question_key, first.question_key);
         assert_eq!(second.rev, first.rev + 1);
+    }
+
+    #[test]
+    fn a_pane_taken_by_another_conversation_while_read_is_left_alone() {
+        let scratch = Scratch::new("agyrival");
+        let (store, settings, file) = asking_session(&scratch);
+        let seen = store::read_session(&file).unwrap_or_default();
+        // While the pane was read, another conversation started in it.
+        let newcomer = Session {
+            status: Status::Working,
+            place: seen.place.clone(),
+            ..agy_session("newcomer", None)
+        };
+        let other = store.session_file(antigravity::AGENT, "newcomer");
+        assert!(store::write_session(&other, &newcomer).is_ok());
+        look(
+            &store,
+            &settings,
+            &file,
+            &seen,
+            asked("Delete the cache?"),
+            100,
+        );
+        let kept = store::read_session(&file).unwrap_or_default();
+        assert_eq!((kept.status, kept.rev), (Status::Working, seen.rev));
+    }
+
+    #[test]
+    fn a_held_turn_is_not_ended_without_the_lock() {
+        let scratch = Scratch::new("agynolock");
+        let (store, settings, file) = asking_session(&scratch);
+        let seen = store::read_session(&file).unwrap_or_default();
+        let held = store.lock();
+        assert!(!finish(&store, &settings, &file, &seen, 10_000, |_| true));
+        assert_eq!(
+            store::read_session(&file).map(|session| session.status),
+            Some(Status::Working)
+        );
+        drop(held);
+        assert!(finish(&store, &settings, &file, &seen, 10_000, |_| true));
     }
 
     #[test]

@@ -332,9 +332,12 @@ pub struct Choice {
     pub selected: usize,
     /// What tells this question from another with the same words: a digest of the block
     /// the question stands in, from the heading above the nearest horizontal rule down to
-    /// the last answer, so the file it asks about and its preview too. The words are
-    /// joined anew and the mark of the selected answer is left out, so a pane drawn
-    /// narrower or a cursor moved to another answer leave it as it is.
+    /// the last answer and the lines it wraps onto, so the file it asks about and its
+    /// preview too. Lines are taken as drawn, spaces inside them included: they can
+    /// matter, as the indent of a line in a diff or two spaces in a file name do. The
+    /// mark of the selected answer is left out, so a cursor moved to another answer
+    /// leaves the key as it is. A pane drawn anew at another width gives another key:
+    /// the question is taken anew, and a "yes" to it as shown before is refused.
     pub key: String,
 }
 
@@ -417,7 +420,8 @@ pub fn choice(screen: &str) -> Option<Choice> {
     let mut selected = usize::from(tail.selected);
     let mut chosen = if tail.selected { tail.number } else { 0 };
     let mut expected = tail.number;
-    let mut wrapped = 0;
+    // Lines an answer above the last wraps onto.
+    let mut between = 0;
     let mut first = last;
     while expected > 1 {
         first = first.checked_sub(1)?;
@@ -429,12 +433,12 @@ pub fn choice(screen: &str) -> Option<Choice> {
                     chosen = above.number;
                 }
                 expected = above.number;
-                wrapped = 0;
+                between = 0;
                 answers.push(above.text.to_string());
             }
             Some(_) => return None,
-            None if line.text.is_empty() || wrapped == ANSWER_LINES => return None,
-            None => wrapped += 1,
+            None if line.text.is_empty() || between == ANSWER_LINES => return None,
+            None => between += 1,
         }
     }
     if selected != 1 {
@@ -446,7 +450,8 @@ pub fn choice(screen: &str) -> Option<Choice> {
         .rev()
         .find(|line| !line.text.is_empty())
         .map_or_else(String::new, |line| line.text.to_string());
-    let key = block_key(&lines[..=last + wrapped], first);
+    // The block ends with the last answer and the lines it wraps onto.
+    let key = block_key(&lines[..last + 1 + wrapped], first);
     Some(Choice {
         question,
         answers,
@@ -457,31 +462,30 @@ pub fn choice(screen: &str) -> Option<Choice> {
 
 /// The digest of the question block that ends `lines` and whose first answer is at
 /// `first` (see `Choice::key`): from the line above the nearest horizontal rule above
-/// the answers, or from the top of the screen without one. Rules are left out, since
-/// their length follows the width of the pane, and so are the marks of the selected
-/// answer.
+/// the answers, or from the top of the screen without one. Every line is taken as drawn,
+/// its indent and the spaces inside it included. Left out are blank lines and rules,
+/// which only lay the block out, and on an answer line the mark of the selected answer
+/// with the indent it shifts.
 fn block_key(lines: &[Line], first: usize) -> String {
     let rule = lines[..first].iter().rposition(|line| is_rule(line.text));
     let start = rule.map_or(0, |at| at.saturating_sub(1));
-    let words: Vec<&str> = lines[start..]
+    let drawn: Vec<String> = lines[start..]
         .iter()
-        .filter(|line| !is_rule(line.text))
-        .flat_map(|line| match answer(line) {
+        .filter(|line| !line.text.is_empty() && !is_rule(line.text))
+        .map(|line| match answer(line) {
             Some(answer) => {
                 let at = line.text.len() - answer.text.len();
                 let number = line.text[..at]
                     .trim_start_matches(|ch: char| CURSORS.contains(&ch))
-                    .trim_start();
-                number
-                    .split_whitespace()
-                    .chain(answer.text.split_whitespace())
+                    .trim();
+                format!("{number} {}", answer.text)
             }
-            None => line.text.split_whitespace().chain("".split_whitespace()),
+            None => format!("{}{}", " ".repeat(line.indent), line.text),
         })
         .collect();
     // FNV-1a: the same in every build, unlike the hasher of the standard library.
-    let digest = words
-        .join(" ")
+    let digest = drawn
+        .join("\n")
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -653,18 +657,39 @@ esc to cancel                             Orchestrator · Gemini 4 Carbon · hig
         );
         // Other answers make another request too.
         assert_ne!(key(&ASKS.replace("deny creation", "deny it")), asks);
-        // The cursor moved to another answer, the pane drawn narrower, the conversation
+        // The cursor moved to another answer, a rule drawn shorter, the conversation
         // above the heading: the same request.
         let moved = ASKS
             .replace("> 1. Yes, allow creation", "  1. Yes, allow creation")
             .replace("  2. No, deny creation", "> 2. No, deny creation");
         assert_eq!(choice(&moved).map(|choice| choice.selected), Some(2));
         assert_eq!(key(&moved), asks);
-        let narrow = ASKS.replace(&"─".repeat(51), &"─".repeat(20)).replace(
-            "  … 124 more lines (f for full diff)",
-            "  … 124 more lines (f\n  for full diff)",
+        assert_eq!(key(&ASKS.replace(&"─".repeat(51), &"─".repeat(20))), asks);
+        // Spaces inside a line can change what is done: the indent of a line in a diff,
+        // two spaces in a file name.
+        assert_ne!(
+            key(&ASKS.replace("    1  +  # Review", "    1  +      # Review")),
+            asks
         );
-        assert_eq!(key(&narrow), asks);
+        assert_ne!(
+            key(&ASKS.replace("_docs/review.md", "_docs/review  .md")),
+            asks
+        );
+        // A preview wrapped anew may say something else: another request.
+        assert_ne!(
+            key(&ASKS.replace(
+                "  … 124 more lines (f for full diff)",
+                "  … 124 more lines (f\n  for full diff)"
+            )),
+            asks
+        );
+        // Every line the last answer wraps onto counts.
+        let wrapping = |rest: &str| {
+            key(&format!(
+                "Run `make release`?\n❯ 1. Yes\n  2. No, and tell\n     agy what to do\n     {rest}\n  esc to cancel\n"
+            ))
+        };
+        assert_ne!(wrapping("differently"), wrapping("otherwise"));
         assert_eq!(key(&format!("Earlier reply\n\n{ASKS}")), asks);
     }
 

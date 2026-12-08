@@ -887,9 +887,9 @@ EOF
   # A question is told by its whole block, the file and its preview too: the same words
   # about another file are another question. Enter goes only with the first answer
   # selected, the one a "yes" means.
-  file_asks() { # file_asks <file> [<mark of answer 1> <mark of answer 2>]
-    printf 'Create file\n──────────────────────\n%s\n    1  +  # Notes\n\nAllow creation of this file?\n%s 1. Yes, allow creation\n%s 2. No, deny creation\n\n  ↑/↓ Navigate\nesc to cancel\n' \
-      "$1" "${2:->}" "${3:- }" >"$ZQ/screen"
+  file_asks() { # file_asks <file> [<mark of answer 1> <mark of answer 2> [<preview line>]]
+    printf 'Create file\n──────────────────────\n%s\n%s\n\nAllow creation of this file?\n%s 1. Yes, allow creation\n%s 2. No, deny creation\n\n  ↑/↓ Navigate\nesc to cancel\n' \
+      "$1" "${4:-    1  +  # Notes}" "${2:->}" "${3:- }" >"$ZQ/screen"
   }
   file_asks docs/review.md
   sweep
@@ -909,6 +909,10 @@ EOF
   file_asks config/release.toml
   sweep yes "$AGW"
   check "agy: показанный вопрос на экране — Enter" "3" "$(enters)"
+  # Spaces inside a line can change what is done, as the indent of a line in a diff does.
+  file_asks config/release.toml ">" " " "    1  +      # Notes"
+  sweep yes "$AGW"
+  check "agy: отступ строки в превью сменился — disp yes не отвечает до сверки" "3" "$(enters)"
   calm
   DISP_NOW=31286 sweep
   DISP_NOW=31287 sweep

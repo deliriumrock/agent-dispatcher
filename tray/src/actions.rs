@@ -11,9 +11,8 @@ use disp::{cli, panes, tr};
 use crate::model::Action;
 
 /// Выполняет действие над сессией из файла `path`. `Ok` — что сделано, `Err` — почему
-/// сделать нельзя; обе строки для человека. `shown` is the key of the question the menu
-/// showed for the session (`Entry::question`).
-pub fn on_session(action: &Action, path: &Path, shown: &str) -> Result<String, String> {
+/// сделать нельзя; обе строки для человека.
+pub fn on_session(action: &Action, path: &Path) -> Result<String, String> {
     let board = Board::load();
     let Some((lock, mut row)) = board.fresh(path) else {
         return Err(gone());
@@ -21,7 +20,7 @@ pub fn on_session(action: &Action, path: &Path, shown: &str) -> Result<String, S
     match action {
         // Enter уходит в панель агента: решение принимается по только что перечитанной
         // записи и под блокировкой, как в `disp yes`.
-        Action::Approve(_) => panes::approve(&row.session, shown),
+        Action::Approve { question, .. } => panes::approve(&row.session, question),
         Action::Focus(_) => {
             drop(lock);
             panes::focus(&row.session)
