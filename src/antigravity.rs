@@ -18,8 +18,9 @@
 //!   hold when the session stays silent (`crate::agents`).
 //!
 //! agy reports neither a permission request nor the end of the session, and an Esc in
-//! the middle of a turn sends no `Stop`. A permission prompt therefore shows as work.
-//! The hook records the `agy` process instead, and the sweep closes the session once
+//! the middle of a turn sends no `Stop`. The sweep reads the pane of a working session
+//! instead: a question with numbered answers at its bottom ([`choice`]) means agy waits
+//! for you. The hook records the `agy` process, and the sweep closes the session once
 //! that process is gone.
 //!
 //! A hook may not fail or print anything on `PreToolUse`: agy reads a failure or `{}` as
@@ -318,10 +319,440 @@ fn number(raw: &Map<String, Value>, key: &str) -> i64 {
     raw.get(key).and_then(Value::as_i64).unwrap_or(0)
 }
 
+/// A question with numbered answers that a program shows at the bottom of its pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// The line above the answers, such as "Allow creation of this file?"; empty if the
+    /// answers start the screen.
+    pub question: String,
+    /// The first line of every answer, without its number: "Yes, allow creation". Two
+    /// or more.
+    pub answers: Vec<String>,
+    /// The number of the selected answer, the one Enter gives.
+    pub selected: usize,
+    /// What tells this question from another with the same words: a digest of the block
+    /// the question stands in, from the heading above the nearest horizontal rule down to
+    /// the last answer and the lines it wraps onto, so the file it asks about and its
+    /// preview too. Lines are taken as drawn, spaces inside them included: they can
+    /// matter, as the indent of a line in a diff or two spaces in a file name do. The
+    /// mark of the selected answer is left out, so a cursor moved to another answer
+    /// leaves the key as it is. A pane drawn anew at another width gives another key:
+    /// the question is taken anew, and a "yes" to it as shown before is refused.
+    pub key: String,
+}
+
+impl Choice {
+    /// What a session shows while it waits on this question: the question, or its
+    /// answers when there is no question line, on one line of at most 80 characters.
+    /// Only the agent's own words go into it, so processes that speak different
+    /// languages (`DISP_LANG`) agree on it.
+    pub fn detail(&self) -> String {
+        let text = if self.question.is_empty() {
+            self.answers.join(" / ")
+        } else {
+            self.question.clone()
+        };
+        clip(&oneline(&text), 80)
+    }
+}
+
+/// Marks that terminal programs draw before the selected answer of a menu.
+const CURSORS: [char; 7] = ['>', '❯', '›', '▶', '▸', '→', '➜'];
+/// Borders a program may draw at the sides of a menu.
+const BORDERS: [char; 3] = ['│', '┃', '║'];
+/// Characters a horizontal rule is drawn with, as around the prompt box of agy.
+const RULES: [char; 3] = ['─', '━', '═'];
+/// How many lines with text may follow the last answer: hints on the keys, a status
+/// line, the bottom of a box. Blank lines between them do not count.
+const AFTER_ANSWERS: usize = 4;
+/// How many more lines a long answer may wrap onto.
+const ANSWER_LINES: usize = 3;
+
+/// A line of a pane without the borders at its sides: its text and how far that text is
+/// indented.
+struct Line<'a> {
+    text: &'a str,
+    indent: usize,
+}
+
+/// An answer line of a menu: `1. Yes`, `> 2) No`.
+struct Answer<'a> {
+    number: usize,
+    selected: bool,
+    /// The column of its number: a line indented further is the answer wrapped.
+    column: usize,
+    text: &'a str,
+}
+
+/// Finds a question with numbered answers at the bottom of `screen`, the text of a pane.
+///
+/// The answers are numbered from 1 with no gap, there are two or more of them, and
+/// exactly one is marked as selected (`> 1. Yes`). An answer may wrap onto lines
+/// indented past its number. Below the last one only a few lines of hints may follow,
+/// and no part of the prompt box, which agy hides while it asks. A numbered list in a
+/// reply has no selected item, and your own request is echoed as `> 1. …` above the
+/// prompt box, so neither is taken for a question.
+pub fn choice(screen: &str) -> Option<Choice> {
+    let lines: Vec<Line> = screen.lines().map(unboxed).collect();
+    let end = lines.iter().rposition(|line| !line.text.is_empty())? + 1;
+    let lines = &lines[..end];
+    let last = lines.iter().rposition(|line| answer(line).is_some())?;
+    let tail = answer(&lines[last])?;
+    if tail.number < 2 {
+        return None;
+    }
+    let wrapped = lines[last + 1..]
+        .iter()
+        .take_while(|line| !line.text.is_empty() && line.indent > tail.column)
+        .count();
+    let footer: Vec<&str> = lines[last + 1 + wrapped..]
+        .iter()
+        .map(|line| line.text)
+        .filter(|text| !text.is_empty())
+        .collect();
+    if wrapped > ANSWER_LINES
+        || footer.len() > AFTER_ANSWERS
+        || footer.iter().any(|text| prompt_box(text))
+    {
+        return None;
+    }
+    let mut answers = vec![tail.text.to_string()];
+    let mut selected = usize::from(tail.selected);
+    let mut chosen = if tail.selected { tail.number } else { 0 };
+    let mut expected = tail.number;
+    // Lines an answer above the last wraps onto.
+    let mut between = 0;
+    let mut first = last;
+    while expected > 1 {
+        first = first.checked_sub(1)?;
+        let line = &lines[first];
+        match answer(line) {
+            Some(above) if above.number + 1 == expected => {
+                selected += usize::from(above.selected);
+                if above.selected {
+                    chosen = above.number;
+                }
+                expected = above.number;
+                between = 0;
+                answers.push(above.text.to_string());
+            }
+            Some(_) => return None,
+            None if line.text.is_empty() || between == ANSWER_LINES => return None,
+            None => between += 1,
+        }
+    }
+    if selected != 1 {
+        return None;
+    }
+    answers.reverse();
+    let question = lines[..first]
+        .iter()
+        .rev()
+        .find(|line| !line.text.is_empty())
+        .map_or_else(String::new, |line| line.text.to_string());
+    // The block ends with the last answer and the lines it wraps onto.
+    let key = block_key(&lines[..last + 1 + wrapped], first);
+    Some(Choice {
+        question,
+        answers,
+        selected: chosen,
+        key,
+    })
+}
+
+/// The digest of the question block that ends `lines` and whose first answer is at
+/// `first` (see `Choice::key`): from the line above the nearest horizontal rule above
+/// the answers, or from the top of the screen without one. Every line is taken as drawn,
+/// its indent and the spaces inside it included. Left out are blank lines and rules,
+/// which only lay the block out, and on an answer line the mark of the selected answer
+/// with the indent it shifts.
+fn block_key(lines: &[Line], first: usize) -> String {
+    let rule = lines[..first].iter().rposition(|line| is_rule(line.text));
+    let start = rule.map_or(0, |at| at.saturating_sub(1));
+    let drawn: Vec<String> = lines[start..]
+        .iter()
+        .filter(|line| !line.text.is_empty() && !is_rule(line.text))
+        .map(|line| match answer(line) {
+            Some(answer) => {
+                let at = line.text.len() - answer.text.len();
+                let number = line.text[..at]
+                    .trim_start_matches(|ch: char| CURSORS.contains(&ch))
+                    .trim();
+                format!("{number} {}", answer.text)
+            }
+            None => format!("{}{}", " ".repeat(line.indent), line.text),
+        })
+        .collect();
+    // FNV-1a: the same in every build, unlike the hasher of the standard library.
+    let digest = drawn
+        .join("\n")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{digest:016x}")
+}
+
+/// A horizontal rule: three or more rule characters and nothing else.
+fn is_rule(text: &str) -> bool {
+    text.chars().count() >= 3 && text.chars().all(|ch| RULES.contains(&ch))
+}
+
+/// A line of a pane without the borders of a box at its sides and without trailing
+/// spaces; the indent is counted after the left border.
+fn unboxed(raw: &str) -> Line<'_> {
+    let trimmed = raw
+        .trim_end()
+        .trim_end_matches(|ch: char| BORDERS.contains(&ch))
+        .trim_end();
+    let inner = trimmed
+        .trim_start()
+        .strip_prefix(|ch: char| BORDERS.contains(&ch))
+        .unwrap_or(trimmed);
+    let text = inner.trim_start();
+    Line {
+        text,
+        indent: inner.chars().count() - text.chars().count(),
+    }
+}
+
+/// A line of the prompt box: a horizontal rule, or the prompt mark alone.
+fn prompt_box(text: &str) -> bool {
+    let prompt = text.chars().count() == 1 && text.chars().all(|ch| CURSORS.contains(&ch));
+    is_rule(text) || prompt
+}
+
+/// The answer on `line`; `None` for any other line.
+fn answer<'a>(line: &Line<'a>) -> Option<Answer<'a>> {
+    let (selected, rest) = match line.text.chars().next() {
+        Some(mark) if CURSORS.contains(&mark) => (true, line.text[mark.len_utf8()..].trim_start()),
+        _ => (false, line.text),
+    };
+    let column = line.indent + line.text.chars().count() - rest.chars().count();
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 || digits > 2 {
+        return None;
+    }
+    let number: usize = rest[..digits].parse().ok()?;
+    let after = &rest[digits..];
+    let text = after
+        .strip_prefix('.')
+        .or_else(|| after.strip_prefix(')'))?;
+    let starts_with_space = text.starts_with(' ');
+    let text = text.trim();
+    (number > 0 && starts_with_space && !text.is_empty()).then_some(Answer {
+        number,
+        selected,
+        column,
+        text,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The bottom of the pane of agy asking whether it may create a file.
+    const ASKS: &str = "\
+Create file
+───────────────────────────────────────────────────
+/home/user/project/_docs/review.md
+    1  +  # Review
+  … 124 more lines (f for full diff)
+
+Allow creation of this file?
+> 1. Yes, allow creation
+  2. No, deny creation
+
+
+
+  ↑/↓ Navigate · f full diff
+
+
+esc to cancel                             Orchestrator · Gemini 4 Carbon · high
+
+
+";
+
+    #[test]
+    fn a_question_with_a_selected_answer_is_a_choice() {
+        assert_eq!(
+            choice_parts(choice(ASKS)),
+            Some((
+                "Allow creation of this file?".to_string(),
+                texts(&["Yes, allow creation", "No, deny creation"]),
+                1
+            ))
+        );
+        // The cursor may be on another answer, a long answer may wrap, and a box may
+        // frame the menu.
+        let wrapped = "\
+│ Run this command?                                  │
+│   1. Yes                                           │
+│ ❯ 2. Yes, and do not ask again for commands that   │
+│      start with `cargo test`                       │
+│   3) No, and tell agy what to do differently        │
+╰────────────────────────────────────────────────────╯
+";
+        assert_eq!(
+            choice_parts(choice(wrapped)),
+            Some((
+                "Run this command?".to_string(),
+                texts(&[
+                    "Yes",
+                    "Yes, and do not ask again for commands that",
+                    "No, and tell agy what to do differently",
+                ]),
+                2
+            ))
+        );
+        // The last answer wraps too, in a narrow pane, above the bottom of the box and
+        // two hints.
+        let narrow = "\
+╭──────────────────────╮
+│ Run `make release`?  │
+│ ❯ 1. Yes             │
+│   2. No, and tell    │
+│      agy what to do  │
+│      differently     │
+╰──────────────────────╯
+  ↑/↓ to navigate
+  esc to cancel
+";
+        assert_eq!(
+            choice(narrow).map(|choice| choice.answers),
+            Some(texts(&["Yes", "No, and tell"]))
+        );
+        // Without a question line the answers stand for it.
+        let bare = Choice {
+            question: String::new(),
+            answers: texts(&["Yes", "No"]),
+            selected: 1,
+            key: String::new(),
+        };
+        assert_eq!(bare.detail(), "Yes / No");
+    }
+
+    fn texts(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|line| (*line).to_string()).collect()
+    }
+
+    /// The question line, the answers and the number of the selected one.
+    fn choice_parts(choice: Option<Choice>) -> Option<(String, Vec<String>, usize)> {
+        choice.map(|choice| (choice.question, choice.answers, choice.selected))
+    }
+
+    #[test]
+    fn the_key_tells_requests_with_the_same_words_apart() {
+        let key = |screen: &str| choice(screen).map(|choice| choice.key);
+        let asks = key(ASKS);
+        assert!(asks.as_ref().is_some_and(|key| key.len() == 16));
+        // Another file under the same heading and question: another request.
+        let other = ASKS.replace("_docs/review.md", "config/release.toml");
+        assert_ne!(key(&other), asks);
+        assert_eq!(
+            choice(&other).map(|choice| choice.detail()),
+            choice(ASKS).map(|choice| choice.detail())
+        );
+        // Other answers make another request too.
+        assert_ne!(key(&ASKS.replace("deny creation", "deny it")), asks);
+        // The cursor moved to another answer, a rule drawn shorter, the conversation
+        // above the heading: the same request.
+        let moved = ASKS
+            .replace("> 1. Yes, allow creation", "  1. Yes, allow creation")
+            .replace("  2. No, deny creation", "> 2. No, deny creation");
+        assert_eq!(choice(&moved).map(|choice| choice.selected), Some(2));
+        assert_eq!(key(&moved), asks);
+        assert_eq!(key(&ASKS.replace(&"─".repeat(51), &"─".repeat(20))), asks);
+        // Spaces inside a line can change what is done: the indent of a line in a diff,
+        // two spaces in a file name.
+        assert_ne!(
+            key(&ASKS.replace("    1  +  # Review", "    1  +      # Review")),
+            asks
+        );
+        assert_ne!(
+            key(&ASKS.replace("_docs/review.md", "_docs/review  .md")),
+            asks
+        );
+        // A preview wrapped anew may say something else: another request.
+        assert_ne!(
+            key(&ASKS.replace(
+                "  … 124 more lines (f for full diff)",
+                "  … 124 more lines (f\n  for full diff)"
+            )),
+            asks
+        );
+        // Every line the last answer wraps onto counts.
+        let wrapping = |rest: &str| {
+            key(&format!(
+                "Run `make release`?\n❯ 1. Yes\n  2. No, and tell\n     agy what to do\n     {rest}\n  esc to cancel\n"
+            ))
+        };
+        assert_ne!(wrapping("differently"), wrapping("otherwise"));
+        assert_eq!(key(&format!("Earlier reply\n\n{ASKS}")), asks);
+    }
+
+    #[test]
+    fn the_language_of_the_question_does_not_matter() {
+        // Only the numbers and the mark of the selected answer are read, never the words.
+        let russian = "Разрешить создать этот файл?\n› 1. Да, создать\n  2. Нет, отказать\n";
+        let ukrainian = "Дозволити запуск команди?\n  1. Так\n▶ 2. Ні, і поясню чому\n";
+        let japanese = "このファイルを作成しますか？\n❯ 1. はい\n  2. いいえ\n  3. 常に許可\n";
+        assert_eq!(
+            [russian, ukrainian, japanese].map(|screen| choice_parts(choice(screen))),
+            [
+                Some((
+                    "Разрешить создать этот файл?".to_string(),
+                    texts(&["Да, создать", "Нет, отказать"]),
+                    1
+                )),
+                Some((
+                    "Дозволити запуск команди?".to_string(),
+                    texts(&["Так", "Ні, і поясню чому"]),
+                    2
+                )),
+                Some((
+                    "このファイルを作成しますか？".to_string(),
+                    texts(&["はい", "いいえ", "常に許可"]),
+                    1
+                )),
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_that_are_not_questions_are_left_alone() {
+        // A numbered list in a reply: nothing is selected.
+        let reply = "Found two issues:\n1. The cache leaks\n2. The lock is held too long\n";
+        assert_eq!(choice(reply), None);
+        // A question above the prompt line and the reply that followed it.
+        let answered = format!("{ASKS}\nCreated the file.\nWhat next?\n\n\n\n> \n");
+        assert_eq!(choice(&answered), None);
+        // One answer, a gap in the numbers, a menu that does not start at 1, two
+        // selected answers, a blank line inside the menu.
+        for menu in [
+            "Continue?\n> 1. Yes\n",
+            "Pick one\n> 1. A\n  3. C\n",
+            "Pick one\n> 2. B\n  3. C\n",
+            "Pick one\n> 1. A\n> 2. B\n",
+            "Pick one\n> 1. A\n\n  2. B\n",
+            "Version\n> 1.5 is out\n  2. B\n",
+        ] {
+            assert_eq!(choice(menu), None, "{menu}");
+        }
+        assert_eq!(choice(""), None);
+        // A request of yours written as a list, echoed while agy starts on it.
+        let request = "\
+> 1. Fix the cache
+  2. Shorten the lock
+───────────────────────────────────
+>
+───────────────────────────────────
+esc to cancel                    Orchestrator · Gemini 4 Carbon · high
+";
+        assert_eq!(choice(request), None);
+    }
 
     fn event(fields: Value) -> Map<String, Value> {
         let mut base = json!({

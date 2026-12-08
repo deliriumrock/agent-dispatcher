@@ -445,13 +445,9 @@ pub fn yes(args: &[String]) -> u8 {
             return 1;
         }
     };
-    // Enter уходит в панель агента: решаем по только что перечитанной записи.
-    let _lock = board.store.lock();
-    let Some(session) = store::read_session(&row.path) else {
-        warn(&not_found(query));
-        return 1;
-    };
-    match panes::approve(&session) {
+    // No list showed a question here: the one the record showed a moment ago is meant.
+    // `panes::approve` reads the record again under the lock.
+    match panes::approve(&row.path, &row.session.shown_question()) {
         Ok(text) => {
             emit(&format!("{text}\n"));
             0

@@ -715,25 +715,39 @@ fn pane_title(zellij: &str, pane: &str) -> Option<String> {
 /// helper it left running with the same output is not waited for, and nothing stays
 /// behind to read from it.
 pub fn run_with_timeout(command: &mut Command) -> Option<String> {
+    run_until(command, Instant::now() + ZELLIJ_TIMEOUT).ok()
+}
+
+/// Why a command run with a deadline gave no output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unanswered {
+    /// It could not start, failed, or wrote no text.
+    Failed,
+    /// It had not finished by the deadline and was killed.
+    Late,
+}
+
+/// Runs `command` as [`run_with_timeout`] does, until `deadline` instead of for
+/// `ZELLIJ_TIMEOUT`, and tells a command that failed from one that was late.
+pub fn run_until(command: &mut Command, deadline: Instant) -> Result<String, Unanswered> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .ok()?;
+        .map_err(|_| Unanswered::Failed)?;
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
-        return None;
+        return Err(Unanswered::Failed);
     };
-    let deadline = Instant::now() + ZELLIJ_TIMEOUT;
     let mut output = Vec::new();
     let mut open = true;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if open && !read_rest(&mut stdout, &mut output) {
-                    return None;
+                    return Err(Unanswered::Failed);
                 }
                 break status;
             }
@@ -744,17 +758,20 @@ pub fn run_with_timeout(command: &mut Command) -> Option<String> {
                     thread::sleep(READ_STEP);
                 }
             }
-            _ => {
+            waited => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return Err(match waited {
+                    Ok(None) => Unanswered::Late,
+                    _ => Unanswered::Failed,
+                });
             }
         }
     };
     if !status.success() {
-        return None;
+        return Err(Unanswered::Failed);
     }
-    String::from_utf8(output).ok()
+    String::from_utf8(output).map_err(|_| Unanswered::Failed)
 }
 
 /// How long [`run_with_timeout`] waits for output before it looks whether the command

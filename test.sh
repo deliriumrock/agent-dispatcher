@@ -9,6 +9,12 @@ export DISP_CONTAINERS=0   # агенты в контейнерах этой м�
 export DISP_LANG=ru   # ожидания написаны по-русски; другие языки проверяет раздел 5
 export CODEX_HOME="$T/codex"   # дочерних агентов Codex ищем в тестовом каталоге, не в настоящем
 export XDG_STATE_HOME="$T/xdg"
+# The real zellij is never asked, not even for the screen of an agy pane: a stub that
+# fails stands first in PATH. Sections that need zellij put their own stub before it.
+mkdir -p "$T/nozellij"
+printf '#!/bin/sh\nexit 1\n' >"$T/nozellij/zellij"
+chmod +x "$T/nozellij/zellij"
+export PATH="$T/nozellij:$PATH"
 NOTES="$T/notes.log"
 cat >"$T/notify.sh" <<EOF
 #!/usr/bin/env bash
@@ -703,7 +709,7 @@ agp() { # agp <session> <now> <event> [fields…]: an event sent by a process na
   printf '{"conversationId":"%s","cwd":"%s","hookEventName":"%s","lastUserInput":"Собери релиз"%s}' \
     "$1" "$T/site-31" "$3" "${4:+,$4}" |
     env DISP_NOW="$2" AGY_HOLD="${AGY_HOLD:-}" DISP_PANE_LABEL="${AGY_LABELS:-}" PATH="${AGY_PATH:-$PATH}" \
-      ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID="${AGY_PANE:-6}" "$T/agy-bin/agy"
+      ZELLIJ=0 ZELLIJ_SESSION_NAME="${AGY_ZELLIJ:-main}" ZELLIJ_PANE_ID="${AGY_PANE:-6}" "$T/agy-bin/agy"
 }
 agp "$AGP" 31000 PreInvocation
 agp "$AGP" 31010 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true'
@@ -835,6 +841,198 @@ EOF
     "/0" "$(field "agy-$AGK" '.title // ""')/$(grep -c 'rename-pane -p terminal_13 ' "$ZK/calls" || true)"
   rm -f "$T/agy-hold"
   wait "$hold" "$newer"
+  # agy tells its hooks nothing of a question it asks, so the sweep reads its pane: a
+  # question with numbered answers, one of them selected, at the bottom makes the session
+  # wait. `disp yes` reads the pane itself and answers only a question it sees there.
+  ZQ="$T/screenzj"
+  mkdir -p "$ZQ"
+  cat >"$ZQ/zellij" <<EOF
+#!/bin/sh
+echo "\$*" >>"$ZQ/calls"
+case "\$*" in
+  *"--session hung "*) sleep 5 ;;
+  *"dump-screen -p terminal_14")
+    # A hook that waited too long for the lock writes without it: \$ZQ/race runs while
+    # the pane is read by someone who holds the lock.
+    if [ -f "$ZQ/race" ] && ! flock -n "$DISP_STATE_DIR/lock" true; then
+      sh "$ZQ/race"
+      rm -f "$ZQ/race"
+    fi
+    cat "$ZQ/screen" ;;
+  *"dump-screen -p terminal_15") cat "$ZQ/screen15" ;;
+  *"--session spare "*"dump-screen -p terminal_3") cat "$ZQ/spare" ;;
+  *list-sessions*) echo main ;;
+esac
+EOF
+  chmod +x "$ZQ/zellij"
+  sweep() { env PATH="$ZQ:$PATH" "$DISP" "${@:-ls}" >/dev/null 2>&1; }
+  enters() { grep -c 'write -p terminal_14 13' "$ZQ/calls" 2>/dev/null || true; }
+  asks() { printf '%s\n> 1. Yes\n  2. No\n\n  ↑/↓ Navigate\nesc to cancel\n' "$1" >"$ZQ/screen"; }
+  calm() { printf 'Running the tests\n\n> %s\n' "${1:-}" >"$ZQ/screen"; }
+  waits_for() { for _ in $(seq 50); do [ "$(field "agy-$1" .status)" = "$2" ] && break; sleep 0.1; done; }
+  AGW="0c1d2e3f-0000-4000-8000-00000000a6fe"
+  calm
+  touch "$T/agy-hold4"
+  AGY_PANE=14 AGY_HOLD="$T/agy-hold4" agp "$AGW" 31260 PreInvocation &
+  asking=$!
+  waits_for "$AGW" working
+  printf 'Found two issues:\n1. The cache leaks\n2. The lock is held too long\n' >"$ZQ/screen"
+  sweep
+  check "agy: нумерованный список в ответе — не вопрос" "working" "$(field "agy-$AGW" .status)"
+  asks "Allow creation of this file?"
+  if command -v flock >/dev/null; then
+    flock "$DISP_STATE_DIR/lock" sleep 5 &
+    locker=$!
+    sleep 0.2
+    sweep
+    check "agy: блокировка занята — увиденное ждёт следующей сверки" "working" "$(field "agy-$AGW" .status)"
+    busy=$(env PATH="$ZQ:$PATH" "$DISP" yes "$AGW" 2>&1)
+    check "agy: блокировка занята — disp yes не нажимает Enter" "0" "$(enters)"
+    has "agy: блокировка занята — disp yes говорит, что список занят" "список занят" "$busy"
+    wait "$locker"
+  fi
+  asked_before=$(grep -c '✋' "$NOTES" 2>/dev/null || true)
+  sweep
+  sweep
+  check "agy: вопрос с вариантами на экране — ждёт, вопрос в строке, уведомление одно" \
+    "waiting/Allow creation of this file?/$((asked_before + 1))/true" \
+    "$(field "agy-$AGW" '"\(.status)/\(.detail)"')/$(grep -c '✋' "$NOTES")/$(field "agy-$AGW" '.process.pid > 0')"
+  has "agy: в уведомлении вопрос и место" "Antigravity ждёт тебя · Allow creation of this file? · zellij:main#14" \
+    "$(grep '✋' "$NOTES" | tail -n 1)"
+  asks "Overwrite the existing file?"
+  sweep yes "$AGW"
+  check "agy: вопрос на экране сменился — disp yes не отвечает вслепую" "0" "$(enters)"
+  sweep
+  check "agy: новый вопрос в строке и своё уведомление" "Overwrite the existing file?/$((asked_before + 2))" \
+    "$(field "agy-$AGW" .detail)/$(grep -c '✋' "$NOTES")"
+  if command -v flock >/dev/null; then
+    # While the pane is read, the question is closed and the same one is asked anew.
+    rec="$DISP_STATE_DIR/sessions/agy-$AGW.json"
+    printf 'jq ".question_no += 1" "%s" >"%s.new" && mv "%s.new" "%s"\n' "$rec" "$rec" "$rec" "$rec" >"$ZQ/race"
+    raced=$(env PATH="$ZQ:$PATH" "$DISP" yes "$AGW" 2>&1)
+    check "agy: запись сменилась, пока читалась панель — Enter не уходит" "0/no race" \
+      "$(enters)/$([ -f "$ZQ/race" ] && echo race || echo no race)"
+    has "agy: запись сменилась, пока читалась панель — вопрос сменился" "вопрос сменился" "$raced"
+    # While the pane is read, another conversation of the same agy registers in it.
+    rival="$DISP_STATE_DIR/sessions/agy-rival-a6fe.json"
+    printf 'jq ".session_id = \\"rival-a6fe\\" | .question_no = 0 | .question_key = \\"\\" | .status = \\"working\\"" "%s" >"%s"\n' \
+      "$rec" "$rival" >"$ZQ/race"
+    raced=$(env PATH="$ZQ:$PATH" "$DISP" yes "$AGW" 2>&1)
+    check "agy: в панель пришёл другой разговор, пока она читалась — Enter не уходит" "0/no race/working" \
+      "$(enters)/$([ -f "$ZQ/race" ] && echo race || echo no race)/$(field agy-rival-a6fe .status)"
+    has "agy: в панель пришёл другой разговор — панель показывает не эту сессию" "панель zellij:main#14 сейчас показывает не эту сессию agy" "$raced"
+    rm -f "$rival"
+  fi
+  sweep yes "$AGW"
+  check "agy: disp yes нажимает Enter в её панели" "1" "$(enters)"
+  calm "a draft"
+  DISP_NOW=31280 sweep
+  DISP_NOW=31280 sweep
+  check "agy: вопроса нет на взглядах в одну секунду — ещё ждёт" "waiting/31280" \
+    "$(field "agy-$AGW" '"\(.status)/\(.unseen)"')"
+  sweep yes "$AGW"
+  check "agy: строка ждёт, а вопроса на экране нет — Enter не уходит в набранный текст" "1" "$(enters)"
+  DISP_NOW=31281 sweep
+  check "agy: вопроса нет и секундой позже — снова работает" "working//null" \
+    "$(field "agy-$AGW" '"\(.status)/\(.detail)/\(.unseen)"')"
+  asks "Run the tests?"
+  sweep yes "$AGW"
+  check "agy: вопрос виден раньше сверки — disp yes отвечает по экрану" "2" "$(enters)"
+  # The same question asked again is another request: it gets the next number, so a
+  # "yes" chosen for the first one does not answer it.
+  sweep
+  first=$(field "agy-$AGW" '"\(.question_no)/\(.question_key)"')
+  calm
+  DISP_NOW=31282 sweep
+  DISP_NOW=31283 sweep
+  asks "Run the tests?"
+  sweep
+  check "agy: тот же вопрос снова — тот же ключ, следующий номер" "$((${first%%/*} + 1))/${first#*/}" \
+    "$(field "agy-$AGW" '"\(.question_no)/\(.question_key)"')"
+  # A question is told by its whole block, the file and its preview too: the same words
+  # about another file are another question. Enter goes only with the first answer
+  # selected, the one a "yes" means.
+  file_asks() { # file_asks <file> [<mark of answer 1> <mark of answer 2> [<preview line>]]
+    printf 'Create file\n──────────────────────\n%s\n%s\n\nAllow creation of this file?\n%s 1. Yes, allow creation\n%s 2. No, deny creation\n\n  ↑/↓ Navigate\nesc to cancel\n' \
+      "$1" "${4:-    1  +  # Notes}" "${2:->}" "${3:- }" >"$ZQ/screen"
+  }
+  file_asks docs/review.md
+  sweep
+  notes=$(grep -c '✋' "$NOTES")
+  check "agy: вопрос о файле — ждёт" "waiting/Allow creation of this file?" "$(field "agy-$AGW" '"\(.status)/\(.detail)"')"
+  file_asks config/release.toml
+  sweep yes "$AGW"
+  check "agy: те же слова о другом файле — disp yes не отвечает до сверки" "2" "$(enters)"
+  sweep
+  check "agy: другой файл — в строке то же, уведомление новое" "Allow creation of this file?/$((notes + 1))" \
+    "$(field "agy-$AGW" .detail)/$(grep -c '✋' "$NOTES")"
+  file_asks config/release.toml " " ">"
+  sweep yes "$AGW"
+  check "agy: курсор не на первом ответе — disp yes не нажимает Enter" "2" "$(enters)"
+  sweep
+  check "agy: курсор передвинут — тот же вопрос, без уведомления" "$((notes + 1))" "$(grep -c '✋' "$NOTES")"
+  file_asks config/release.toml
+  sweep yes "$AGW"
+  check "agy: показанный вопрос на экране — Enter" "3" "$(enters)"
+  # Spaces inside a line can change what is done, as the indent of a line in a diff does.
+  file_asks config/release.toml ">" " " "    1  +      # Notes"
+  sweep yes "$AGW"
+  check "agy: отступ строки в превью сменился — disp yes не отвечает до сверки" "3" "$(enters)"
+  calm
+  DISP_NOW=31286 sweep
+  DISP_NOW=31287 sweep
+  # Ctrl+Z: a stopped agy leaves the pane to a new conversation, and its question is not
+  # the stopped one's.
+  calm
+  AGV="0c1d2e3f-0000-4000-8000-00000000a6ff"
+  stopped=$(field "agy-$AGW" .process.pid)
+  kill -STOP "$stopped"
+  touch "$T/agy-hold5"
+  AGY_PANE=14 AGY_HOLD="$T/agy-hold5" agp "$AGV" 31290 PreInvocation &
+  front=$!
+  waits_for "$AGV" working
+  asks "Delete the cache?"
+  sweep
+  check "agy: в панели вопрос новой сессии — ждёт она, остановленная работает" "waiting/working" \
+    "$(field "agy-$AGV" .status)/$(field "agy-$AGW" .status)"
+  sweep yes "$AGW"
+  check "agy: disp yes для остановленной сессии не нажимает Enter" "3" "$(enters)"
+  kill -CONT "$stopped"
+  # A menu in the pane of a session that is done is one you opened: no "yes" for it.
+  AGI="0c1d2e3f-0000-4000-8000-00000000a700"
+  touch "$T/agy-hold7"
+  AGY_PANE=15 AGY_HOLD="$T/agy-hold7" agp "$AGI" 31295 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true' &
+  resting=$!
+  waits_for "$AGI" done
+  printf 'Select a model\n> 1. Gemini 4 Carbon\n  2. Gemini 4 Flash\n' >"$ZQ/screen15"
+  sweep yes "$AGI"
+  sweep
+  check "agy: законченная сессия и меню в панели — ни Enter, ни ожидания" "0/done" \
+    "$(grep -c 'write -p terminal_15 13' "$ZQ/calls")/$(field "agy-$AGI" .status)"
+  # The panes of a sweep are read at once, by one deadline: a zellij that does not answer
+  # costs the sweep that time once, the panes of another zellij are read all the same, and
+  # a turn whose pane was not read in time is not taken to be silent.
+  touch "$T/agy-hold6"
+  AGY_ZELLIJ=hung AGY_PANE=1 AGY_HOLD="$T/agy-hold6" agp "0c1d2e3f-0000-4000-8000-00000000a701" 31300 PreInvocation &
+  hung1=$!
+  AGY_ZELLIJ=hung AGY_PANE=2 AGY_HOLD="$T/agy-hold6" agp "0c1d2e3f-0000-4000-8000-00000000a702" 31301 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":false' &
+  hung2=$!
+  AGY_ZELLIJ=spare AGY_PANE=3 AGY_HOLD="$T/agy-hold6" agp "0c1d2e3f-0000-4000-8000-00000000a703" 31300 PreInvocation &
+  spare=$!
+  waits_for "0c1d2e3f-0000-4000-8000-00000000a701" working
+  for _ in $(seq 50); do [ "$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .awaiting)" = 31301 ] && break; sleep 0.1; done
+  waits_for "0c1d2e3f-0000-4000-8000-00000000a703" working
+  printf 'Allow this command?\n> 1. Yes\n  2. No\n' >"$ZQ/spare"
+  started=$(date +%s%N)
+  DISP_NOW=31500 DISP_STALE_MIN=1 sweep
+  took=$((($(date +%s%N) - started) / 1000000))
+  check "agy: zellij не отвечает — сверка ждёт его один раз, панель другого прочитана, ход не окончен" \
+    "true/waiting/working" \
+    "$([ "$took" -lt 3500 ] && echo true)/$(field "agy-0c1d2e3f-0000-4000-8000-00000000a703" .status)/$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .status)"
+  DISP_NOW=31500 DISP_STALE_MIN=1 "$DISP" ls >/dev/null
+  check "agy: zellij нет вовсе — молчащий ход окончен" "done" "$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .status)"
+  rm -f "$T/agy-hold4" "$T/agy-hold5" "$T/agy-hold6" "$T/agy-hold7"
+  wait "$asking" "$front" "$resting" "$hung1" "$hung2" "$spare"
 else
   # Without /proc (macOS) the process is not known, and the session stays open.
   check "agy: без /proc процесс не запоминается" "null" "$(field "agy-$AGP" .process)"
