@@ -887,6 +887,15 @@ EOF
     check "agy: запись сменилась, пока читалась панель — Enter не уходит" "0/no race" \
       "$(enters)/$([ -f "$ZQ/race" ] && echo race || echo no race)"
     has "agy: запись сменилась, пока читалась панель — вопрос сменился" "вопрос сменился" "$raced"
+    # While the pane is read, another conversation of the same agy registers in it.
+    rival="$DISP_STATE_DIR/sessions/agy-rival-a6fe.json"
+    printf 'jq ".session_id = \\"rival-a6fe\\" | .question_no = 0 | .question_key = \\"\\" | .status = \\"working\\"" "%s" >"%s"\n' \
+      "$rec" "$rival" >"$ZQ/race"
+    raced=$(env PATH="$ZQ:$PATH" "$DISP" yes "$AGW" 2>&1)
+    check "agy: в панель пришёл другой разговор, пока она читалась — Enter не уходит" "0/no race/working" \
+      "$(enters)/$([ -f "$ZQ/race" ] && echo race || echo no race)/$(field agy-rival-a6fe .status)"
+    has "agy: в панель пришёл другой разговор — панель показывает не эту сессию" "панель zellij:main#14 сейчас показывает не эту сессию agy" "$raced"
+    rm -f "$rival"
   fi
   sweep yes "$AGW"
   check "agy: disp yes нажимает Enter в её панели" "1" "$(enters)"

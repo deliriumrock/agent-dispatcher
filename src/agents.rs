@@ -511,11 +511,7 @@ pub fn agy_question(
     let place = &session.place;
     agy_record_shows(session, shown)?;
     if !in_front(session, &store.all()) {
-        return Err(tr!(
-            "pane {place} does not show this agy session now",
-            "панель {place} сейчас показывает не эту сессию agy",
-            "панель {place} зараз показує не цю сесію agy"
-        ));
+        return Err(not_shown(place));
     }
     let Some(screen) = panes::screen(place) else {
         return Err(tr!(
@@ -547,6 +543,45 @@ pub fn agy_question(
         ));
     }
     Ok(choice)
+}
+
+/// Checks again, after [`agy_question`] read the pane of an agy session `read_for`, what
+/// the records decide: reading takes a while, and a hook that waited too long for the
+/// lock of `store` writes without it. The record in file `path`, read once more, must
+/// still be in the same place and show the question that was shown
+/// ([`agy_record_shows`]), and by the records as they are now the pane must still show
+/// this session alone ([`in_front`]): another conversation may have come to it.
+pub fn agy_still_asked(
+    store: &Store,
+    path: &Path,
+    read_for: &Session,
+    shown: &str,
+) -> Result<(), String> {
+    let place = &read_for.place;
+    let Some(again) = store::read_session(path) else {
+        return Err(tr!(
+            "this session is no longer in the list",
+            "этой сессии уже нет в списке",
+            "цієї сесії вже немає в списку"
+        ));
+    };
+    if again.place != *place {
+        return Err(not_shown(place));
+    }
+    agy_record_shows(&again, shown)?;
+    if !in_front(&again, &store.all()) {
+        return Err(not_shown(place));
+    }
+    Ok(())
+}
+
+/// "Pane `place` does not show this agy session now", in the language of the interface.
+fn not_shown(place: &str) -> String {
+    tr!(
+        "pane {place} does not show this agy session now",
+        "панель {place} сейчас показывает не эту сессию agy",
+        "панель {place} зараз показує не цю сесію agy"
+    )
 }
 
 /// Checks that the record of an agy session still shows the question its row showed

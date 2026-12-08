@@ -209,8 +209,8 @@ pub fn focus(session: &Session) -> Result<String, String> {
 /// question that was shown to you: `shown` is `Session::shown_question` of the row
 /// you answered, as the list showed it, and empty when it showed no question. Reading
 /// the pane takes a while, and a hook that waited too long for the lock goes on without
-/// it, so after the pane the record is read once more and must still show that question
-/// in the same place.
+/// it, so after the pane everything the records decide is checked once more
+/// (`crate::agents::agy_still_asked`).
 pub fn approve(path: &Path, shown: &str) -> Result<String, String> {
     approve_in(&Store::new(Paths::from_env()), path, shown)
 }
@@ -245,18 +245,7 @@ pub(crate) fn approve_in(store: &Store, path: &Path, shown: &str) -> Result<Stri
     let (mut command, _zellij, pane) = pane_action(&session)?;
     if agy {
         crate::agents::agy_question(store, &session, shown)?;
-        let Some(again) = store::read_session(path) else {
-            return Err(gone());
-        };
-        if again.place != session.place {
-            let place = &session.place;
-            return Err(tr!(
-                "pane {place} does not show this agy session now",
-                "панель {place} сейчас показывает не эту сессию agy",
-                "панель {place} зараз показує не цю сесію agy"
-            ));
-        }
-        crate::agents::agy_record_shows(&again, shown)?;
+        crate::agents::agy_still_asked(store, path, &session, shown)?;
     }
     command.args(["write", "-p", &format!("terminal_{pane}"), "13"]);
     match run_with_timeout(&mut command) {
