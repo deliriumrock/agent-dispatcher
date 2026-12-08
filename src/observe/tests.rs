@@ -626,3 +626,39 @@ fn codex_children_are_found_by_their_parent() {
         .collect();
     assert_eq!(running, ["Newton"]);
 }
+
+#[test]
+fn the_day_of_a_codex_thread_is_read_from_its_id() {
+    assert_eq!(days_from_civil(1970, 1, 1), 0);
+    assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    let day = days_from_civil(2026, 12, 7);
+    assert_eq!(
+        thread_day("01a24f41-de3c-7091-a8f2-7bb0c6c0fa9a"),
+        Some(day)
+    );
+    // Not a UUIDv7: no day.
+    assert_eq!(thread_day("01a24f41-de3c-4091-a8f2-7bb0c6c0fa9a"), None);
+    assert_eq!(thread_day("child-1"), None);
+}
+
+#[test]
+fn a_rollout_is_read_in_pieces_and_a_line_being_written_waits() {
+    let dir = Dir::new("pieces");
+    let event = |kind: &str, turn: &str| {
+        format!(r#"{{"type":"event_msg","payload":{{"type":"{kind}","turn_id":"{turn}"}}}}"#)
+    };
+    // Lines longer than the buffer and than the head kept of a line come before.
+    let filler = format!(
+        r#"{{"type":"response_item","payload":{{"text":"{}"}}}}"#,
+        "z".repeat(3 * LINE_HEAD)
+    );
+    let path = dir.write(
+        "sessions/r.jsonl",
+        &format!("{filler}\n{filler}\n{}", event("turn_aborted", "t1")),
+    );
+    // The last line has no end yet: it is not taken.
+    assert!(!turn_ended_in(&path, "t1"));
+    let whole = fs::read_to_string(&path).unwrap_or_default() + "\n";
+    assert!(fs::write(&path, whole).is_ok());
+    assert!(turn_ended_in(&path, "t1"));
+}

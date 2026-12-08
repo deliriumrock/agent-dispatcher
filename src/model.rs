@@ -308,6 +308,12 @@ pub struct Session {
     /// compares it to tell whether the record is still the one it looked at.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rev: i64,
+    /// The turn in which a thread of `asks` asked, as the hook named it (`turn_id`), by
+    /// the thread. Codex reports the end of a child agent to no hook: the sweep closes
+    /// the request once the rollout of that thread shows this very turn completed or
+    /// aborted (`crate::agents`).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub ask_turns: IndexMap<String, String>,
     /// Контейнер, в котором идёт сессия (начало его идентификатора), если её ведёт
     /// наблюдатель (`crate::observe`), а не хуки.
     #[serde(default, skip_serializing_if = "Option::is_none")]

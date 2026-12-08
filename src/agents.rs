@@ -78,6 +78,18 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
         observe::codex_children(&codex_home.join("sessions"), &parents, now, stale)
     };
     for (file, session) in open {
+        if session.agent == "codex" {
+            let over: Vec<(String, String)> = session
+                .ask_turns
+                .iter()
+                .filter(|(thread, _)| !thread.is_empty() && session.asks.contains_key(*thread))
+                .filter(|(thread, turn)| observe::codex_turn_ended(codex_home, thread, turn))
+                .map(|(thread, turn)| (thread.clone(), turn.clone()))
+                .collect();
+            if !over.is_empty() {
+                close_asks(store, &file, &over, now);
+            }
+        }
         if session.agent == antigravity::AGENT {
             // A question on the pane is looked for first: a turn that asks is not silent.
             let read = screens
@@ -128,6 +140,58 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
             // Не удалось записать — попробуем на следующей сверке.
             let _ = store::write_session(&file, &fresh);
         }
+    }
+}
+
+/// Closes the open requests of Codex threads whose turn of the request is over by their
+/// rollouts (`over`: the thread and the turn it asked in), as a `SubagentStop` of each
+/// would close it. Codex reports the end of a child agent to no hook, and a turn aborted
+/// while the agent asked runs no tool that would answer: without this the session would
+/// wait for good, even with its own turn done.
+///
+/// Under the lock a request is closed only if it is still the one the sweep judged: the
+/// same thread asking in the same turn. A request the thread made since, in its next
+/// turn, stays. Without the lock nothing is written, and the next sweep tries again.
+fn close_asks(store: &Store, file: &Path, over: &[(String, String)], now: i64) {
+    let Some(_lock) = store.try_lock() else {
+        return;
+    };
+    let Some(mut state) = store::read_session(file).filter(tracked) else {
+        return;
+    };
+    let ctx = Context {
+        agent: state.agent.clone(),
+        sid: state.session_id.clone(),
+        place: state.place.clone(),
+        process: state.process,
+        now,
+        ..Context::default()
+    };
+    // The sweep does not learn whether Codex reported the end of the agent as well: the
+    // count of running subagents stays as the hooks left it.
+    let subagents = state.subagents;
+    let mut events = Vec::new();
+    let mut closed = false;
+    for (thread, turn) in over {
+        if state.ask_turns.get(thread) != Some(turn) || !state.asks.contains_key(thread) {
+            continue;
+        }
+        closed = true;
+        let mut payload = serde_json::Map::new();
+        payload.insert("agent_id".to_string(), thread.clone().into());
+        let outcome = hook::step(Some(&state), &payload, Action::SubagentDown, &ctx);
+        state = outcome.state;
+        events.extend(outcome.event);
+    }
+    if !closed {
+        return;
+    }
+    state.subagents = subagents;
+    if store::write_session(file, &state).is_err() {
+        return;
+    }
+    for event in &events {
+        let _ = store.append_event(event);
     }
 }
 
@@ -1014,6 +1078,271 @@ mod tests {
             transcript: Some(transcript.to_string_lossy().into_owned()),
             ..Session::default()
         }
+    }
+
+    /// A Codex session whose child thread `thread` asked in turn `turn` (none: a request
+    /// recorded before turns were kept), with the session's own turn over.
+    fn codex_asking(id: &str, thread: &str, turn: Option<&str>, now: i64) -> Session {
+        let detail = format!("permission for {thread}: Bash");
+        let mut session = Session {
+            agent: "codex".to_string(),
+            session_id: id.to_string(),
+            status: Status::Waiting,
+            detail: detail.clone(),
+            turn_over: true,
+            turn_started: Some(now - 300),
+            done_at: Some(now - 60),
+            updated: now - 60,
+            ..Session::default()
+        };
+        session.asks.insert(thread.to_string(), detail);
+        if let Some(turn) = turn {
+            session
+                .ask_turns
+                .insert(thread.to_string(), turn.to_string());
+        }
+        session
+    }
+
+    #[test]
+    fn a_request_of_a_codex_thread_closes_with_its_own_turn() {
+        let scratch = Scratch::new("codexask");
+        let (store, settings) = scratch.store();
+        let event = |kind: &str, turn: &str| {
+            format!(r#"{{"type":"event_msg","payload":{{"type":"{kind}","turn_id":"{turn}"}}}}"#)
+                + "\n"
+        };
+        let day = "codex/sessions/2026/12/07";
+        let rollout = |thread: &str, parent: &str, events: &[(&str, &str)]| {
+            let mut text = format!(
+                concat!(
+                    r#"{{"type":"session_meta","payload":{{"id":"{thread}","source":{{"subagent":"#,
+                    r#"{{"thread_spawn":{{"parent_thread_id":"{parent}","agent_nickname":"{thread}"}}}}}}}}}}"#,
+                    "\n"
+                ),
+                thread = thread,
+                parent = parent,
+            );
+            // A child's rollout starts with the history of its parent, turns included.
+            text += &event("task_complete", "parent-turn");
+            for (kind, turn) in events {
+                text += &event(kind, turn);
+            }
+            scratch.write(
+                &format!("{day}/rollout-2026-12-07T08-47-26-{thread}.jsonl"),
+                &text,
+            )
+        };
+        let log = rollout(
+            "c36-abort",
+            "p36-abort",
+            &[("task_started", "a1"), ("turn_aborted", "a1")],
+        );
+        // The turn of the request was aborted and the next one started before the sweep.
+        rollout(
+            "c36-next",
+            "p36-next",
+            &[
+                ("task_started", "n1"),
+                ("turn_aborted", "n1"),
+                ("task_started", "n2"),
+            ],
+        );
+        // The request came in turn e2, which the rollout does not show yet.
+        rollout(
+            "c36-early",
+            "p36-early",
+            &[("task_started", "e1"), ("task_complete", "e1")],
+        );
+        // A grandchild: its rollout names the child that started it, not the session.
+        rollout(
+            "g36-deep",
+            "c36-middle",
+            &[("task_started", "g1"), ("turn_aborted", "g1")],
+        );
+        rollout(
+            "c36-legacy",
+            "p36-legacy",
+            &[("task_started", "l1"), ("turn_aborted", "l1")],
+        );
+        let now = modified(&log).unwrap_or(0);
+        let cases = [
+            ("p36-abort", "c36-abort", Some("a1")),
+            ("p36-next", "c36-next", Some("n1")),
+            ("p36-early", "c36-early", Some("e2")),
+            ("p36-deep", "g36-deep", Some("g1")),
+            ("p36-legacy", "c36-legacy", None),
+        ];
+        for (id, thread, turn) in cases {
+            let file = store.session_file("codex", id);
+            assert!(store::write_session(&file, &codex_asking(id, thread, turn, now)).is_ok());
+        }
+        sweep_at(&store, &settings, now, &scratch.0.join("codex"));
+        let state = |id: &str| {
+            let session = store::read_session(&store.session_file("codex", id)).unwrap_or_default();
+            (session.status, session.asks.len(), session.ask_turns.len())
+        };
+        assert_eq!(state("p36-abort"), (Status::Done, 0, 0));
+        assert_eq!(state("p36-next"), (Status::Done, 0, 0));
+        assert_eq!(state("p36-early"), (Status::Waiting, 1, 1));
+        assert_eq!(state("p36-deep"), (Status::Done, 0, 0));
+        assert_eq!(state("p36-legacy"), (Status::Waiting, 1, 0));
+        // The rollout grows: turn e2 starts and is aborted, and its request closes.
+        let early = scratch
+            .0
+            .join(format!("{day}/rollout-2026-12-07T08-47-26-c36-early.jsonl"));
+        let grown = fs::read_to_string(&early).unwrap_or_default()
+            + &event("task_started", "e2")
+            + &event("turn_aborted", "e2");
+        assert!(fs::write(&early, grown).is_ok());
+        sweep_at(&store, &settings, now, &scratch.0.join("codex"));
+        assert_eq!(state("p36-early"), (Status::Done, 0, 0));
+    }
+
+    #[test]
+    fn a_request_closes_by_whichever_rollout_of_the_thread_ends_its_turn() {
+        let scratch = Scratch::new("codexrollouts");
+        let (store, settings) = scratch.store();
+        let codex = scratch.0.join("codex");
+        let event = |kind: &str, turn: &str| {
+            format!(r#"{{"type":"event_msg","payload":{{"type":"{kind}","turn_id":"{turn}"}}}}"#)
+                + "\n"
+        };
+        let started = |turn: &str| event("task_started", turn);
+        let now = 2_000_000_000;
+        let ask = |id: &str, thread: &str, turn: &str| {
+            let file = store.session_file("codex", id);
+            assert!(
+                store::write_session(&file, &codex_asking(id, thread, Some(turn), now)).is_ok()
+            );
+        };
+        // A revert goes on in a new rollout of the thread; the abort is there.
+        scratch.write(
+            "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-rev.jsonl",
+            &started("rv1"),
+        );
+        scratch.write(
+            "codex/sessions/2026/12/08/rollout-2026-12-08T09-00-00-c36-rev_r36-again.jsonl",
+            &(started("rv1") + &event("turn_aborted", "rv1")),
+        );
+        ask("p36-rev", "c36-rev", "rv1");
+        // An archived thread: its rollouts are all in archived_sessions.
+        scratch.write(
+            "codex/archived_sessions/rollout-2026-12-07T08-47-26-c36-arch.jsonl",
+            &(started("ar1") + &event("turn_aborted", "ar1")),
+        );
+        ask("p36-arch", "c36-arch", "ar1");
+        // Another thread whose id only starts like it does not count.
+        scratch.write(
+            "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-arch2.jsonl",
+            &event("turn_aborted", "ar2"),
+        );
+        ask("p36-arch2", "c36-arch", "ar2");
+        // A thread of real Codex, with the day of its making in its id (a UUIDv7).
+        let real = "01a24f41-de3c-7091-a8f2-7bb0c6c0fa9a";
+        scratch.write(
+            &format!("codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-{real}.jsonl"),
+            &(started("re1") + &event("turn_aborted", "re1")),
+        );
+        ask("p36-real", real, "re1");
+        // A last message longer than what is kept of a line, and the output of a tool
+        // that quotes the end of the turn without being one.
+        let quoted = format!(
+            r#"{{"type":"response_item","payload":{{"type":"function_call_output","output":"{}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"turn_aborted\",\"turn_id\":\"lg1\"}}}}"}}}}"#,
+            "x".repeat(100_000)
+        ) + "\n";
+        let long = "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-long.jsonl";
+        let log = scratch.write(long, &(started("lg1") + &quoted));
+        ask("p36-long", "c36-long", "lg1");
+        // Rollouts Codex compressed, in both folders, with nothing plain beside them.
+        let compressed = |path: &str, text: String| {
+            let packed = ruzstd::encoding::compress_to_vec(
+                text.as_bytes(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            );
+            let path = codex.join(path);
+            assert!(fs::create_dir_all(path.parent().unwrap_or(&codex)).is_ok());
+            assert!(fs::write(&path, packed).is_ok());
+        };
+        compressed(
+            "sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-zst.jsonl.zst",
+            started("zs1") + &quoted + &event("turn_aborted", "zs1"),
+        );
+        ask("p36-zst", "c36-zst", "zs1");
+        compressed(
+            "archived_sessions/rollout-2026-12-07T08-47-26-c36-zarch.jsonl.zst",
+            started("za1") + &event("task_complete", "za1"),
+        );
+        ask("p36-zarch", "c36-zarch", "za1");
+        // A rollout read once and then moved to the archive, where the turn ends.
+        let moving = scratch.write(
+            "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-move.jsonl",
+            &started("mv1"),
+        );
+        ask("p36-move", "c36-move", "mv1");
+
+        sweep_at(&store, &settings, now, &codex);
+        let state = |id: &str| {
+            let session = store::read_session(&store.session_file("codex", id)).unwrap_or_default();
+            (session.status, session.asks.len())
+        };
+        assert_eq!(state("p36-rev"), (Status::Done, 0));
+        assert_eq!(state("p36-arch"), (Status::Done, 0));
+        assert_eq!(state("p36-arch2"), (Status::Waiting, 1));
+        assert_eq!(state("p36-real"), (Status::Done, 0));
+        assert_eq!(state("p36-long"), (Status::Waiting, 1));
+        assert_eq!(state("p36-move"), (Status::Waiting, 1));
+        assert_eq!(state("p36-zst"), (Status::Done, 0));
+        assert_eq!(state("p36-zarch"), (Status::Done, 0));
+
+        let ended = format!(
+            r#"{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"lg1","last_agent_message":"{}"}}}}"#,
+            "y".repeat(100_000)
+        ) + "\n";
+        let grown = fs::read_to_string(&log).unwrap_or_default() + &ended;
+        assert!(fs::write(&log, grown).is_ok());
+        let archived = codex.join("archived_sessions/rollout-2026-12-07T08-47-26-c36-move.jsonl");
+        assert!(fs::rename(&moving, &archived).is_ok());
+        let grown =
+            fs::read_to_string(&archived).unwrap_or_default() + &event("turn_aborted", "mv1");
+        assert!(fs::write(&archived, grown).is_ok());
+        sweep_at(&store, &settings, now, &codex);
+        assert_eq!(state("p36-long"), (Status::Done, 0));
+        assert_eq!(state("p36-move"), (Status::Done, 0));
+    }
+
+    #[test]
+    fn a_request_made_since_the_sweep_looked_stays_open() {
+        let scratch = Scratch::new("codexask2");
+        let (store, _) = scratch.store();
+        let file = store.session_file("codex", "p36-same");
+        // The sweep saw turn s1 of the thread aborted; meanwhile, in the same second, the
+        // thread asked again in turn s2.
+        let fresh = codex_asking("p36-same", "c36-same", Some("s2"), 1000);
+        assert!(store::write_session(&file, &fresh).is_ok());
+        close_asks(
+            &store,
+            &file,
+            &[("c36-same".to_string(), "s1".to_string())],
+            940,
+        );
+        let kept = store::read_session(&file).unwrap_or_default();
+        assert_eq!((kept.status, kept.asks.len()), (Status::Waiting, 1));
+        // The request the sweep judged closes, and the count of subagents stays.
+        let mut judged = codex_asking("p36-same", "c36-same", Some("s1"), 1000);
+        judged.subagents = 2;
+        assert!(store::write_session(&file, &judged).is_ok());
+        close_asks(
+            &store,
+            &file,
+            &[("c36-same".to_string(), "s1".to_string())],
+            940,
+        );
+        let closed = store::read_session(&file).unwrap_or_default();
+        assert_eq!(
+            (closed.status, closed.asks.len(), closed.subagents),
+            (Status::Done, 0, 2)
+        );
     }
 
     #[test]

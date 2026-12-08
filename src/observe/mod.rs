@@ -459,6 +459,248 @@ fn rollouts(sessions: &Path, since: i64) -> Vec<PathBuf> {
     found
 }
 
+/// How much of one line of a rollout is kept: the type of an event and its turn come
+/// first, and a line can be as long as the output of a tool.
+const LINE_HEAD: usize = 64 * 1024;
+
+/// Whether Codex shows turn `turn` of thread `thread` completed or aborted, by the
+/// rollouts of the thread under `codex_home`.
+///
+/// A rollout is found by its name, `rollout-<time>-<thread>.jsonl`, whatever agent
+/// started the thread, so a grandchild agent is found as well. A thread may have more
+/// than one: a revert goes on in a new rollout, `rollout-<time>-<thread>_<rollout>.jsonl`,
+/// and the end of the turn may be in either. Archiving moves them all to
+/// `archived_sessions`, which is looked at when `sessions` has none, and in either
+/// folder Codex compresses a rollout it has not touched for a week (`.jsonl.zst`). They
+/// are found anew every time, so a rollout that appeared, moved or was compressed since
+/// is read too.
+pub(crate) fn codex_turn_ended(codex_home: &Path, thread: &str, turn: &str) -> bool {
+    if thread.is_empty() || turn.is_empty() {
+        return false;
+    }
+    let mut rollouts = dated_rollouts(&codex_home.join("sessions"), thread);
+    if rollouts.is_empty() {
+        rollouts = rollouts_in(&codex_home.join("archived_sessions"), thread);
+    }
+    rollouts.iter().any(|rollout| turn_ended_in(rollout, turn))
+}
+
+/// Whether rollout `rollout` shows turn `turn` completed or aborted. A rollout is read
+/// once and then only as it grows, in pieces: of a line only its head is kept
+/// (`LINE_HEAD`), and a line still being written is read the next time, whole. A
+/// rollout Codex compressed (`.jsonl.zst`, one it has not touched for a week) no longer
+/// grows: it is decompressed as it is read, once.
+fn turn_ended_in(rollout: &Path, turn: &str) -> bool {
+    /// What was read of a rollout: up to which byte, and the turns that ended there. For
+    /// a compressed rollout, the size it had when it was read.
+    struct Read {
+        offset: u64,
+        ended: HashSet<String>,
+    }
+    static READS: LazyLock<Mutex<HashMap<PathBuf, Read>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let Ok(mut reads) = READS.lock() else {
+        return false;
+    };
+    let read = reads.entry(rollout.to_path_buf()).or_insert_with(|| Read {
+        offset: 0,
+        ended: HashSet::new(),
+    });
+    let Ok(file) = File::open(rollout) else {
+        return read.ended.contains(turn);
+    };
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    if is_compressed(rollout) {
+        if read.offset != len {
+            read.ended.clear();
+            if let Ok(decoder) = ruzstd::decoding::StreamingDecoder::new(file) {
+                scan_ended(
+                    &mut BufReader::with_capacity(LINE_HEAD, decoder),
+                    &mut read.ended,
+                );
+            }
+            read.offset = len;
+        }
+        return read.ended.contains(turn);
+    }
+    if len < read.offset {
+        read.offset = 0;
+        read.ended.clear();
+    }
+    let mut reader = BufReader::with_capacity(LINE_HEAD, file);
+    if reader.seek(SeekFrom::Start(read.offset)).is_ok() {
+        read.offset += scan_ended(&mut reader, &mut read.ended);
+    }
+    read.ended.contains(turn)
+}
+
+/// Whether `rollout` is one Codex compressed: `.jsonl.zst`.
+fn is_compressed(rollout: &Path) -> bool {
+    rollout
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+/// Reads the lines of a rollout from `reader` and adds the turns they end to `ended`.
+/// Of a line only its first `LINE_HEAD` bytes are kept. Returns how many bytes the
+/// whole lines took: a last line without its end is left for the next time.
+fn scan_ended(reader: &mut impl BufRead, ended: &mut HashSet<String>) -> u64 {
+    let mut head = Vec::new();
+    let mut long = false;
+    let mut at = 0;
+    let mut whole = 0;
+    loop {
+        let (used, complete) = match reader.fill_buf() {
+            Ok(chunk) if !chunk.is_empty() => {
+                let newline = chunk.iter().position(|&byte| byte == b'\n');
+                let part = &chunk[..newline.unwrap_or(chunk.len())];
+                let room = LINE_HEAD.saturating_sub(head.len());
+                head.extend_from_slice(&part[..part.len().min(room)]);
+                long |= part.len() > room;
+                (newline.map_or(chunk.len(), |at| at + 1), newline.is_some())
+            }
+            _ => break,
+        };
+        reader.consume(used);
+        at += used as u64;
+        if complete {
+            if let Some(turn) = ended_turn(&head, long) {
+                ended.insert(turn);
+            }
+            head.clear();
+            long = false;
+            whole = at;
+        }
+    }
+    whole
+}
+
+/// The turn that a line of a Codex rollout ends: `turn_id` of `task_complete` or
+/// `turn_aborted`. `head` is the line, or only its head when it is `long`.
+fn ended_turn(head: &[u8], long: bool) -> Option<String> {
+    let line = String::from_utf8_lossy(head);
+    if !line.contains("task_complete") && !line.contains("turn_aborted") {
+        return None;
+    }
+    if long {
+        return ended_turn_by_head(&line);
+    }
+    let record: Value = serde_json::from_str(&line).ok()?;
+    if record.get("type")? != "event_msg" {
+        return None;
+    }
+    let payload = record.get("payload")?;
+    let kind = payload.get("type")?.as_str()?;
+    if kind != "task_complete" && kind != "turn_aborted" {
+        return None;
+    }
+    Some(payload.get("turn_id")?.as_str()?.to_string())
+}
+
+/// [`ended_turn`] for a line too long to keep whole, such as a `task_complete` with a
+/// long last message. Codex writes the type of the record, the type of the event and its
+/// turn before anything long. Inside a string a quote is escaped, so a key found here is
+/// a key of the record, not text that quotes one.
+fn ended_turn_by_head(line: &str) -> Option<String> {
+    let payload = line.find(r#""payload":"#)?;
+    if !line[..payload].contains(r#""type":"event_msg""#) {
+        return None;
+    }
+    let event = &line[payload..];
+    if !event.starts_with(r#""payload":{"type":"task_complete""#)
+        && !event.starts_with(r#""payload":{"type":"turn_aborted""#)
+    {
+        return None;
+    }
+    let key = r#""turn_id":""#;
+    let id = &event[event.find(key)? + key.len()..];
+    Some(id[..id.find('"')?].to_string())
+}
+
+/// The rollouts of Codex thread `thread` in the dated folders of `sessions`, from the
+/// day before the thread was made, as its id tells (a UUIDv7), or from the start when it
+/// does not.
+fn dated_rollouts(sessions: &Path, thread: &str) -> Vec<PathBuf> {
+    let since = thread_day(thread).map(|day| day - 1);
+    let numbered = |dir: &Path| -> Vec<(i64, PathBuf)> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let number = entry.file_name().to_str()?.parse().ok()?;
+                        Some((number, entry.path()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut found = Vec::new();
+    for (year, year_dir) in numbered(sessions) {
+        for (month, month_dir) in numbered(&year_dir) {
+            for (day, day_dir) in numbered(&month_dir) {
+                if since.is_some_and(|since| days_from_civil(year, month, day) < since) {
+                    continue;
+                }
+                found.extend(rollouts_in(&day_dir, thread));
+            }
+        }
+    }
+    found
+}
+
+/// The rollouts of Codex thread `thread` right in folder `dir`, by the names Codex
+/// gives them: `rollout-<time>-<thread>.jsonl`, or `…-<thread>_<rollout>.jsonl` for one
+/// a revert started, and either with `.zst` after it once Codex compressed it.
+fn rollouts_in(dir: &Path, thread: &str) -> Vec<PathBuf> {
+    let Ok(files) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    files
+        .flatten()
+        .map(|file| file.path())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(core) = name.strip_prefix("rollout-").and_then(|rest| {
+                rest.strip_suffix(".jsonl.zst")
+                    .or_else(|| rest.strip_suffix(".jsonl"))
+            }) else {
+                return false;
+            };
+            let ids = core.get(20..).filter(|_| core.get(19..20) == Some("-"));
+            ids.is_some_and(|ids| {
+                ids.strip_prefix(thread)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+            })
+        })
+        .collect()
+}
+
+/// The day a thread of Codex was made, in days since 1970, by its id: a UUIDv7 starts
+/// with the time in milliseconds. `None` for an id of another kind.
+fn thread_day(thread: &str) -> Option<i64> {
+    let hex: String = thread.chars().filter(|ch| *ch != '-').collect();
+    if hex.len() != 32 || hex.get(12..13) != Some("7") {
+        return None;
+    }
+    let millis = i64::from_str_radix(hex.get(..12)?, 16).ok()?;
+    Some(millis / 86_400_000)
+}
+
+/// Days since 1970-01-01 of a date of the proleptic Gregorian calendar (H. Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let of_cycle = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    era * 146_097 + of_cycle - 719_468
+}
+
 /// Время изменения файла, unix-секунды.
 fn modified(path: &Path) -> Option<i64> {
     let time = fs::metadata(path).ok()?.modified().ok()?;
