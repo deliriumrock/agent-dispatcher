@@ -451,7 +451,8 @@ pub fn yes(args: &[String]) -> u8 {
         warn(&not_found(query));
         return 1;
     };
-    match panes::approve(&session) {
+    // No list showed a question here: the one the record shows is meant.
+    match panes::approve(&session, &session.question_key) {
         Ok(text) => {
             emit(&format!("{text}\n"));
             0

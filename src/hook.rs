@@ -337,13 +337,16 @@ pub fn step(
         }
         Action::Asked => {
             let detail = clip(&oneline(&text_of(payload, &["question"])), 80);
-            // Another question in place of the one shown is news as well.
-            if before != Status::Waiting || s.detail != detail {
+            let key = text_of(payload, &["key"]);
+            // Another question in place of the one shown is news as well, even in the
+            // same words: about another file, say.
+            if before != Status::Waiting || s.detail != detail || s.question_key != key {
                 note_text = Some(waiting_note(&label, who, &detail, place));
             }
             s.asks.insert(String::new(), detail.clone());
             s.status = Status::Waiting;
             s.detail = detail;
+            s.question_key = key;
             s.accepted = false;
         }
         Action::Answered => {
@@ -526,6 +529,10 @@ pub fn step(
         s.tsrc = Some("agent".to_string());
     }
 
+    // The key of a question on the screen goes with the session's own request.
+    if !s.asks.contains_key("") {
+        s.question_key.clear();
+    }
     let ended = action == Action::End;
     let event = (from != s.status.as_str() || ended).then(|| JournalEvent {
         ts: ctx.now,
@@ -1086,11 +1093,13 @@ mod tests {
             held: 1,
             ..Session::default()
         };
-        let ask = |old: &Session, question: &str| {
+        let ask_about = |old: &Session, question: &str, key: &str| {
             let mut payload = Map::new();
             payload.insert("question".to_string(), question.into());
+            payload.insert("key".to_string(), key.into());
             step(Some(old), &payload, Action::Asked, &ctx)
         };
+        let ask = |old: &Session, question: &str| ask_about(old, question, question);
         let asked = ask(&working, "Create this file?");
         assert_eq!(asked.state.status, Status::Waiting);
         assert!(asked.note.is_some());
@@ -1103,15 +1112,20 @@ mod tests {
                 .note
                 .is_some_and(|note| note.text.contains("Overwrite the file?"))
         );
-        let answered = step(Some(&other.state), &Map::new(), Action::Answered, &ctx);
+        // The same words about another file: news again, and the key follows.
+        let same_words = ask_about(&other.state, "Overwrite the file?", "another file");
+        assert!(same_words.note.is_some());
+        assert_eq!(same_words.state.question_key, "another file");
+        let answered = step(Some(&same_words.state), &Map::new(), Action::Answered, &ctx);
         assert_eq!(
             (
                 answered.state.status,
                 answered.state.awaiting,
                 answered.state.held,
-                answered.state.asks.is_empty()
+                answered.state.asks.is_empty(),
+                answered.state.question_key.is_empty()
             ),
-            (Status::Working, Some(110), 1, true)
+            (Status::Working, Some(110), 1, true, true)
         );
     }
 

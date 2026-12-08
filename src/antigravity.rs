@@ -328,6 +328,14 @@ pub struct Choice {
     /// The first line of every answer, without its number: "Yes, allow creation". Two
     /// or more.
     pub answers: Vec<String>,
+    /// The number of the selected answer, the one Enter gives.
+    pub selected: usize,
+    /// What tells this question from another with the same words: a digest of the block
+    /// the question stands in, from the heading above the nearest horizontal rule down to
+    /// the last answer, so the file it asks about and its preview too. The words are
+    /// joined anew and the mark of the selected answer is left out, so a pane drawn
+    /// narrower or a cursor moved to another answer leave it as it is.
+    pub key: String,
 }
 
 impl Choice {
@@ -407,6 +415,7 @@ pub fn choice(screen: &str) -> Option<Choice> {
     }
     let mut answers = vec![tail.text.to_string()];
     let mut selected = usize::from(tail.selected);
+    let mut chosen = if tail.selected { tail.number } else { 0 };
     let mut expected = tail.number;
     let mut wrapped = 0;
     let mut first = last;
@@ -416,6 +425,9 @@ pub fn choice(screen: &str) -> Option<Choice> {
         match answer(line) {
             Some(above) if above.number + 1 == expected => {
                 selected += usize::from(above.selected);
+                if above.selected {
+                    chosen = above.number;
+                }
                 expected = above.number;
                 wrapped = 0;
                 answers.push(above.text.to_string());
@@ -434,7 +446,52 @@ pub fn choice(screen: &str) -> Option<Choice> {
         .rev()
         .find(|line| !line.text.is_empty())
         .map_or_else(String::new, |line| line.text.to_string());
-    Some(Choice { question, answers })
+    let key = block_key(&lines[..=last + wrapped], first);
+    Some(Choice {
+        question,
+        answers,
+        selected: chosen,
+        key,
+    })
+}
+
+/// The digest of the question block that ends `lines` and whose first answer is at
+/// `first` (see `Choice::key`): from the line above the nearest horizontal rule above
+/// the answers, or from the top of the screen without one. Rules are left out, since
+/// their length follows the width of the pane, and so are the marks of the selected
+/// answer.
+fn block_key(lines: &[Line], first: usize) -> String {
+    let rule = lines[..first].iter().rposition(|line| is_rule(line.text));
+    let start = rule.map_or(0, |at| at.saturating_sub(1));
+    let words: Vec<&str> = lines[start..]
+        .iter()
+        .filter(|line| !is_rule(line.text))
+        .flat_map(|line| match answer(line) {
+            Some(answer) => {
+                let at = line.text.len() - answer.text.len();
+                let number = line.text[..at]
+                    .trim_start_matches(|ch: char| CURSORS.contains(&ch))
+                    .trim_start();
+                number
+                    .split_whitespace()
+                    .chain(answer.text.split_whitespace())
+            }
+            None => line.text.split_whitespace().chain("".split_whitespace()),
+        })
+        .collect();
+    // FNV-1a: the same in every build, unlike the hasher of the standard library.
+    let digest = words
+        .join(" ")
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("{digest:016x}")
+}
+
+/// A horizontal rule: three or more rule characters and nothing else.
+fn is_rule(text: &str) -> bool {
+    text.chars().count() >= 3 && text.chars().all(|ch| RULES.contains(&ch))
 }
 
 /// A line of a pane without the borders of a box at its sides and without trailing
@@ -457,9 +514,8 @@ fn unboxed(raw: &str) -> Line<'_> {
 
 /// A line of the prompt box: a horizontal rule, or the prompt mark alone.
 fn prompt_box(text: &str) -> bool {
-    let rule = text.chars().count() >= 3 && text.chars().all(|ch| RULES.contains(&ch));
     let prompt = text.chars().count() == 1 && text.chars().all(|ch| CURSORS.contains(&ch));
-    rule || prompt
+    is_rule(text) || prompt
 }
 
 /// The answer on `line`; `None` for any other line.
@@ -518,11 +574,12 @@ esc to cancel                             Orchestrator · Gemini 4 Carbon · hig
     #[test]
     fn a_question_with_a_selected_answer_is_a_choice() {
         assert_eq!(
-            choice(ASKS),
-            Some(Choice {
-                question: "Allow creation of this file?".to_string(),
-                answers: texts(&["Yes, allow creation", "No, deny creation"]),
-            })
+            choice_parts(choice(ASKS)),
+            Some((
+                "Allow creation of this file?".to_string(),
+                texts(&["Yes, allow creation", "No, deny creation"]),
+                1
+            ))
         );
         // The cursor may be on another answer, a long answer may wrap, and a box may
         // frame the menu.
@@ -535,19 +592,20 @@ esc to cancel                             Orchestrator · Gemini 4 Carbon · hig
 ╰────────────────────────────────────────────────────╯
 ";
         assert_eq!(
-            choice(wrapped),
-            Some(Choice {
-                question: "Run this command?".to_string(),
-                answers: texts(&[
+            choice_parts(choice(wrapped)),
+            Some((
+                "Run this command?".to_string(),
+                texts(&[
                     "Yes",
                     "Yes, and do not ask again for commands that",
                     "No, and tell agy what to do differently",
                 ]),
-            })
+                2
+            ))
         );
         // The last answer wraps too, in a narrow pane, above the bottom of the box and
         // two hints.
-        let narrow = "\\
+        let narrow = "\
 ╭──────────────────────╮
 │ Run `make release`?  │
 │ ❯ 1. Yes             │
@@ -566,12 +624,48 @@ esc to cancel                             Orchestrator · Gemini 4 Carbon · hig
         let bare = Choice {
             question: String::new(),
             answers: texts(&["Yes", "No"]),
+            selected: 1,
+            key: String::new(),
         };
         assert_eq!(bare.detail(), "Yes / No");
     }
 
     fn texts(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_string()).collect()
+    }
+
+    /// The question line, the answers and the number of the selected one.
+    fn choice_parts(choice: Option<Choice>) -> Option<(String, Vec<String>, usize)> {
+        choice.map(|choice| (choice.question, choice.answers, choice.selected))
+    }
+
+    #[test]
+    fn the_key_tells_requests_with_the_same_words_apart() {
+        let key = |screen: &str| choice(screen).map(|choice| choice.key);
+        let asks = key(ASKS);
+        assert!(asks.as_ref().is_some_and(|key| key.len() == 16));
+        // Another file under the same heading and question: another request.
+        let other = ASKS.replace("_docs/review.md", "config/release.toml");
+        assert_ne!(key(&other), asks);
+        assert_eq!(
+            choice(&other).map(|choice| choice.detail()),
+            choice(ASKS).map(|choice| choice.detail())
+        );
+        // Other answers make another request too.
+        assert_ne!(key(&ASKS.replace("deny creation", "deny it")), asks);
+        // The cursor moved to another answer, the pane drawn narrower, the conversation
+        // above the heading: the same request.
+        let moved = ASKS
+            .replace("> 1. Yes, allow creation", "  1. Yes, allow creation")
+            .replace("  2. No, deny creation", "> 2. No, deny creation");
+        assert_eq!(choice(&moved).map(|choice| choice.selected), Some(2));
+        assert_eq!(key(&moved), asks);
+        let narrow = ASKS.replace(&"─".repeat(51), &"─".repeat(20)).replace(
+            "  … 124 more lines (f for full diff)",
+            "  … 124 more lines (f\n  for full diff)",
+        );
+        assert_eq!(key(&narrow), asks);
+        assert_eq!(key(&format!("Earlier reply\n\n{ASKS}")), asks);
     }
 
     #[test]
@@ -581,20 +675,23 @@ esc to cancel                             Orchestrator · Gemini 4 Carbon · hig
         let ukrainian = "Дозволити запуск команди?\n  1. Так\n▶ 2. Ні, і поясню чому\n";
         let japanese = "このファイルを作成しますか？\n❯ 1. はい\n  2. いいえ\n  3. 常に許可\n";
         assert_eq!(
-            [russian, ukrainian, japanese].map(choice),
+            [russian, ukrainian, japanese].map(|screen| choice_parts(choice(screen))),
             [
-                Some(Choice {
-                    question: "Разрешить создать этот файл?".to_string(),
-                    answers: texts(&["Да, создать", "Нет, отказать"]),
-                }),
-                Some(Choice {
-                    question: "Дозволити запуск команди?".to_string(),
-                    answers: texts(&["Так", "Ні, і поясню чому"]),
-                }),
-                Some(Choice {
-                    question: "このファイルを作成しますか？".to_string(),
-                    answers: texts(&["はい", "いいえ", "常に許可"]),
-                }),
+                Some((
+                    "Разрешить создать этот файл?".to_string(),
+                    texts(&["Да, создать", "Нет, отказать"]),
+                    1
+                )),
+                Some((
+                    "Дозволити запуск команди?".to_string(),
+                    texts(&["Так", "Ні, і поясню чому"]),
+                    2
+                )),
+                Some((
+                    "このファイルを作成しますか？".to_string(),
+                    texts(&["はい", "いいえ", "常に許可"]),
+                    1
+                )),
             ]
         );
     }

@@ -258,7 +258,7 @@ disp unlabel         снять эти подписи со всех панеле
 - **Конец сессии Codex** приходит событием SessionEnd только при штатном закрытии (или через 30 минут простоя без клиента). Убитую сессию Codex в zellij проверка процессов через 30 минут покажет как ПРЕРВАНА: окна Codex в её каталоге больше нет. В VS Code окна нет и у живой сессии, там строка останется «молчит», её снимает `disp ok -f`.
 - **Прерывание по Esc.** В Codex приходит событие Interrupt: строка становится ГОТОВО с пометкой «ход прерван» и ждёт приёмки. В Claude Code события остановки нет: строка останется «работает»; обычно её чинит уведомление о простое, а если его не было, через 30 минут проверка процессов покажет «завис».
 - **Проверка процессов молчащей сессии** (с 0.8.004) отличает долгую команду от зависшего или закрытого агента, но видит только Claude Code и Codex. Процесс Claude Code запоминает хук; у записей, сделанных до 0.8.004, его нет, и они «молчат», пока не придёт следующее событие. Gemini всегда «молчит». Порог молчания меняется через `DISP_STALE_MIN`.
-- **Antigravity CLI** (since 0.8.034) reports neither a question it asks nor an Esc in the middle of a turn nor the end of the session. Since 0.8.035 the sweep reads the zellij pane of a working or waiting agy session instead (`zellij action dump-screen`, `antigravity::choice`). A question is two or more answers numbered from 1, exactly one of them marked as selected (`>`, `❯`, `›` and the like), at the bottom of the pane. An answer may wrap onto lines indented past its number; below the last one at most four lines of hints may follow, and no part of the prompt box (a horizontal rule, a bare prompt mark). Words are not read, so any language works, and the session shows the question line, or the answers when there is none. A numbered list in a reply has no selected item, and a request of the user echoed as `> 1. …` stands above the prompt box, which agy hides while it asks, so neither is taken for a question. A question makes the session "waiting" with the notification of a permission request (`Action::Asked`); another question in its place replaces it with a notification of its own. Background work the turn waits for is kept. The session works again on the next hook event, or when two looks in different seconds, by any process, find no question (`Action::Answered`, `Session::unseen`); one look could catch a redraw. Only the session the pane shows is looked at: with a recorded process on Linux, the one running in the foreground of its terminal, so not one stopped with Ctrl+Z; otherwise the only open session in that pane. Idle and finished sessions are not looked at, since a menu then is one the user opened. A look changes the record only under the lock, waiting for it at most 200 ms, and only if the record is still open, not accepted and at the same revision (`Session::rev`, raised by every step); a hook that came in meanwhile wins. One sweep spends at most two seconds reading panes, and a zellij that did not answer is not asked again in it. `disp yes` and the "yes" buttons read the pane themselves: Enter goes only to the session the pane shows, only while a question is there, and only if it is the question the session shows, so it never reaches a draft in the prompt. Outside zellij a question still looks like work, and an interrupted turn stays "working" until the next prompt. The hook records the `agy` process; the sweep, and `disp ok`, `disp name` and `disp label` before they select, mark the session closed once that process is gone, an accepted one too (Linux only: on macOS such a session stays open until `disp ok`). The label of its pane stays until another session labels the pane or `disp unlabel` removes it: the exit is noticed late, when the pane may belong to another session or carry a title set by hand. A turn held for background work ends after `DISP_STALE_MIN` without events and without changes of its transcript or of the transcripts of its working subagents, as a Claude Code turn held for a server does.
+- **Antigravity CLI** (since 0.8.034) reports neither a question it asks nor an Esc in the middle of a turn nor the end of the session. Since 0.8.035 the sweep reads the zellij pane of a working or waiting agy session instead (`zellij action dump-screen`, `antigravity::choice`). A question is two or more answers numbered from 1, exactly one of them marked as selected (`>`, `❯`, `›` and the like), at the bottom of the pane. An answer may wrap onto lines indented past its number; below the last one at most four lines of hints may follow, and no part of the prompt box (a horizontal rule, a bare prompt mark). Words are not read, so any language works, and the session shows the question line, or the answers when there is none. The question is told apart by a digest of its whole block (`Choice::key`, kept in `Session::question_key`): from the heading above the nearest horizontal rule down to the last answer, so the file it asks about and its preview too, with the words joined anew and the mark of the selected answer left out. A narrower pane or a moved cursor leave it as it is; the same words about another file do not. A numbered list in a reply has no selected item, and a request of the user echoed as `> 1. …` stands above the prompt box, which agy hides while it asks, so neither is taken for a question. A question makes the session "waiting" with the notification of a permission request (`Action::Asked`); another question in its place, even in the same words, replaces it with a notification of its own. Background work the turn waits for is kept. The session works again on the next hook event, or when two looks in different seconds, by any process, find no question (`Action::Answered`, `Session::unseen`); one look could catch a redraw. Only the session the pane shows is looked at: one whose recorded process is neither gone, nor stopped with Ctrl+Z, nor in the background of its terminal, and the only such open session in that pane. A process in the foreground of its own terminal is not enough, since a terminal multiplexer inside the pane gives each window a terminal of its own; two such sessions in one pane are ambiguous, and neither is looked at. Idle and finished sessions are not looked at, since a menu then is one the user opened. A look changes the record only under the lock, waiting for it at most 200 ms, and only if the record is still open, not accepted and at the same revision (`Session::rev`, raised by every step); a hook that came in meanwhile wins. A sweep reads the panes before anything else, all at once and by one deadline two seconds away: a zellij that hangs costs it that time once, and the panes of another zellij are read all the same. A pane not read in time does not count as silence, so a held turn is not ended for it; a pane zellij cannot show at all does not keep the turn. The end of a held turn for silence also checks, under the lock, that the record is open, not accepted and at the same revision, so a session removed with `disp ok` meanwhile stays removed. `disp yes` and the "yes" buttons read the pane themselves. Enter goes only to a working or waiting session the pane shows, only while a question is there, only if it is the question the row showed when you chose it (the panel, the window and the tray menu pass the key they showed; `disp yes` takes the one of the record), and only with the first answer selected. So it never reaches a draft in the prompt, a menu you opened, or a question that replaced the one you read. Outside zellij a question still looks like work, and an interrupted turn stays "working" until the next prompt. The hook records the `agy` process; the sweep, and `disp ok`, `disp name` and `disp label` before they select, mark the session closed once that process is gone, an accepted one too (Linux only: on macOS such a session stays open until `disp ok`). The label of its pane stays until another session labels the pane or `disp unlabel` removes it: the exit is noticed late, when the pane may belong to another session or carry a title set by hand. A turn held for background work ends after `DISP_STALE_MIN` without events and without changes of its transcript or of the transcripts of its working subagents, as a Claude Code turn held for a server does.
 - **Агенты в контейнерах** (с 0.8.013) видны без хуков, но грубее: у Codex нет «ждёт разрешения», подзадач и субагентов не видно ни у кого. Контейнеры на другой машине (Codespaces, удалённый Docker) не видны. Агента под другим пользователем без доступа к `docker`/`podman` не видно.
 - **Работа вне агентов не видна**: ручные задачи, CI, рендеры. Для них нужен реестр задач (Backlog.md), это отдельный слой.
 
@@ -2153,6 +2153,8 @@ echo "\$*" >>"$ZQ/calls"
 case "\$*" in
   *"--session hung "*) sleep 5 ;;
   *"dump-screen -p terminal_14") cat "$ZQ/screen" ;;
+  *"dump-screen -p terminal_15") cat "$ZQ/screen15" ;;
+  *"--session spare "*"dump-screen -p terminal_3") cat "$ZQ/spare" ;;
   *list-sessions*) echo main ;;
 esac
 EOF
@@ -2209,6 +2211,34 @@ EOF
   asks "Run the tests?"
   sweep yes "$AGW"
   check "agy: вопрос виден раньше сверки — disp yes отвечает по экрану" "2" "$(enters)"
+  # A question is told by its whole block, the file and its preview too: the same words
+  # about another file are another question. Enter goes only with the first answer
+  # selected, the one a "yes" means.
+  file_asks() { # file_asks <file> [<mark of answer 1> <mark of answer 2>]
+    printf 'Create file\n──────────────────────\n%s\n    1  +  # Notes\n\nAllow creation of this file?\n%s 1. Yes, allow creation\n%s 2. No, deny creation\n\n  ↑/↓ Navigate\nesc to cancel\n' \
+      "$1" "${2:->}" "${3:- }" >"$ZQ/screen"
+  }
+  file_asks docs/review.md
+  sweep
+  notes=$(grep -c '✋' "$NOTES")
+  check "agy: вопрос о файле — ждёт" "waiting/Allow creation of this file?" "$(field "agy-$AGW" '"\(.status)/\(.detail)"')"
+  file_asks config/release.toml
+  sweep yes "$AGW"
+  check "agy: те же слова о другом файле — disp yes не отвечает до сверки" "2" "$(enters)"
+  sweep
+  check "agy: другой файл — в строке то же, уведомление новое" "Allow creation of this file?/$((notes + 1))" \
+    "$(field "agy-$AGW" .detail)/$(grep -c '✋' "$NOTES")"
+  file_asks config/release.toml " " ">"
+  sweep yes "$AGW"
+  check "agy: курсор не на первом ответе — disp yes не нажимает Enter" "2" "$(enters)"
+  sweep
+  check "agy: курсор передвинут — тот же вопрос, без уведомления" "$((notes + 1))" "$(grep -c '✋' "$NOTES")"
+  file_asks config/release.toml
+  sweep yes "$AGW"
+  check "agy: показанный вопрос на экране — Enter" "3" "$(enters)"
+  calm
+  DISP_NOW=31286 sweep
+  DISP_NOW=31287 sweep
   # Ctrl+Z: a stopped agy leaves the pane to a new conversation, and its question is not
   # the stopped one's.
   calm
@@ -2224,22 +2254,43 @@ EOF
   check "agy: в панели вопрос новой сессии — ждёт она, остановленная работает" "waiting/working" \
     "$(field "agy-$AGV" .status)/$(field "agy-$AGW" .status)"
   sweep yes "$AGW"
-  check "agy: disp yes для остановленной сессии не нажимает Enter" "2" "$(enters)"
+  check "agy: disp yes для остановленной сессии не нажимает Enter" "3" "$(enters)"
   kill -CONT "$stopped"
-  # A zellij that does not answer is waited for once in a sweep, not once per pane.
+  # A menu in the pane of a session that is done is one you opened: no "yes" for it.
+  AGI="0c1d2e3f-0000-4000-8000-00000000a700"
+  touch "$T/agy-hold7"
+  AGY_PANE=15 AGY_HOLD="$T/agy-hold7" agp "$AGI" 31295 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":true' &
+  resting=$!
+  waits_for "$AGI" done
+  printf 'Select a model\n> 1. Gemini 4 Carbon\n  2. Gemini 4 Flash\n' >"$ZQ/screen15"
+  sweep yes "$AGI"
+  sweep
+  check "agy: законченная сессия и меню в панели — ни Enter, ни ожидания" "0/done" \
+    "$(grep -c 'write -p terminal_15 13' "$ZQ/calls")/$(field "agy-$AGI" .status)"
+  # The panes of a sweep are read at once, by one deadline: a zellij that does not answer
+  # costs the sweep that time once, the panes of another zellij are read all the same, and
+  # a turn whose pane was not read in time is not taken to be silent.
   touch "$T/agy-hold6"
   AGY_ZELLIJ=hung AGY_PANE=1 AGY_HOLD="$T/agy-hold6" agp "0c1d2e3f-0000-4000-8000-00000000a701" 31300 PreInvocation &
   hung1=$!
-  AGY_ZELLIJ=hung AGY_PANE=2 AGY_HOLD="$T/agy-hold6" agp "0c1d2e3f-0000-4000-8000-00000000a702" 31300 PreInvocation &
+  AGY_ZELLIJ=hung AGY_PANE=2 AGY_HOLD="$T/agy-hold6" agp "0c1d2e3f-0000-4000-8000-00000000a702" 31301 Stop '"terminationReason":"NO_TOOL_CALL","fullyIdle":false' &
   hung2=$!
+  AGY_ZELLIJ=spare AGY_PANE=3 AGY_HOLD="$T/agy-hold6" agp "0c1d2e3f-0000-4000-8000-00000000a703" 31300 PreInvocation &
+  spare=$!
   waits_for "0c1d2e3f-0000-4000-8000-00000000a701" working
-  waits_for "0c1d2e3f-0000-4000-8000-00000000a702" working
+  for _ in $(seq 50); do [ "$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .awaiting)" = 31301 ] && break; sleep 0.1; done
+  waits_for "0c1d2e3f-0000-4000-8000-00000000a703" working
+  printf 'Allow this command?\n> 1. Yes\n  2. No\n' >"$ZQ/spare"
   started=$(date +%s%N)
-  sweep
+  DISP_NOW=31500 DISP_STALE_MIN=1 sweep
   took=$((($(date +%s%N) - started) / 1000000))
-  check "agy: zellij не отвечает — сверка ждёт его один раз" "true" "$([ "$took" -lt 3500 ] && echo true)"
-  rm -f "$T/agy-hold4" "$T/agy-hold5" "$T/agy-hold6"
-  wait "$asking" "$front" "$hung1" "$hung2"
+  check "agy: zellij не отвечает — сверка ждёт его один раз, панель другого прочитана, ход не окончен" \
+    "true/waiting/working" \
+    "$([ "$took" -lt 3500 ] && echo true)/$(field "agy-0c1d2e3f-0000-4000-8000-00000000a703" .status)/$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .status)"
+  DISP_NOW=31500 DISP_STALE_MIN=1 "$DISP" ls >/dev/null
+  check "agy: zellij нет вовсе — молчащий ход окончен" "done" "$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .status)"
+  rm -f "$T/agy-hold4" "$T/agy-hold5" "$T/agy-hold6" "$T/agy-hold7"
+  wait "$asking" "$front" "$resting" "$hung1" "$hung2" "$spare"
 else
   # Without /proc (macOS) the process is not known, and the session stays open.
   check "agy: без /proc процесс не запоминается" "null" "$(field "agy-$AGP" .process)"

@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 use std::process::Command;
+use std::time::Instant;
 
 use serde_json::Value;
 
 use crate::config::{Settings, env_nonempty};
-use crate::detect::run_with_timeout;
+use crate::detect::{Unanswered, run_until, run_with_timeout};
 use crate::model::{Session, Status};
 use crate::notify;
 use crate::text::clip;
@@ -104,6 +105,16 @@ pub fn screen(place: &str) -> Option<String> {
     run_with_timeout(action(zellij).args(["dump-screen", "-p", &format!("terminal_{pane}")]))
 }
 
+/// What the pane at `place` shows now, read by `deadline`. `Late` when zellij did not
+/// answer by then; `Failed` when the place is not a zellij pane or zellij failed.
+pub fn screen_until(place: &str, deadline: Instant) -> Result<String, Unanswered> {
+    let (zellij, pane) = target(place).ok_or(Unanswered::Failed)?;
+    run_until(
+        action(zellij).args(["dump-screen", "-p", &format!("terminal_{pane}")]),
+        deadline,
+    )
+}
+
 /// Снимает подписи диспетчера со всех панелей сессии zellij. Возвращает, сколько снято.
 pub fn clear_all(zellij: &str) -> usize {
     let labelled: Vec<String> = titles(zellij)
@@ -190,8 +201,10 @@ pub fn focus(session: &Session) -> Result<String, String> {
 /// перечитанную запись сессии.
 ///
 /// agy tells nothing of its questions, so for it the pane itself must show one now
-/// (`crate::agents::agy_question`), whatever the record says.
-pub fn approve(session: &Session) -> Result<String, String> {
+/// (`crate::agents::agy_question`), whatever the record says, and it must be the
+/// question that was shown to you: `shown` is `Session::question_key` of the row you
+/// answered, as the list showed it, and empty when it showed no question.
+pub fn approve(session: &Session, shown: &str) -> Result<String, String> {
     let agy = session.agent == crate::antigravity::AGENT;
     if !agy && (session.status != Status::Waiting || session.ended) {
         return Err(tr!(
@@ -202,7 +215,7 @@ pub fn approve(session: &Session) -> Result<String, String> {
     }
     let (mut command, _zellij, pane) = pane_action(session)?;
     if agy {
-        crate::agents::agy_question(session)?;
+        crate::agents::agy_question(session, shown)?;
     }
     command.args(["write", "-p", &format!("terminal_{pane}"), "13"]);
     match run_with_timeout(&mut command) {

@@ -291,6 +291,11 @@ pub struct Session {
     /// another process, ends the wait. Any change of the session clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unseen: Option<i64>,
+    /// The identity of the question on the screen that an agy session waits on
+    /// (`antigravity::Choice::key`). Two questions with the same words, about two files,
+    /// are told apart by it, and Enter goes only to the question that was shown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question_key: String,
     /// How many times the session has changed state (`hook::step`): every event of a
     /// hook and every change the sweep makes counts, several in one second too. The sweep
     /// compares it to tell whether the record is still the one it looked at.

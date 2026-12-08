@@ -89,6 +89,9 @@ pub struct Entry {
     pub info: Vec<String>,
     /// Кнопки: подпись и действие.
     pub actions: Vec<(String, Action)>,
+    /// The key of the question the menu shows for the session (`Session::question_key`):
+    /// "yes" answers that question and no other.
+    pub question: String,
 }
 
 /// Группа сессий в меню.
@@ -238,6 +241,7 @@ fn entry(row: &Row, now: i64) -> Entry {
         text,
         info,
         actions,
+        question: s.question_key.clone(),
     }
 }
 

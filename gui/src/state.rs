@@ -370,10 +370,16 @@ impl State {
 
     /// Отвечает агенту выбранной сессии вариантом по умолчанию.
     fn approve(&mut self) {
+        // The question the row showed: Enter must answer that one, not another that a
+        // sweep elsewhere found meanwhile.
+        let shown = self
+            .selected_row()
+            .map(|row| row.session.question_key.clone())
+            .unwrap_or_default();
         let Some((_board, lock, row)) = self.fresh() else {
             return;
         };
-        match panes::approve(&row.session) {
+        match panes::approve(&row.session, &shown) {
             Ok(text) => self.notify(text, false),
             Err(text) => self.notify(text, true),
         }
