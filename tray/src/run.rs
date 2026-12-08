@@ -144,10 +144,7 @@ impl App {
             (Action::Quit, _) => return Flow::Quit,
             (Action::Open, _) => (actions::open_panel(), String::new()),
             (_, Some(key)) => match self.tray.entry(key) {
-                Some(entry) => (
-                    actions::on_session(&action, &entry.path, &entry.question),
-                    entry.text.clone(),
-                ),
+                Some(entry) => (actions::on_session(&action, &entry.path), entry.text.clone()),
                 None => (Err(actions::gone()), String::new()),
             },
             (_, None) => return Flow::Go,
