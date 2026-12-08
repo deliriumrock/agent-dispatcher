@@ -156,8 +156,7 @@ pub struct SubAgent {
     /// Когда агент последний раз что-то записал, unix-секунды.
     #[serde(default)]
     pub updated: i64,
-    /// The agent's own log: the transcript of an Antigravity CLI subagent, as its events
-    /// name it, or the rollout of a Codex child agent.
+    /// The transcript of the agent, when its own events name it (Antigravity CLI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
 }
@@ -287,6 +286,12 @@ pub struct Session {
     /// which of a start and an end in the same second came first.
     #[serde(default, skip_serializing_if = "is_false")]
     pub turn_over: bool,
+    /// The turn in which a thread of `asks` asked, as the hook named it (`turn_id`), by
+    /// the thread. Codex reports the end of a child agent to no hook: the sweep closes
+    /// the request once the rollout of that thread shows this very turn completed or
+    /// aborted (`crate::agents`).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub ask_turns: IndexMap<String, String>,
     /// Контейнер, в котором идёт сессия (начало его идентификатора), если её ведёт
     /// наблюдатель (`crate::observe`), а не хуки.
     #[serde(default, skip_serializing_if = "Option::is_none")]

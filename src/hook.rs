@@ -315,6 +315,10 @@ pub fn step(
                 s.turn_over = true;
             }
             s.asks.insert(thread.clone(), detail.clone());
+            match text_of(payload, &["turn_id"]) {
+                turn if turn.is_empty() => s.ask_turns.shift_remove(&thread),
+                turn => s.ask_turns.insert(thread.clone(), turn),
+            };
             s.status = Status::Waiting;
             s.detail = detail;
             s.accepted = false;
@@ -488,6 +492,7 @@ pub fn step(
         s.tsrc = Some("agent".to_string());
     }
 
+    s.ask_turns.retain(|thread, _| s.asks.contains_key(thread));
     let ended = action == Action::End;
     let event = (from != s.status.as_str() || ended).then(|| JournalEvent {
         ts: ctx.now,
@@ -1031,6 +1036,56 @@ mod tests {
 
     fn newton() -> Value {
         json!({"tool_name": "exec_command", "agent_id": "child-1", "agent_type": "default"})
+    }
+
+    #[test]
+    fn the_turn_of_a_request_is_kept_while_it_is_open() {
+        let started = apply(
+            None,
+            "UserPromptSubmit",
+            json!({"prompt": "x"}),
+            &codex(1000),
+        );
+        let ask = |turn: &str| json!({"tool_name": "exec_command", "agent_id": "child-1", "agent_type": "default", "turn_id": turn});
+        let asked = apply(
+            Some(&started.state),
+            "PermissionRequest",
+            ask("turn-a"),
+            &codex(1100),
+        );
+        assert_eq!(
+            asked.state.ask_turns.get("child-1").map(String::as_str),
+            Some("turn-a")
+        );
+        // The same thread asks again in its next turn: the request is of that turn now.
+        let again = apply(
+            Some(&asked.state),
+            "PermissionRequest",
+            ask("turn-b"),
+            &codex(1200),
+        );
+        assert_eq!(
+            again.state.ask_turns.get("child-1").map(String::as_str),
+            Some("turn-b")
+        );
+        // A request without a turn keeps none, and a closed request takes its turn along.
+        let bare = json!({"tool_name": "exec_command", "agent_id": "child-1"});
+        let unknown = apply(
+            Some(&again.state),
+            "PermissionRequest",
+            bare.clone(),
+            &codex(1300),
+        );
+        assert!(unknown.state.ask_turns.is_empty());
+        let asked = apply(
+            Some(&unknown.state),
+            "PermissionRequest",
+            ask("turn-c"),
+            &codex(1400),
+        );
+        let answered = apply(Some(&asked.state), "PostToolUse", bare, &codex(1410));
+        assert!(answered.state.asks.is_empty());
+        assert!(answered.state.ask_turns.is_empty());
     }
 
     #[test]

@@ -459,6 +459,122 @@ fn rollouts(sessions: &Path, since: i64) -> Vec<PathBuf> {
     found
 }
 
+/// Whether the rollout of Codex thread `thread` in the catalog `sessions` shows its turn
+/// `turn` completed or aborted. The rollout of a thread is found by its name, which
+/// ends with the thread id, whatever agent started the thread, so a grandchild agent is
+/// found as well. The rollout is read once and then only as it grows.
+pub(crate) fn codex_turn_ended(sessions: &Path, thread: &str, turn: &str) -> bool {
+    /// What was read of a rollout: up to which byte, and the turns that ended there.
+    struct Read {
+        offset: u64,
+        ended: HashSet<String>,
+    }
+    static PATHS: LazyLock<Mutex<HashMap<String, PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static READS: LazyLock<Mutex<HashMap<PathBuf, Read>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    if thread.is_empty() || turn.is_empty() {
+        return false;
+    }
+    let known = PATHS
+        .lock()
+        .ok()
+        .and_then(|paths| paths.get(thread).cloned());
+    let Some(rollout) = known.or_else(|| codex_rollout(sessions, thread)) else {
+        return false;
+    };
+    if let Ok(mut paths) = PATHS.lock() {
+        paths.insert(thread.to_string(), rollout.clone());
+    }
+    let Ok(mut reads) = READS.lock() else {
+        return false;
+    };
+    let read = reads.entry(rollout.clone()).or_insert_with(|| Read {
+        offset: 0,
+        ended: HashSet::new(),
+    });
+    let Ok(mut file) = File::open(&rollout) else {
+        return false;
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if len < read.offset {
+        read.offset = 0;
+        read.ended.clear();
+    }
+    let mut fresh = Vec::new();
+    if file.seek(SeekFrom::Start(read.offset)).is_ok() && file.read_to_end(&mut fresh).is_ok() {
+        // A line still being written is read the next time, whole.
+        let whole = fresh
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1);
+        for line in String::from_utf8_lossy(&fresh[..whole]).lines() {
+            if !line.contains("task_complete") && !line.contains("turn_aborted") {
+                continue;
+            }
+            if let Some(ended) = ended_turn(line) {
+                read.ended.insert(ended);
+            }
+        }
+        read.offset += whole as u64;
+    }
+    read.ended.contains(turn)
+}
+
+/// The turn that a line of a Codex rollout ends: `turn_id` of `task_complete` or
+/// `turn_aborted`.
+fn ended_turn(line: &str) -> Option<String> {
+    let record: Value = serde_json::from_str(line).ok()?;
+    if record.get("type")? != "event_msg" {
+        return None;
+    }
+    let payload = record.get("payload")?;
+    let kind = payload.get("type")?.as_str()?;
+    if kind != "task_complete" && kind != "turn_aborted" {
+        return None;
+    }
+    Some(payload.get("turn_id")?.as_str()?.to_string())
+}
+
+/// The rollout of Codex thread `thread`: `rollout-<time>-<thread>.jsonl` in a folder of
+/// the day it started, the latest days looked at first.
+fn codex_rollout(sessions: &Path, thread: &str) -> Option<PathBuf> {
+    let suffix = format!("-{thread}.jsonl");
+    let numbered = |dir: &Path| -> Vec<PathBuf> {
+        let mut found: Vec<(u32, PathBuf)> = fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let number = entry.file_name().to_str()?.parse().ok()?;
+                        Some((number, entry.path()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        found.into_iter().map(|(_, path)| path).collect()
+    };
+    for year in numbered(sessions) {
+        for month in numbered(&year) {
+            for day in numbered(&month) {
+                let Ok(files) = fs::read_dir(&day) else {
+                    continue;
+                };
+                let found = files.flatten().map(|file| file.path()).find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
+                });
+                if found.is_some() {
+                    return found;
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Время изменения файла, unix-секунды.
 fn modified(path: &Path) -> Option<i64> {
     let time = fs::metadata(path).ok()?.modified().ok()?;
@@ -554,7 +670,7 @@ pub(crate) fn codex_children(
                 updated
             },
             updated,
-            transcript: Some(rollout.to_string_lossy().into_owned()),
+            transcript: None,
         });
     }
     out
@@ -619,41 +735,23 @@ fn codex_child(rollout: &Path) -> Option<Child> {
     child
 }
 
-/// Whether the turn of a Codex session is over by its rollout: its last turn event is
-/// `task_complete` or `turn_aborted`. A rollout that is only silent, or shows no turn at
-/// all, does not count.
-pub(crate) fn codex_turn_over(rollout: &Path) -> bool {
-    matches!(
-        codex_turn(rollout).0.as_deref(),
-        Some("task_complete" | "turn_aborted")
-    )
-}
-
 /// Идёт ли ход в сессии Codex: последнее из `task_started`, `task_complete`,
-/// `turn_aborted` в журнале.
+/// `turn_aborted` в журнале. Пока журнал не менялся, ответ берётся из памяти.
 fn codex_state(rollout: &Path) -> State {
-    let (last, whole) = codex_turn(rollout);
-    turn_state(last.as_deref(), whole)
-}
-
-/// The last turn event of a Codex rollout, and whether the whole rollout was read. While
-/// the rollout does not change, the answer comes from memory.
-fn codex_turn(rollout: &Path) -> (Option<String>, bool) {
     type Stamp = (u64, SystemTime);
-    type Turn = (Option<String>, bool);
-    static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, Turn)>>> =
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, State)>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let stamp = fs::metadata(rollout)
         .ok()
         .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
     if let Some(stamp) = stamp
-        && let Some((known, turn)) = CACHE
+        && let Some((known, state)) = CACHE
             .lock()
             .ok()
             .and_then(|cache| cache.get(rollout).cloned())
         && known == stamp
     {
-        return turn;
+        return state;
     }
     let (lines, whole) = tail_lines(rollout, TAIL_BYTES);
     // Слова могут встретиться и в тексте сообщения: событием считается только тип.
@@ -665,10 +763,11 @@ fn codex_turn(rollout: &Path) -> (Option<String>, bool) {
             .flatten()
             .filter(|kind| TURN_EVENTS.contains(&kind.as_str()))
     });
+    let state = turn_state(last.as_deref(), whole);
     if let (Some(stamp), Ok(mut cache)) = (stamp, CACHE.lock()) {
-        cache.insert(rollout.to_path_buf(), (stamp, (last.clone(), whole)));
+        cache.insert(rollout.to_path_buf(), (stamp, state.clone()));
     }
-    (last, whole)
+    state
 }
 
 /// Состояние сессии Codex по последнему событию хода; `whole` — журнал прочитан целиком.
