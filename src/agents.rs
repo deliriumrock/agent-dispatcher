@@ -67,12 +67,11 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
     };
     for (file, session) in open {
         if session.agent == "codex" {
-            let sessions = codex_home.join("sessions");
             let over: Vec<(String, String)> = session
                 .ask_turns
                 .iter()
                 .filter(|(thread, _)| !thread.is_empty() && session.asks.contains_key(*thread))
-                .filter(|(thread, turn)| observe::codex_turn_ended(&sessions, thread, turn))
+                .filter(|(thread, turn)| observe::codex_turn_ended(codex_home, thread, turn))
                 .map(|(thread, turn)| (thread.clone(), turn.clone()))
                 .collect();
             if !over.is_empty() {
@@ -851,6 +850,96 @@ mod tests {
         assert!(fs::write(&early, grown).is_ok());
         sweep_at(&store, &settings, now, &scratch.0.join("codex"));
         assert_eq!(state("p36-early"), (Status::Done, 0, 0));
+    }
+
+    #[test]
+    fn a_request_closes_by_whichever_rollout_of_the_thread_ends_its_turn() {
+        let scratch = Scratch::new("codexrollouts");
+        let (store, settings) = scratch.store();
+        let codex = scratch.0.join("codex");
+        let event = |kind: &str, turn: &str| {
+            format!(r#"{{"type":"event_msg","payload":{{"type":"{kind}","turn_id":"{turn}"}}}}"#)
+                + "\n"
+        };
+        let started = |turn: &str| event("task_started", turn);
+        let now = 2_000_000_000;
+        let ask = |id: &str, thread: &str, turn: &str| {
+            let file = store.session_file("codex", id);
+            assert!(
+                store::write_session(&file, &codex_asking(id, thread, Some(turn), now)).is_ok()
+            );
+        };
+        // A revert goes on in a new rollout of the thread; the abort is there.
+        scratch.write(
+            "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-rev.jsonl",
+            &started("rv1"),
+        );
+        scratch.write(
+            "codex/sessions/2026/12/08/rollout-2026-12-08T09-00-00-c36-rev_r36-again.jsonl",
+            &(started("rv1") + &event("turn_aborted", "rv1")),
+        );
+        ask("p36-rev", "c36-rev", "rv1");
+        // An archived thread: its rollouts are all in archived_sessions.
+        scratch.write(
+            "codex/archived_sessions/rollout-2026-12-07T08-47-26-c36-arch.jsonl",
+            &(started("ar1") + &event("turn_aborted", "ar1")),
+        );
+        ask("p36-arch", "c36-arch", "ar1");
+        // Another thread whose id only starts like it does not count.
+        scratch.write(
+            "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-arch2.jsonl",
+            &event("turn_aborted", "ar2"),
+        );
+        ask("p36-arch2", "c36-arch", "ar2");
+        // A thread of real Codex, with the day of its making in its id (a UUIDv7).
+        let real = "01a24f41-de3c-7091-a8f2-7bb0c6c0fa9a";
+        scratch.write(
+            &format!("codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-{real}.jsonl"),
+            &(started("re1") + &event("turn_aborted", "re1")),
+        );
+        ask("p36-real", real, "re1");
+        // A last message longer than what is kept of a line, and the output of a tool
+        // that quotes the end of the turn without being one.
+        let quoted = format!(
+            r#"{{"type":"response_item","payload":{{"type":"function_call_output","output":"{}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"turn_aborted\",\"turn_id\":\"lg1\"}}}}"}}}}"#,
+            "x".repeat(100_000)
+        ) + "\n";
+        let long = "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-long.jsonl";
+        let log = scratch.write(long, &(started("lg1") + &quoted));
+        ask("p36-long", "c36-long", "lg1");
+        // A rollout read once and then moved to the archive, where the turn ends.
+        let moving = scratch.write(
+            "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-move.jsonl",
+            &started("mv1"),
+        );
+        ask("p36-move", "c36-move", "mv1");
+
+        sweep_at(&store, &settings, now, &codex);
+        let state = |id: &str| {
+            let session = store::read_session(&store.session_file("codex", id)).unwrap_or_default();
+            (session.status, session.asks.len())
+        };
+        assert_eq!(state("p36-rev"), (Status::Done, 0));
+        assert_eq!(state("p36-arch"), (Status::Done, 0));
+        assert_eq!(state("p36-arch2"), (Status::Waiting, 1));
+        assert_eq!(state("p36-real"), (Status::Done, 0));
+        assert_eq!(state("p36-long"), (Status::Waiting, 1));
+        assert_eq!(state("p36-move"), (Status::Waiting, 1));
+
+        let ended = format!(
+            r#"{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"lg1","last_agent_message":"{}"}}}}"#,
+            "y".repeat(100_000)
+        ) + "\n";
+        let grown = fs::read_to_string(&log).unwrap_or_default() + &ended;
+        assert!(fs::write(&log, grown).is_ok());
+        let archived = codex.join("archived_sessions/rollout-2026-12-07T08-47-26-c36-move.jsonl");
+        assert!(fs::rename(&moving, &archived).is_ok());
+        let grown =
+            fs::read_to_string(&archived).unwrap_or_default() + &event("turn_aborted", "mv1");
+        assert!(fs::write(&archived, grown).is_ok());
+        sweep_at(&store, &settings, now, &codex);
+        assert_eq!(state("p36-long"), (Status::Done, 0));
+        assert_eq!(state("p36-move"), (Status::Done, 0));
     }
 
     #[test]

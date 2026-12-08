@@ -532,7 +532,7 @@ check "и об этом пришло уведомление" "$((before + 1))" "
 CX="019a0000-0000-7000-8000-0000000c0de9"
 ev codex "{\"session_id\":\"$CX\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Проверь ошибки\"}" "${Z[@]}"
 mkdir -p "$CODEX_HOME/sessions/2026/11/22"
-printf '%s\n%s\n' "{\"type\":\"session_meta\",\"payload\":{\"id\":\"child-1\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"$CX\",\"agent_path\":\"/root/errors\",\"agent_nickname\":\"Newton\"}}}}}" '{"type":"event_msg","payload":{"type":"task_started"}}' >"$CODEX_HOME/sessions/2026/11/22/rollout-x-child-1.jsonl"
+printf '%s\n%s\n' "{\"type\":\"session_meta\",\"payload\":{\"id\":\"child-1\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"$CX\",\"agent_path\":\"/root/errors\",\"agent_nickname\":\"Newton\"}}}}}" '{"type":"event_msg","payload":{"type":"task_started"}}' >"$CODEX_HOME/sessions/2026/11/22/rollout-2026-11-22T10-00-00-child-1.jsonl"
 has "дочерний агент Codex виден под сессией" "└ ● Newton: errors" "$("$DISP" ls)"
 # A child agent asks for permission in the session of its parent, with its own thread in
 # agent_id. The session waits until that thread goes on, whatever the parent does meanwhile.
@@ -561,7 +561,7 @@ check "агент получил ответ, родитель продолжае
 # Codex reports no end of a child agent: a turn aborted while the agent asked leaves its
 # request open. The sweep closes it by the rollout of the agent, once that shows the very
 # turn of the request completed or aborted.
-CR="$CODEX_HOME/sessions/2026/11/22/rollout-x-child-1.jsonl"
+CR="$CODEX_HOME/sessions/2026/11/22/rollout-2026-11-22T10-00-00-child-1.jsonl"
 turn() { printf '{"type":"event_msg","payload":{"type":"%s","turn_id":"%s"}}\n' "$1" "$2" >>"$CR"; }
 asked() { cx "$1" PermissionRequest "\"tool_name\":\"exec_command\",\"agent_id\":\"child-1\",\"agent_type\":\"default\",\"turn_id\":\"$2\""; }
 asked 22400 t-1
@@ -578,10 +578,12 @@ asked 22440 t-3
 turn task_complete t-2
 DISP_NOW=22450 "$DISP" ls >/dev/null
 check "конец прежнего хода агента не закрывает запрос из нового" "waiting" "$(field "codex-$CX" .status)"
+# A revert goes on in a new rollout of the thread, and the turn ends there.
+CR="$CODEX_HOME/sessions/2026/11/22/rollout-2026-11-22T10-05-00-child-1_r-2.jsonl"
 turn task_started t-3
 turn turn_aborted t-3
 DISP_NOW=22460 "$DISP" ls >/dev/null
-check "ход нового запроса прерван: запрос закрыт" "done" "$(field "codex-$CX" .status)"
+check "ход нового запроса прерван в журнале после отката: запрос закрыт" "done" "$(field "codex-$CX" .status)"
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code перечисляет на конце хода фоновые задачи: когда они кончатся, он сам продолжит
