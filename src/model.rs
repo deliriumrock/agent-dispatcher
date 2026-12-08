@@ -286,6 +286,28 @@ pub struct Session {
     /// which of a start and an end in the same second came first.
     #[serde(default, skip_serializing_if = "is_false")]
     pub turn_over: bool,
+    /// When the sweep first found no question on the pane of an agy session that waits on
+    /// one (`crate::agents`). A second look without it, in a later second and possibly by
+    /// another process, ends the wait. Any change of the session clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen: Option<i64>,
+    /// The identity of the question on the screen that an agy session waits on
+    /// (`antigravity::Choice::key`). Two questions with the same words, about two files,
+    /// are told apart by it, and Enter goes only to the question that was shown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question_key: String,
+    /// The number of that question: every question the session starts to wait on gets
+    /// the next one, the same question asked again included, and keeps it while it stays
+    /// open. A "yes" chosen for one request does not answer a later one in the same
+    /// words. A record removed (`disp gc`) and made anew counts from the start again, so
+    /// a question is told by the start of its record too (`shown_question`).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub question_no: u64,
+    /// How many times the session has changed state (`hook::step`): every event of a
+    /// hook and every change the sweep makes counts, several in one second too. The sweep
+    /// compares it to tell whether the record is still the one it looked at.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev: i64,
     /// Контейнер, в котором идёт сессия (начало его идентификатора), если её ведёт
     /// наблюдатель (`crate::observe`), а не хуки.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -296,6 +318,25 @@ pub struct Session {
 }
 
 impl Session {
+    /// What tells the question on the screen that this session waits on from any other:
+    /// the start of the record, the number of the question and its key (`started`,
+    /// `question_no`, `question_key`); empty without one. A list hands it to
+    /// `panes::approve` as the question its row showed.
+    ///
+    /// `disp gc` removes a record only a second or more after its last change, so a
+    /// record made anew in its place starts later than any question of the removed one
+    /// was seen, and its questions are not taken for those.
+    pub fn shown_question(&self) -> String {
+        if self.question_key.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}.{}#{}",
+                self.started, self.question_no, self.question_key
+            )
+        }
+    }
+
     /// Короткий идентификатор для таблицы и команд.
     pub fn short_id(&self) -> String {
         short_id(&self.session_id)
@@ -366,6 +407,11 @@ where
 
 /// Ноль не записывается в файл: поле со счётчиком появляется, только когда он не пуст.
 fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
+/// A counter that has not counted anything is not written to the file.
+fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 

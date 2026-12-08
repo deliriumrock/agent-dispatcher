@@ -241,11 +241,14 @@ fn execute(command: Command, app: &mut App, paths: &Paths) {
             }
         }
         Command::Approve => {
-            // Нажатие уходит в панель агента: решаем по только что перечитанной записи.
-            let Some((_board, _lock, row)) = fresh(app) else {
+            // The question the row showed: Enter must answer that one, not another that
+            // a sweep elsewhere found meanwhile. `panes::approve` reads the record again
+            // under the lock.
+            let Some(row) = app.selected_row() else {
                 return;
             };
-            match panes::approve(&row.session) {
+            let (path, shown) = (row.path.clone(), row.session.shown_question());
+            match panes::approve(&path, &shown) {
                 Ok(text) => app.notify(text, false),
                 Err(text) => app.notify(text, true),
             }

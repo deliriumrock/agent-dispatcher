@@ -67,6 +67,12 @@ pub enum Action {
     Interrupt,
     /// Сессия закрыта.
     End,
+    /// The pane of the session shows a question for it: payload `question`, the detail
+    /// to show. No hook reports this; the sweep reads it from the screen of agy, which
+    /// tells its hooks nothing of its questions (`crate::agents`).
+    Asked,
+    /// The question seen on the pane is gone from it.
+    Answered,
 }
 
 impl Action {
@@ -180,6 +186,7 @@ pub fn step(
     }
     s.updated = ctx.now;
     s.ended = false;
+    s.rev = s.rev.wrapping_add(1);
 
     // Ход, который ждал фоновой работы, продолжился или кончился: ждать больше нечего.
     // Инструменты и субагенты ожидание не прерывают: это работа тех же агентов. Не прерывает
@@ -188,6 +195,8 @@ pub fn step(
     let paused = s.awaiting.is_some();
     let idle_notice =
         action == Action::Notice && text_of(payload, &["notification_type"]) == "idle_prompt";
+    // A question on the screen stops the turn for a while, but the background work it
+    // waits for goes on.
     if !matches!(
         action,
         Action::Tool
@@ -195,6 +204,8 @@ pub fn step(
             | Action::SubagentDown
             | Action::TaskNew
             | Action::TaskDone
+            | Action::Asked
+            | Action::Answered
     ) && !idle_notice
     {
         s.awaiting = None;
@@ -211,7 +222,11 @@ pub fn step(
     // The session itself goes on: a turn it ended while a child agent waited is no longer
     // its last word. A request from the agent itself continues the turn, too.
     if action == Action::Prompt
-        || (thread.is_empty() && matches!(action, Action::Tool | Action::Ask))
+        || (thread.is_empty()
+            && matches!(
+                action,
+                Action::Tool | Action::Ask | Action::Asked | Action::Answered
+            ))
         || s.asks.is_empty()
     {
         s.turn_over = false;
@@ -318,6 +333,32 @@ pub fn step(
             s.status = Status::Waiting;
             s.detail = detail;
             s.accepted = false;
+        }
+        Action::Asked => {
+            let detail = clip(&oneline(&text_of(payload, &["question"])), 80);
+            let key = text_of(payload, &["key"]);
+            // Another question in place of the one shown is news as well, even in the
+            // same words: about another file, say. Each gets a number of its own.
+            if before != Status::Waiting || s.detail != detail || s.question_key != key {
+                note_text = Some(waiting_note(&label, who, &detail, place));
+                s.question_no = s.question_no.wrapping_add(1);
+            }
+            s.asks.insert(String::new(), detail.clone());
+            s.status = Status::Waiting;
+            s.detail = detail;
+            s.question_key = key;
+            s.accepted = false;
+        }
+        Action::Answered => {
+            s.asks.shift_remove("");
+            match s.asks.values().last() {
+                Some(asked) => s.detail = asked.clone(),
+                None if before == Status::Waiting => {
+                    s.status = Status::Working;
+                    s.detail.clear();
+                }
+                None => {}
+            }
         }
         Action::Notice => {
             let kind = text_of(payload, &["notification_type"]);
@@ -488,6 +529,20 @@ pub fn step(
         s.tsrc = Some("agent".to_string());
     }
 
+    // The key of a question on the screen goes with the session's own request.
+    if !s.asks.contains_key("") {
+        s.question_key.clear();
+    }
+    // A look that missed the question on the screen (`Session::unseen`) still counts
+    // while that very question stays open: an event of a child agent leaves it as it is,
+    // so the next look without the question ends it. A look that saw the question, or
+    // anything that closed it, starts the count anew.
+    let same_question = old.is_some_and(|old| {
+        old.asks.contains_key("") && s.asks.contains_key("") && old.question_key == s.question_key
+    });
+    if action == Action::Asked || !same_question {
+        s.unseen = None;
+    }
     let ended = action == Action::End;
     let event = (from != s.status.as_str() || ended).then(|| JournalEvent {
         ts: ctx.now,
@@ -1031,6 +1086,105 @@ mod tests {
 
     fn newton() -> Value {
         json!({"tool_name": "exec_command", "agent_id": "child-1", "agent_type": "default"})
+    }
+
+    #[test]
+    fn a_question_on_the_screen_is_news_once_per_question() {
+        let ctx = Context {
+            agent: antigravity::AGENT.to_string(),
+            sid: "s".to_string(),
+            place: "zellij:main#7".to_string(),
+            now: 200,
+            ..Context::default()
+        };
+        let working = Session {
+            status: Status::Working,
+            awaiting: Some(110),
+            held: 1,
+            ..Session::default()
+        };
+        let ask_about = |old: &Session, question: &str, key: &str| {
+            let mut payload = Map::new();
+            payload.insert("question".to_string(), question.into());
+            payload.insert("key".to_string(), key.into());
+            step(Some(old), &payload, Action::Asked, &ctx)
+        };
+        let ask = |old: &Session, question: &str| ask_about(old, question, question);
+        let asked = ask(&working, "Create this file?");
+        assert_eq!(asked.state.status, Status::Waiting);
+        assert!(asked.note.is_some());
+        assert_eq!(asked.state.rev, working.rev + 1);
+        let again = ask(&asked.state, "Create this file?");
+        assert!(again.note.is_none());
+        // The same question still open keeps its number; another one gets the next.
+        assert_eq!(again.state.question_no, asked.state.question_no);
+        assert_eq!(asked.state.question_no, working.question_no + 1);
+        let other = ask(&again.state, "Overwrite the file?");
+        assert!(
+            other
+                .note
+                .is_some_and(|note| note.text.contains("Overwrite the file?"))
+        );
+        // The same words about another file: news again, and the key follows.
+        let same_words = ask_about(&other.state, "Overwrite the file?", "another file");
+        assert!(same_words.note.is_some());
+        assert_eq!(same_words.state.question_key, "another file");
+        let answered = step(Some(&same_words.state), &Map::new(), Action::Answered, &ctx);
+        assert_eq!(
+            (
+                answered.state.status,
+                answered.state.awaiting,
+                answered.state.held,
+                answered.state.asks.is_empty(),
+                answered.state.question_key.is_empty()
+            ),
+            (Status::Working, Some(110), 1, true, true)
+        );
+        // Asked again after it was answered: the same words and key, a new number.
+        let anew = ask_about(&answered.state, "Overwrite the file?", "another file");
+        assert!(anew.note.is_some());
+        assert_eq!(anew.state.question_key, same_words.state.question_key);
+        assert_eq!(anew.state.question_no, same_words.state.question_no + 1);
+    }
+
+    #[test]
+    fn a_look_that_missed_the_question_counts_while_it_stays_open() {
+        let ctx = Context {
+            agent: antigravity::AGENT.to_string(),
+            sid: "s".to_string(),
+            place: "zellij:main#7".to_string(),
+            now: 300,
+            ..Context::default()
+        };
+        let mut payload = Map::new();
+        payload.insert("question".to_string(), "Run the tests?".into());
+        payload.insert("key".to_string(), "k1".into());
+        let working = Session {
+            status: Status::Working,
+            ..Session::default()
+        };
+        let mut missed = step(Some(&working), &payload, Action::Asked, &ctx).state;
+        missed.unseen = Some(290);
+        // A tool of a child agent leaves the session's own question open: the look that
+        // missed it still counts.
+        let child = step(
+            Some(&missed),
+            &json!({"agent_id": "child-1"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            Action::Tool,
+            &ctx,
+        );
+        assert_eq!(
+            (child.state.status, child.state.unseen),
+            (Status::Waiting, Some(290))
+        );
+        // A look that saw the question, and the session's own tool, start anew.
+        let seen = step(Some(&child.state), &payload, Action::Asked, &ctx);
+        assert_eq!(seen.state.unseen, None);
+        let own = step(Some(&child.state), &Map::new(), Action::Tool, &ctx);
+        assert_eq!((own.state.unseen, own.state.asks.is_empty()), (None, true));
     }
 
     #[test]
