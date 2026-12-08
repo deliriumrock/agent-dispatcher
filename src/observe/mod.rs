@@ -470,8 +470,10 @@ const LINE_HEAD: usize = 64 * 1024;
 /// started the thread, so a grandchild agent is found as well. A thread may have more
 /// than one: a revert goes on in a new rollout, `rollout-<time>-<thread>_<rollout>.jsonl`,
 /// and the end of the turn may be in either. Archiving moves them all to
-/// `archived_sessions`, which is looked at when `sessions` has none. They are found anew
-/// every time, so a rollout that appeared or moved since is read too.
+/// `archived_sessions`, which is looked at when `sessions` has none, and in either
+/// folder Codex compresses a rollout it has not touched for a week (`.jsonl.zst`). They
+/// are found anew every time, so a rollout that appeared, moved or was compressed since
+/// is read too.
 pub(crate) fn codex_turn_ended(codex_home: &Path, thread: &str, turn: &str) -> bool {
     if thread.is_empty() || turn.is_empty() {
         return false;
@@ -485,9 +487,12 @@ pub(crate) fn codex_turn_ended(codex_home: &Path, thread: &str, turn: &str) -> b
 
 /// Whether rollout `rollout` shows turn `turn` completed or aborted. A rollout is read
 /// once and then only as it grows, in pieces: of a line only its head is kept
-/// (`LINE_HEAD`), and a line still being written is read the next time, whole.
+/// (`LINE_HEAD`), and a line still being written is read the next time, whole. A
+/// rollout Codex compressed (`.jsonl.zst`, one it has not touched for a week) no longer
+/// grows: it is decompressed as it is read, once.
 fn turn_ended_in(rollout: &Path, turn: &str) -> bool {
-    /// What was read of a rollout: up to which byte, and the turns that ended there.
+    /// What was read of a rollout: up to which byte, and the turns that ended there. For
+    /// a compressed rollout, the size it had when it was read.
     struct Read {
         offset: u64,
         ended: HashSet<String>,
@@ -504,17 +509,47 @@ fn turn_ended_in(rollout: &Path, turn: &str) -> bool {
     let Ok(file) = File::open(rollout) else {
         return read.ended.contains(turn);
     };
-    if file.metadata().map_or(0, |meta| meta.len()) < read.offset {
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    if is_compressed(rollout) {
+        if read.offset != len {
+            read.ended.clear();
+            if let Ok(decoder) = ruzstd::decoding::StreamingDecoder::new(file) {
+                scan_ended(
+                    &mut BufReader::with_capacity(LINE_HEAD, decoder),
+                    &mut read.ended,
+                );
+            }
+            read.offset = len;
+        }
+        return read.ended.contains(turn);
+    }
+    if len < read.offset {
         read.offset = 0;
         read.ended.clear();
     }
     let mut reader = BufReader::with_capacity(LINE_HEAD, file);
-    if reader.seek(SeekFrom::Start(read.offset)).is_err() {
-        return read.ended.contains(turn);
+    if reader.seek(SeekFrom::Start(read.offset)).is_ok() {
+        read.offset += scan_ended(&mut reader, &mut read.ended);
     }
+    read.ended.contains(turn)
+}
+
+/// Whether `rollout` is one Codex compressed: `.jsonl.zst`.
+fn is_compressed(rollout: &Path) -> bool {
+    rollout
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+/// Reads the lines of a rollout from `reader` and adds the turns they end to `ended`.
+/// Of a line only its first `LINE_HEAD` bytes are kept. Returns how many bytes the
+/// whole lines took: a last line without its end is left for the next time.
+fn scan_ended(reader: &mut impl BufRead, ended: &mut HashSet<String>) -> u64 {
     let mut head = Vec::new();
     let mut long = false;
-    let mut at = read.offset;
+    let mut at = 0;
+    let mut whole = 0;
     loop {
         let (used, complete) = match reader.fill_buf() {
             Ok(chunk) if !chunk.is_empty() => {
@@ -530,15 +565,15 @@ fn turn_ended_in(rollout: &Path, turn: &str) -> bool {
         reader.consume(used);
         at += used as u64;
         if complete {
-            if let Some(ended) = ended_turn(&head, long) {
-                read.ended.insert(ended);
+            if let Some(turn) = ended_turn(&head, long) {
+                ended.insert(turn);
             }
             head.clear();
             long = false;
-            read.offset = at;
+            whole = at;
         }
     }
-    read.ended.contains(turn)
+    whole
 }
 
 /// The turn that a line of a Codex rollout ends: `turn_id` of `task_complete` or
@@ -617,7 +652,7 @@ fn dated_rollouts(sessions: &Path, thread: &str) -> Vec<PathBuf> {
 
 /// The rollouts of Codex thread `thread` right in folder `dir`, by the names Codex
 /// gives them: `rollout-<time>-<thread>.jsonl`, or `…-<thread>_<rollout>.jsonl` for one
-/// a revert started.
+/// a revert started, and either with `.zst` after it once Codex compressed it.
 fn rollouts_in(dir: &Path, thread: &str) -> Vec<PathBuf> {
     let Ok(files) = fs::read_dir(dir) else {
         return Vec::new();
@@ -629,10 +664,10 @@ fn rollouts_in(dir: &Path, thread: &str) -> Vec<PathBuf> {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 return false;
             };
-            let Some(core) = name
-                .strip_prefix("rollout-")
-                .and_then(|rest| rest.strip_suffix(".jsonl"))
-            else {
+            let Some(core) = name.strip_prefix("rollout-").and_then(|rest| {
+                rest.strip_suffix(".jsonl.zst")
+                    .or_else(|| rest.strip_suffix(".jsonl"))
+            }) else {
                 return false;
             };
             let ids = core.get(20..).filter(|_| core.get(19..20) == Some("-"));

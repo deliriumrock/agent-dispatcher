@@ -907,6 +907,26 @@ mod tests {
         let long = "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-long.jsonl";
         let log = scratch.write(long, &(started("lg1") + &quoted));
         ask("p36-long", "c36-long", "lg1");
+        // Rollouts Codex compressed, in both folders, with nothing plain beside them.
+        let compressed = |path: &str, text: String| {
+            let packed = ruzstd::encoding::compress_to_vec(
+                text.as_bytes(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            );
+            let path = codex.join(path);
+            assert!(fs::create_dir_all(path.parent().unwrap_or(&codex)).is_ok());
+            assert!(fs::write(&path, packed).is_ok());
+        };
+        compressed(
+            "sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-zst.jsonl.zst",
+            started("zs1") + &quoted + &event("turn_aborted", "zs1"),
+        );
+        ask("p36-zst", "c36-zst", "zs1");
+        compressed(
+            "archived_sessions/rollout-2026-12-07T08-47-26-c36-zarch.jsonl.zst",
+            started("za1") + &event("task_complete", "za1"),
+        );
+        ask("p36-zarch", "c36-zarch", "za1");
         // A rollout read once and then moved to the archive, where the turn ends.
         let moving = scratch.write(
             "codex/sessions/2026/12/07/rollout-2026-12-07T08-47-26-c36-move.jsonl",
@@ -925,6 +945,8 @@ mod tests {
         assert_eq!(state("p36-real"), (Status::Done, 0));
         assert_eq!(state("p36-long"), (Status::Waiting, 1));
         assert_eq!(state("p36-move"), (Status::Waiting, 1));
+        assert_eq!(state("p36-zst"), (Status::Done, 0));
+        assert_eq!(state("p36-zarch"), (Status::Done, 0));
 
         let ended = format!(
             r#"{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"lg1","last_agent_message":"{}"}}}}"#,
