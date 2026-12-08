@@ -299,7 +299,8 @@ pub struct Session {
     /// The number of that question: every question the session starts to wait on gets
     /// the next one, the same question asked again included, and keeps it while it stays
     /// open. A "yes" chosen for one request does not answer a later one in the same
-    /// words.
+    /// words. A record removed (`disp gc`) and made anew counts from the start again, so
+    /// a question is told by the start of its record too (`shown_question`).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub question_no: u64,
     /// How many times the session has changed state (`hook::step`): every event of a
@@ -318,13 +319,21 @@ pub struct Session {
 
 impl Session {
     /// What tells the question on the screen that this session waits on from any other:
-    /// its number and its key (`question_no`, `question_key`); empty without one. A list
-    /// hands it to `panes::approve` as the question its row showed.
+    /// the start of the record, the number of the question and its key (`started`,
+    /// `question_no`, `question_key`); empty without one. A list hands it to
+    /// `panes::approve` as the question its row showed.
+    ///
+    /// `disp gc` removes a record only a second or more after its last change, so a
+    /// record made anew in its place starts later than any question of the removed one
+    /// was seen, and its questions are not taken for those.
     pub fn shown_question(&self) -> String {
         if self.question_key.is_empty() {
             String::new()
         } else {
-            format!("{}#{}", self.question_no, self.question_key)
+            format!(
+                "{}.{}#{}",
+                self.started, self.question_no, self.question_key
+            )
         }
     }
 

@@ -13,20 +13,22 @@ use crate::model::Action;
 /// Выполняет действие над сессией из файла `path`. `Ok` — что сделано, `Err` — почему
 /// сделать нельзя; обе строки для человека.
 pub fn on_session(action: &Action, path: &Path) -> Result<String, String> {
+    // Enter goes to the agent's pane: `panes::approve` reads the record again itself,
+    // under the lock, as `disp yes` does.
+    if let Action::Approve { question, .. } = action {
+        return panes::approve(path, question);
+    }
     let board = Board::load();
     let Some((lock, mut row)) = board.fresh(path) else {
         return Err(gone());
     };
     match action {
-        // Enter уходит в панель агента: решение принимается по только что перечитанной
-        // записи и под блокировкой, как в `disp yes`.
-        Action::Approve { question, .. } => panes::approve(&row.session, question),
         Action::Focus(_) => {
             drop(lock);
             panes::focus(&row.session)
         }
         Action::Remove(_) => remove(&board, &mut row),
-        Action::Open | Action::Quit => Ok(String::new()),
+        Action::Approve { .. } | Action::Open | Action::Quit => Ok(String::new()),
     }
 }
 

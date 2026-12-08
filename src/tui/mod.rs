@@ -242,16 +242,13 @@ fn execute(command: Command, app: &mut App, paths: &Paths) {
         }
         Command::Approve => {
             // The question the row showed: Enter must answer that one, not another that
-            // a sweep elsewhere found meanwhile.
-            let shown = app
-                .selected_row()
-                .map(|row| row.session.shown_question())
-                .unwrap_or_default();
-            // Нажатие уходит в панель агента: решаем по только что перечитанной записи.
-            let Some((_board, _lock, row)) = fresh(app) else {
+            // a sweep elsewhere found meanwhile. `panes::approve` reads the record again
+            // under the lock.
+            let Some(row) = app.selected_row() else {
                 return;
             };
-            match panes::approve(&row.session, &shown) {
+            let (path, shown) = (row.path.clone(), row.session.shown_question());
+            match panes::approve(&path, &shown) {
                 Ok(text) => app.notify(text, false),
                 Err(text) => app.notify(text, true),
             }

@@ -418,6 +418,7 @@ mod tests {
         let mut waiting = row("s1", Status::Waiting, "zellij:dev#1", "x");
         waiting.session.question_key = "0f1e2d3c4b5a6978".to_string();
         waiting.session.question_no = 4;
+        waiting.session.started = 31000;
         let tray = Tray::from_rows(&[waiting], NOW);
         let approve = tray.sections[0].entries[0]
             .actions
@@ -426,7 +427,7 @@ mod tests {
                 Action::Approve { question, .. } => Some(question.clone()),
                 _ => None,
             });
-        assert_eq!(approve.as_deref(), Some("4#0f1e2d3c4b5a6978"));
+        assert_eq!(approve.as_deref(), Some("31000.4#0f1e2d3c4b5a6978"));
     }
 
     #[test]
@@ -438,7 +439,7 @@ mod tests {
             },
             Action::Approve {
                 key: "agy-c1".to_string(),
-                question: "4#0f1e2d3c4b5a6978".to_string(),
+                question: "31000.4#0f1e2d3c4b5a6978".to_string(),
             },
             Action::Focus("codex-x:y".to_string()),
             Action::Remove("gemini-1".to_string()),

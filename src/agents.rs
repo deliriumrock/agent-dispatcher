@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::antigravity;
-use crate::config::{self, Paths, Settings, env_nonempty};
+use crate::config::{self, Settings, env_nonempty};
 use crate::detect::Unanswered;
 use crate::hook::{self, Action, Context};
 use crate::model::{Session, Status, SubAgent};
@@ -489,14 +489,11 @@ fn look(
 }
 
 /// Checks, right before Enter goes to the pane of an agy session, that Enter answers
-/// the question you were shown. `session` is the record just read again, `shown` the
-/// question its row showed (`Session::shown_question`: its number and key; empty when
-/// it showed none).
+/// the question you were shown. `session` is the record just read again under the lock
+/// of `store`, `shown` the question its row showed (`Session::shown_question`; empty
+/// when it showed none).
 ///
-/// - The session is at work: a menu on the pane of a session that is idle or done is
-///   one you opened, not a question of the agent.
-/// - The record still shows the question its row showed, by number too: another
-///   process may have seen another question since, or the same one asked anew.
+/// - The record still shows that question ([`agy_record_shows`]).
 /// - The pane shows this session ([`in_front`]) and a question of it now. The record
 ///   alone is not enough: since the last sweep the question may have been answered, and
 ///   Enter would send whatever is typed in the prompt, or replaced by another one; a
@@ -506,25 +503,14 @@ fn look(
 ///   one a "yes" means.
 ///
 /// A pane that cannot be read is left alone.
-pub fn agy_question(session: &Session, shown: &str) -> Result<antigravity::Choice, String> {
+pub fn agy_question(
+    store: &Store,
+    session: &Session,
+    shown: &str,
+) -> Result<antigravity::Choice, String> {
     let place = &session.place;
-    if !matches!(session.status, Status::Working | Status::Waiting) || session.ended {
-        return Err(tr!(
-            "the agy session is not at work: a menu on its pane is not its question",
-            "сессия agy не работает: меню в её панели — не её вопрос",
-            "сесія agy не працює: меню в її панелі — не її питання"
-        ));
-    }
-    if session.shown_question() != shown {
-        let detail = &session.detail;
-        return Err(tr!(
-            "the question has changed since it was shown: {detail}",
-            "вопрос сменился, пока был на экране: {detail}",
-            "питання змінилося, поки було на екрані: {detail}"
-        ));
-    }
-    let all = Store::new(Paths::from_env()).all();
-    if !in_front(session, &all) {
+    agy_record_shows(session, shown)?;
+    if !in_front(session, &store.all()) {
         return Err(tr!(
             "pane {place} does not show this agy session now",
             "панель {place} сейчас показывает не эту сессию agy",
@@ -561,6 +547,34 @@ pub fn agy_question(session: &Session, shown: &str) -> Result<antigravity::Choic
         ));
     }
     Ok(choice)
+}
+
+/// Checks that the record of an agy session still shows the question its row showed
+/// (`shown`, see [`agy_question`]):
+///
+/// - The session is at work: a menu on the pane of a session that is idle or done is
+///   one you opened, not a question of the agent.
+/// - The record shows that very question, by the start of the record, the number of
+///   the question and its key (`Session::shown_question`): another process may have
+///   seen another question since, the same one asked anew, or a record made anew in
+///   place of a removed one.
+pub fn agy_record_shows(session: &Session, shown: &str) -> Result<(), String> {
+    if !matches!(session.status, Status::Working | Status::Waiting) || session.ended {
+        return Err(tr!(
+            "the agy session is not at work: a menu on its pane is not its question",
+            "сессия agy не работает: меню в её панели — не её вопрос",
+            "сесія agy не працює: меню в її панелі — не її питання"
+        ));
+    }
+    if session.shown_question() != shown {
+        let detail = &session.detail;
+        return Err(tr!(
+            "the question has changed since it was shown: {detail}",
+            "вопрос сменился, пока был на экране: {detail}",
+            "питання змінилося, поки було на екрані: {detail}"
+        ));
+    }
+    Ok(())
 }
 
 /// Ends a turn that waited for background work as a `Stop` of the agent would: the
@@ -1387,17 +1401,22 @@ mod tests {
             detail: "Allow creation of this file?".to_string(),
             question_key: "review".to_string(),
             question_no: 3,
+            started: 31000,
             ..agy_session("shown", None)
         };
-        assert_eq!(waiting.shown_question(), "3#review");
+        assert_eq!(waiting.shown_question(), "31000.3#review");
+        assert_eq!(agy_record_shows(&waiting, "31000.3#review"), Ok(()));
         // Another process saw another question after the row was drawn.
-        let changed = agy_question(&waiting, "3#release");
+        let changed = agy_record_shows(&waiting, "31000.3#release");
         assert!(changed.is_err_and(|text| text.contains("Allow creation of this file?")));
         // The same question was answered and asked anew since: another request.
-        let anew = agy_question(&waiting, "2#review");
+        let anew = agy_record_shows(&waiting, "31000.2#review");
         assert!(anew.is_err_and(|text| text.contains("Allow creation of this file?")));
+        // The record was removed and made anew since: its first question is another.
+        let remade = agy_record_shows(&waiting, "30990.3#review");
+        assert!(remade.is_err_and(|text| text.contains("Allow creation of this file?")));
         // The row showed no question, the record has one by now.
-        let unseen = agy_question(&waiting, "");
+        let unseen = agy_record_shows(&waiting, "");
         assert!(unseen.is_err_and(|text| text.contains("Allow creation of this file?")));
         // A session that is not at work has no question, whatever its pane shows.
         let resting_text = tr!(
@@ -1412,11 +1431,35 @@ mod tests {
                 ..waiting.clone()
             };
             assert_eq!(
-                agy_question(&resting, "").err(),
+                agy_record_shows(&resting, "").err(),
                 Some(resting_text.clone()),
                 "{status:?}"
             );
         }
+    }
+
+    #[test]
+    fn no_enter_goes_without_the_lock() {
+        let scratch = Scratch::new("agyyesbusy");
+        let (store, _settings, file) = asking_session(&scratch);
+        // Not in zellij: were the lock not needed, the answer would be refused for that.
+        let mut session = store::read_session(&file).unwrap_or_default();
+        session.place = "tmux:0.1".to_string();
+        assert!(store::write_session(&file, &session).is_ok());
+        let held = store.try_lock();
+        assert!(held.is_some());
+        let busy = panes::approve_in(&store, &file, &session.shown_question());
+        assert_eq!(
+            busy.err(),
+            Some(tr!(
+                "the list is busy: try again in a moment",
+                "список занят: попробуй через мгновение",
+                "список зайнятий: спробуй за мить"
+            ))
+        );
+        drop(held);
+        let free = panes::approve_in(&store, &file, &session.shown_question());
+        assert!(free.is_err_and(|text| text.contains("tmux:0.1")));
     }
 
     #[test]

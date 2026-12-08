@@ -186,7 +186,6 @@ pub fn step(
     }
     s.updated = ctx.now;
     s.ended = false;
-    s.unseen = None;
     s.rev = s.rev.wrapping_add(1);
 
     // Ход, который ждал фоновой работы, продолжился или кончился: ждать больше нечего.
@@ -533,6 +532,16 @@ pub fn step(
     // The key of a question on the screen goes with the session's own request.
     if !s.asks.contains_key("") {
         s.question_key.clear();
+    }
+    // A look that missed the question on the screen (`Session::unseen`) still counts
+    // while that very question stays open: an event of a child agent leaves it as it is,
+    // so the next look without the question ends it. A look that saw the question, or
+    // anything that closed it, starts the count anew.
+    let same_question = old.is_some_and(|old| {
+        old.asks.contains_key("") && s.asks.contains_key("") && old.question_key == s.question_key
+    });
+    if action == Action::Asked || !same_question {
+        s.unseen = None;
     }
     let ended = action == Action::End;
     let event = (from != s.status.as_str() || ended).then(|| JournalEvent {
@@ -1136,6 +1145,46 @@ mod tests {
         assert!(anew.note.is_some());
         assert_eq!(anew.state.question_key, same_words.state.question_key);
         assert_eq!(anew.state.question_no, same_words.state.question_no + 1);
+    }
+
+    #[test]
+    fn a_look_that_missed_the_question_counts_while_it_stays_open() {
+        let ctx = Context {
+            agent: antigravity::AGENT.to_string(),
+            sid: "s".to_string(),
+            place: "zellij:main#7".to_string(),
+            now: 300,
+            ..Context::default()
+        };
+        let mut payload = Map::new();
+        payload.insert("question".to_string(), "Run the tests?".into());
+        payload.insert("key".to_string(), "k1".into());
+        let working = Session {
+            status: Status::Working,
+            ..Session::default()
+        };
+        let mut missed = step(Some(&working), &payload, Action::Asked, &ctx).state;
+        missed.unseen = Some(290);
+        // A tool of a child agent leaves the session's own question open: the look that
+        // missed it still counts.
+        let child = step(
+            Some(&missed),
+            &json!({"agent_id": "child-1"})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            Action::Tool,
+            &ctx,
+        );
+        assert_eq!(
+            (child.state.status, child.state.unseen),
+            (Status::Waiting, Some(290))
+        );
+        // A look that saw the question, and the session's own tool, start anew.
+        let seen = step(Some(&child.state), &payload, Action::Asked, &ctx);
+        assert_eq!(seen.state.unseen, None);
+        let own = step(Some(&child.state), &Map::new(), Action::Tool, &ctx);
+        assert_eq!((own.state.unseen, own.state.asks.is_empty()), (None, true));
     }
 
     #[test]

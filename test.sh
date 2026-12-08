@@ -825,7 +825,14 @@ EOF
 echo "\$*" >>"$ZQ/calls"
 case "\$*" in
   *"--session hung "*) sleep 5 ;;
-  *"dump-screen -p terminal_14") cat "$ZQ/screen" ;;
+  *"dump-screen -p terminal_14")
+    # A hook that waited too long for the lock writes without it: \$ZQ/race runs while
+    # the pane is read by someone who holds the lock.
+    if [ -f "$ZQ/race" ] && ! flock -n "$DISP_STATE_DIR/lock" true; then
+      sh "$ZQ/race"
+      rm -f "$ZQ/race"
+    fi
+    cat "$ZQ/screen" ;;
   *"dump-screen -p terminal_15") cat "$ZQ/screen15" ;;
   *"--session spare "*"dump-screen -p terminal_3") cat "$ZQ/spare" ;;
   *list-sessions*) echo main ;;
@@ -848,11 +855,14 @@ EOF
   check "agy: нумерованный список в ответе — не вопрос" "working" "$(field "agy-$AGW" .status)"
   asks "Allow creation of this file?"
   if command -v flock >/dev/null; then
-    flock "$DISP_STATE_DIR/lock" sleep 4 &
+    flock "$DISP_STATE_DIR/lock" sleep 5 &
     locker=$!
     sleep 0.2
     sweep
     check "agy: блокировка занята — увиденное ждёт следующей сверки" "working" "$(field "agy-$AGW" .status)"
+    busy=$(env PATH="$ZQ:$PATH" "$DISP" yes "$AGW" 2>&1)
+    check "agy: блокировка занята — disp yes не нажимает Enter" "0" "$(enters)"
+    has "agy: блокировка занята — disp yes говорит, что список занят" "список занят" "$busy"
     wait "$locker"
   fi
   asked_before=$(grep -c '✋' "$NOTES" 2>/dev/null || true)
@@ -869,6 +879,15 @@ EOF
   sweep
   check "agy: новый вопрос в строке и своё уведомление" "Overwrite the existing file?/$((asked_before + 2))" \
     "$(field "agy-$AGW" .detail)/$(grep -c '✋' "$NOTES")"
+  if command -v flock >/dev/null; then
+    # While the pane is read, the question is closed and the same one is asked anew.
+    rec="$DISP_STATE_DIR/sessions/agy-$AGW.json"
+    printf 'jq ".question_no += 1" "%s" >"%s.new" && mv "%s.new" "%s"\n' "$rec" "$rec" "$rec" "$rec" >"$ZQ/race"
+    raced=$(env PATH="$ZQ:$PATH" "$DISP" yes "$AGW" 2>&1)
+    check "agy: запись сменилась, пока читалась панель — Enter не уходит" "0/no race" \
+      "$(enters)/$([ -f "$ZQ/race" ] && echo race || echo no race)"
+    has "agy: запись сменилась, пока читалась панель — вопрос сменился" "вопрос сменился" "$raced"
+  fi
   sweep yes "$AGW"
   check "agy: disp yes нажимает Enter в её панели" "1" "$(enters)"
   calm "a draft"
