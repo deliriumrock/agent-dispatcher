@@ -77,6 +77,10 @@ containers do that); otherwise, and on macOS, through `docker exec` or
 `podman exec`. The WHERE column shows `container <id>`, as in `docker ps`. Turn
 it off with `DISP_CONTAINERS=0`.
 
+When a Codex turn ends with an error, such as a spent usage limit, Codex runs no
+hook. The dispatcher reads the end of the turn from the session's log and shows the
+session as failed; for a spent limit it shows when the limit is restored.
+
 Agents inside desktop apps are seen through the same hooks: Codex in the ChatGPT
 desktop app reads `~/.codex` and its hooks, as Codex CLI does. The WHERE column
 then names the app: `chatgpt` for Codex in the ChatGPT app, `claude-desktop` for

@@ -321,7 +321,16 @@ impl Procs {
     /// Жив ли Codex этой сессии: процесс его окна (не общий фоновый процесс и не сервер
     /// расширения VS Code) с тем же рабочим каталогом. Окно ищется только у сессий в
     /// zellij: у прочих его может и не быть, и отсутствие ничего не значит.
+    ///
+    /// The window keeps the directory Codex was started in (`Session::root`), while the
+    /// hooks name the one the agent works in, such as a fresh clone for a review: either
+    /// one will do.
     fn codex_window(&self, session: &Session) -> Activity {
+        let dirs: Vec<&Path> = std::iter::once(session.cwd.as_str())
+            .chain(session.root.as_deref())
+            .filter(|dir| !dir.is_empty())
+            .map(Path::new)
+            .collect();
         let window = self.list.iter().any(|proc| {
             let args = self.cmdline(proc.pid);
             detect::is_codex(&args)
@@ -330,8 +339,7 @@ impl Procs {
                     .any(|arg| arg == "app-server" || arg == "exec-server")
                 && fs::read_link(self.dir(proc.pid).join("cwd"))
                     .ok()
-                    .as_deref()
-                    == Some(Path::new(&session.cwd))
+                    .is_some_and(|cwd| dirs.contains(&cwd.as_path()))
         });
         if window {
             Activity::Stuck
@@ -716,6 +724,10 @@ mod tests {
             procs.activity(&session("codex", "t2", "/other", "zellij:dev#3")),
             Activity::Gone
         );
+        // The agent works in a clone of its own, the window stays where Codex started.
+        let mut review = session("codex", "t4", "/tmp/review", "zellij:dev#3");
+        review.root = Some("/w".to_string());
+        assert_eq!(procs.activity(&review), Activity::Stuck);
         // Сервер расширения VS Code — не окно, и судить по нему нельзя.
         assert_eq!(
             procs.activity(&session("codex", "t3", "/vs", "vscode")),

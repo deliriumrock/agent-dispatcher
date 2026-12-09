@@ -8,6 +8,66 @@ use std::os::unix::fs::PermissionsExt;
 
 const ID: &str = "8c0233b8edde2a38477728c1396f581a8ccca3ccb7f2240111003ba04a7a3475";
 
+#[test]
+fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
+    let line = |payload: &str| format!(r#"{{"type":"event_msg","payload":{payload}}}"#) + "\n";
+    let spent = line(concat!(
+        r#"{"type":"token_count","rate_limits":{"limit_id":"codex","#,
+        r#""primary":{"used_percent":100.0,"resets_at":1796888967},"#,
+        r#""secondary":{"used_percent":20.0,"resets_at":1796999999}}}"#
+    ));
+    // A later count of another limit shows nothing spent: the spent one still holds.
+    let other = line(
+        r#"{"type":"token_count","rate_limits":{"limit_id":"premium","primary":null,"secondary":null}}"#,
+    );
+    let failed = line(concat!(
+        r#"{"type":"task_complete","turn_id":"t1","last_agent_message":null,"#,
+        r#""error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}"#
+    ));
+    let log = spent + &other + &failed;
+    assert_eq!(
+        turn_end_in(log.as_bytes(), false, "t1"),
+        Some(TurnEnd::Failed {
+            message: "You've hit your usage limit.".to_string(),
+            kind: "usage_limit_exceeded".to_string(),
+            resets_at: Some(1796888967),
+        })
+    );
+    // Another turn ended, or none.
+    assert_eq!(turn_end_in(log.as_bytes(), false, "t2"), None);
+    let completed = line(r#"{"type":"task_complete","turn_id":"t3","last_agent_message":"ok"}"#);
+    assert_eq!(
+        turn_end_in(completed.as_bytes(), false, "t3"),
+        Some(TurnEnd::Completed)
+    );
+    let aborted = line(r#"{"type":"turn_aborted","turn_id":"t4","reason":"interrupted"}"#);
+    assert_eq!(
+        turn_end_in(aborted.as_bytes(), false, "t4"),
+        Some(TurnEnd::Aborted)
+    );
+    let stream = line(r#"{"type":"task_complete","turn_id":"t5","error":"stream disconnected"}"#);
+    assert_eq!(
+        turn_end_in(stream.as_bytes(), false, "t5"),
+        Some(TurnEnd::Failed {
+            message: "stream disconnected".to_string(),
+            kind: String::new(),
+            resets_at: None,
+        })
+    );
+    // An end still being written, a line cut at the start of the tail, and an end quoted
+    // in the output of a tool are not taken.
+    assert_eq!(
+        turn_end_in(completed.trim_end().as_bytes(), false, "t3"),
+        None
+    );
+    assert_eq!(turn_end_in(completed.as_bytes(), true, "t3"), None);
+    let quoted = format!(
+        r#"{{"type":"response_item","payload":{{"type":"function_call_output","output":{}}}}}"#,
+        serde_json::Value::String(completed.trim_end().to_string())
+    ) + "\n";
+    assert_eq!(turn_end_in(quoted.as_bytes(), false, "t3"), None);
+}
+
 /// Временный каталог, удаляется в `Drop`.
 struct Dir(PathBuf);
 

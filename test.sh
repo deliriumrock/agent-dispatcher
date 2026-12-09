@@ -590,6 +590,27 @@ turn task_started t-3
 turn turn_aborted t-3
 DISP_NOW=22460 "$DISP" ls >/dev/null
 check "ход нового запроса прерван в журнале после отката: запрос закрыт" "done" "$(field "codex-$CX" .status)"
+# Codex runs no hook when a turn ends with an error, such as a spent usage limit: it only
+# writes the end of the turn, with the error, to the rollout of the session. The sweep
+# ends that turn as failed, with until when the limit is spent.
+CE="019a0000-0000-7000-8000-0000000c0dea"
+CER="$CODEX_HOME/sessions/2026/11/22/rollout-2026-11-22T11-00-00-$CE.jsonl"
+: >"$CER"
+ce() { # ce <DISP_NOW> <event> <JSON fields>: an event of session CE
+  DISP_NOW="$1" ev codex "{\"session_id\":\"$CE\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$CER\",\"hook_event_name\":\"$2\",$3}" "${Z[@]}"
+}
+ce 22500 UserPromptSubmit '"prompt":"Сделай ревью","turn_id":"u-1"'
+ce 22510 PostToolUse '"tool_name":"exec_command","turn_id":"u-1"'
+printf '%s\n' '{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":100.0,"resets_at":1796888967}}}}' >>"$CER"
+DISP_NOW=22520 "$DISP" ls >/dev/null
+check "ход Codex идёт, журнал о конце молчит: работает" "working/u-1" "$(field "codex-$CE" '"\(.status)/\(.turn_id)"')"
+before="$(wc -l <"$NOTES")"
+printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete","turn_id":"u-1","last_agent_message":null,"error":{"message":"You have hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}' >>"$CER"
+DISP_NOW=22530 "$DISP" ls >/dev/null
+check "ход Codex оборвался ошибкой лимита без хука: сбой" "error" "$(field "codex-$CE" .status)"
+has "и видно, до какого времени исчерпан лимит" "лимит исчерпан до " "$(field "codex-$CE" .detail)"
+check "и пришло одно уведомление о сбое" "$((before + 1))" "$(wc -l <"$NOTES")"
+has "уведомление со знаком сбоя" "⛔" "$(tail -n 1 "$NOTES")"
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code перечисляет на конце хода фоновые задачи: когда они кончатся, он сам продолжит
