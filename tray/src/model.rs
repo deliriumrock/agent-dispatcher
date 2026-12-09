@@ -17,7 +17,10 @@ const TITLE_MAX: usize = 48;
 /// Насколько срочно: определяет вид значка.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Level {
-    /// Кто-то ждёт человека: ответа, разрешения или разбора сбоя.
+    /// A turn failed or the agent of a session is gone: something broke and waits for
+    /// you to sort it out.
+    Alarm,
+    /// Someone waits for you: for an answer or a permission, or an agent hangs.
     Attention,
     /// Сессии работают, человек не нужен.
     Busy,
@@ -130,14 +133,22 @@ impl Tray {
     ///
     /// Старшинство то же, что в таблице и панели: сначала те, кто ждёт человека, затем
     /// работающие, затем простаивающие, в конце готовые. По нему же выбирается вид
-    /// значка: готовые красят его, только когда больше ничего не идёт. Число на значке —
-    /// сколько сессий в группе, которая его покрасила; молчащие считаются с работающими,
-    /// как и в меню. `now` — момент доски: по нему считается, сколько работают агенты.
+    /// значка: готовые красят его, только когда больше ничего не идёт. Among those who
+    /// wait for you, a failed turn or a closed agent paints it red, as `disp watch`
+    /// paints such rows, ahead of questions. Число на значке — сколько сессий в группе,
+    /// которая его покрасила; молчащие считаются с работающими, как и в меню. `now` —
+    /// момент доски: по нему считается, сколько работают агенты.
     pub fn from_rows(rows: &[Row], now: i64) -> Tray {
         let counts = Counts::of(rows);
         let idle = rows.iter().filter(|row| row.view == View::Idle).count();
         let working = counts.working + counts.quiet;
-        let (level, count) = if counts.attention > 0 {
+        let broken = rows
+            .iter()
+            .filter(|row| matches!(row.view, View::Err | View::Lost))
+            .count();
+        let (level, count) = if broken > 0 {
+            (Level::Alarm, broken)
+        } else if counts.attention > 0 {
             (Level::Attention, counts.attention)
         } else if working > 0 {
             (Level::Busy, working)
@@ -343,10 +354,18 @@ mod tests {
             row("d4", Status::Working, "vscode", "Тесты"),
         ];
         let tray = Tray::from_rows(&rows, NOW);
-        assert_eq!(tray.level, Level::Attention);
-        assert_eq!(tray.count, 2);
+        // The closed agent paints the icon red and alone is counted on it; the menu
+        // lists both sessions that wait for you.
+        assert_eq!((tray.level, tray.count), (Level::Alarm, 1));
         let titles: Vec<&str> = tray.sections.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, ["Ждут тебя: 2", "Работают: 1", "Готово: 1"]);
+        let calm = [rows[0].clone(), rows[2].clone(), rows[3].clone()];
+        let asking = Tray::from_rows(&calm, NOW);
+        assert_eq!((asking.level, asking.count), (Level::Attention, 1));
+        let mut failed = row("e5", Status::Error, "zellij:dev#6", "Ревью");
+        failed.view = View::Err;
+        let broken = Tray::from_rows(&[rows[0].clone(), failed], NOW);
+        assert_eq!((broken.level, broken.count), (Level::Alarm, 1));
 
         let waiting = &tray.sections[0].entries[0];
         assert_eq!(waiting.text, "! site-31 · claude — Починить импорт");

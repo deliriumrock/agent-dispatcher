@@ -57,7 +57,8 @@ icons at once: `gsettings set org.gnome.shell.extensions.appindicator icon-size 
 (to undo: `gsettings reset … icon-size`).
 
 The icon is a tile (a square with rounded corners) with a session count, coloured
-by precedence: yellow — that many are waiting for you; blue — that many are
+by precedence: red — that many turns failed or lost their agent; yellow — that many
+are waiting for you; blue — that many are
 working; green — nothing is working, that many are done; grey — that many are
 idle. An empty grey frame means there are no open sessions. The menu follows the
 table order: “Waiting for you”, “Working”, “Idle”, “Done”. Each session has
