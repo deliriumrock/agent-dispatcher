@@ -31,7 +31,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Datelike, Local, TimeZone};
+use chrono::DateTime;
 use serde_json::{Map, Value};
 
 use crate::config::{self, Settings};
@@ -633,7 +633,7 @@ pub(crate) fn codex_turn_end(rollout: &Path, turn: &str) -> Option<TurnEnd> {
     file.seek(SeekFrom::Start(from)).ok()?;
     let mut tail = Vec::new();
     file.take(len - from).read_to_end(&mut tail).ok()?;
-    let end = turn_end_in(&tail, from > 0, turn, &Local);
+    let end = turn_end_in(&tail, from > 0, turn);
     if let Ok(mut seen) = SEEN.lock() {
         seen.retain(|(path, _), _| path != rollout);
         seen.insert(key, (len, end.clone()));
@@ -642,12 +642,8 @@ pub(crate) fn codex_turn_end(rollout: &Path, turn: &str) -> Option<TurnEnd> {
 }
 
 /// [`codex_turn_end`] over `tail`, the end of a rollout; `cut` when it does not start at
-/// the start of the rollout, so its first line is only a part of one. `zone` is the
-/// local time zone here ([`failure_reset`]).
-fn turn_end_in<Tz: TimeZone>(tail: &[u8], cut: bool, turn: &str, zone: &Tz) -> Option<TurnEnd>
-where
-    Tz::Offset: std::fmt::Display,
-{
+/// the start of the rollout, so its first line is only a part of one.
+fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
     let whole = tail
         .iter()
         .rposition(|&byte| byte == b'\n')
@@ -720,7 +716,7 @@ where
                     .and_then(Value::as_str)
                     .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
                     .map(|time| time.timestamp());
-                let reset = failure_reset(&limits, &message, failed_at, zone);
+                let reset = failure_reset(&limits, &message, failed_at);
                 return Some(TurnEnd::Failed {
                     message,
                     kind,
@@ -736,62 +732,21 @@ where
 /// When the usage limit behind failure `message`, written at `failed_at` (unix seconds,
 /// if known), is restored. The time the message gives ([`retry_words`]) is the
 /// failure's own: Codex takes it from the answer that refused the turn, and the counts
-/// of tokens before it (`limits`) may show another reset for the same limit. So the
-/// time of the counts ([`limit_spent_until`]) is taken when the message gives none,
-/// or when it is the same minute: written as Codex writes it in `zone`, the local time
-/// zone here, it reads as the words of the message ([`codex_time`]). That also holds
-/// only when Codex wrote in the same time zone; otherwise the words stay as they are.
-fn failure_reset<Tz: TimeZone>(
+/// of tokens before it (`limits`) may show another reset for the same limit. That time
+/// is a time of the clock in the local time of Codex, without its offset, so it names
+/// no moment here: the same words mean another moment in another time zone, and two
+/// moments in one when the clocks go back. The words are kept as they are, even when a
+/// reset of the counts reads the same; the time of the counts ([`limit_spent_until`])
+/// is taken only when the message gives none.
+fn failure_reset(
     limits: &HashMap<String, Limit>,
     message: &str,
     failed_at: Option<i64>,
-    zone: &Tz,
-) -> Option<Reset>
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let counted = limit_spent_until(limits, message, failed_at);
-    let Some(words) = retry_words(message) else {
-        return counted.map(Reset::At);
-    };
-    match counted {
-        Some(at) if codex_time(at, failed_at, zone).is_some_and(|time| time == words) => {
-            Some(Reset::At(at))
-        }
-        _ => Some(Reset::Said(words)),
+) -> Option<Reset> {
+    match retry_words(message) {
+        Some(words) => Some(Reset::Said(words)),
+        None => limit_spent_until(limits, message, failed_at).map(Reset::At),
     }
-}
-
-/// Moment `at` (unix seconds) in time zone `zone` as Codex 0.175 writes the time to try
-/// again in the message of a failure written at `failed_at` (`format_retry_timestamp`
-/// in `codex-rs/protocol/src/error.rs`): "9:49 AM" on the day of the failure, otherwise
-/// "Dec 10th, 2026 9:49 AM", which is also used when that day is not known.
-fn codex_time<Tz: TimeZone>(at: i64, failed_at: Option<i64>, zone: &Tz) -> Option<String>
-where
-    Tz::Offset: std::fmt::Display,
-{
-    let local = |time: i64| DateTime::from_timestamp(time, 0).map(|time| time.with_timezone(zone));
-    let reset = local(at)?;
-    let same_day = failed_at
-        .and_then(local)
-        .is_some_and(|failed| failed.date_naive() == reset.date_naive());
-    if same_day {
-        return Some(reset.format("%-I:%M %p").to_string());
-    }
-    let suffix = match reset.day() {
-        11..=13 => "th",
-        day => match day % 10 {
-            1 => "st",
-            2 => "nd",
-            3 => "rd",
-            _ => "th",
-        },
-    };
-    Some(
-        reset
-            .format(&format!("%b %-d{suffix}, %Y %-I:%M %p"))
-            .to_string(),
-    )
 }
 
 /// What the counts of tokens of a rollout last showed about one usage limit: its name

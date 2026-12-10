@@ -4,15 +4,12 @@
 use super::*;
 use crate::config::Paths;
 use crate::fakeproc::FakeProc;
-use chrono::{FixedOffset, Utc};
 use std::os::unix::fs::PermissionsExt;
 
 const ID: &str = "8c0233b8edde2a38477728c1396f581a8ccca3ccb7f2240111003ba04a7a3475";
 
 #[test]
 fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
-    let utc = FixedOffset::east_opt(0).unwrap();
-    let kyiv = FixedOffset::east_opt(2 * 3600).unwrap();
     let line = |payload: &str| format!(r#"{{"type":"event_msg","payload":{payload}}}"#) + "\n";
     let spent = line(concat!(
         r#"{"type":"token_count","rate_limits":{"limit_id":"codex","#,
@@ -29,7 +26,7 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
     ));
     let log = spent + &other + &failed;
     assert_eq!(
-        turn_end_in(log.as_bytes(), false, "t1", &utc),
+        turn_end_in(log.as_bytes(), false, "t1"),
         Some(TurnEnd::Failed {
             message: "You've hit your usage limit.".to_string(),
             kind: "usage_limit_exceeded".to_string(),
@@ -49,16 +46,10 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
         ))
     };
     let restored = count("codex", 100.0, 1796800000) + &count("codex", 10.0, 1796900000);
-    let ended_in = |log: &str, turn: &str, zone: &FixedOffset| match turn_end_in(
-        log.as_bytes(),
-        false,
-        turn,
-        zone,
-    ) {
+    let ended = |log: &str, turn: &str| match turn_end_in(log.as_bytes(), false, turn) {
         Some(TurnEnd::Failed { reset, .. }) => reset,
         other => panic!("{other:?}"),
     };
-    let ended = |log: &str, turn: &str| ended_in(log, turn, &utc);
     let at = |time: i64| Some(Reset::At(time));
     assert_eq!(ended(&(restored + &failed_at("t6")), "t6"), None);
     let premium = count("codex", 100.0, 1796800000) + &count("premium", 5.0, 1796900000);
@@ -112,9 +103,9 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
     let same_day = written("t15", "2026-12-17T08:00:00.000Z", later);
     assert_eq!(ended(&(both.clone() + &same_day), "t15"), None);
     // The time the failure gives is its own and comes first: the counts of the limit
-    // before it may show another reset. Theirs is taken when it reads as the words of the
-    // failure, as Codex writes it here: the time on the day of the failure, the date too
-    // on another day.
+    // before it may show another reset. It is a time of the clock of Codex without its
+    // offset, so it stays in its words even when the reset of the counts reads the same:
+    // in another time zone, or when the clocks go back, the same words are another moment.
     let premium_at = |time: &str| {
         format!(
             "You’ve hit your usage limit for Premium. Switch to another model now, or try again at {time}."
@@ -123,49 +114,33 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
     let on_day = |turn: &str, time: &str| {
         both.clone() + &written(turn, "2026-12-17T08:00:00.000Z", &premium_at(time))
     };
-    assert_eq!(ended(&on_day("t13", "12:00 PM"), "t13"), at(1797508800));
-    assert_eq!(ended(&on_day("t16", "1:30 PM"), "t16"), said("1:30 PM"));
-    // Codex wrote in a time zone other than the one here, where 12:00 UTC is 2:00 PM.
+    assert_eq!(ended(&on_day("t13", "1:30 PM"), "t13"), said("1:30 PM"));
+    assert_eq!(ended(&on_day("t16", "12:00 PM"), "t16"), said("12:00 PM"));
     assert_eq!(
-        ended_in(&on_day("t13", "12:00 PM"), "t13", &kyiv),
-        said("12:00 PM")
+        ended(&on_day("t17", "Dec 17th, 2026 12:00 PM"), "t17"),
+        said("Dec 17th, 2026 12:00 PM")
     );
-    let day_before = |turn: &str, time: &str| {
-        both.clone() + &written(turn, "2026-12-16T08:00:00.000Z", &premium_at(time))
-    };
-    assert_eq!(
-        ended(&day_before("t17", "12:00 PM"), "t17"),
-        said("12:00 PM")
-    );
-    assert_eq!(
-        ended(&day_before("t18", "Dec 17th, 2026 12:00 PM"), "t18"),
-        at(1797508800)
-    );
-    // Without the time of the failure, its day is not known: only a date is compared.
-    let unknown = both.clone() + &failure("t19", &premium_at("12:00 PM"));
-    assert_eq!(ended(&unknown, "t19"), said("12:00 PM"));
     // The failure of 2026-12-09 in Kyiv, as Codex wrote it: the only limit spent is
-    // restored at 09:49 EET the next day, which the words say.
+    // restored at 09:49 EET the next day, which the words say in the time of Codex.
     let real = count("codex", 100.0, 1796888967)
         + &other
         + &written("t20", "2026-12-09T16:27:44.316Z", dated);
-    assert_eq!(ended_in(&real, "t20", &kyiv), at(1796888967));
     assert_eq!(ended(&real, "t20"), said("Dec 10th, 2026 9:49 AM"));
     // Another turn ended, or none.
-    assert_eq!(turn_end_in(log.as_bytes(), false, "t2", &utc), None);
+    assert_eq!(turn_end_in(log.as_bytes(), false, "t2"), None);
     let completed = line(r#"{"type":"task_complete","turn_id":"t3","last_agent_message":"ok"}"#);
     assert_eq!(
-        turn_end_in(completed.as_bytes(), false, "t3", &utc),
+        turn_end_in(completed.as_bytes(), false, "t3"),
         Some(TurnEnd::Completed)
     );
     let aborted = line(r#"{"type":"turn_aborted","turn_id":"t4","reason":"interrupted"}"#);
     assert_eq!(
-        turn_end_in(aborted.as_bytes(), false, "t4", &utc),
+        turn_end_in(aborted.as_bytes(), false, "t4"),
         Some(TurnEnd::Aborted)
     );
     let stream = line(r#"{"type":"task_complete","turn_id":"t5","error":"stream disconnected"}"#);
     assert_eq!(
-        turn_end_in(stream.as_bytes(), false, "t5", &utc),
+        turn_end_in(stream.as_bytes(), false, "t5"),
         Some(TurnEnd::Failed {
             message: "stream disconnected".to_string(),
             kind: String::new(),
@@ -175,59 +150,15 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
     // An end still being written, a line cut at the start of the tail, and an end quoted
     // in the output of a tool are not taken.
     assert_eq!(
-        turn_end_in(completed.trim_end().as_bytes(), false, "t3", &utc),
+        turn_end_in(completed.trim_end().as_bytes(), false, "t3"),
         None
     );
-    assert_eq!(turn_end_in(completed.as_bytes(), true, "t3", &utc), None);
+    assert_eq!(turn_end_in(completed.as_bytes(), true, "t3"), None);
     let quoted = format!(
         r#"{{"type":"response_item","payload":{{"type":"function_call_output","output":{}}}}}"#,
         serde_json::Value::String(completed.trim_end().to_string())
     ) + "\n";
-    assert_eq!(turn_end_in(quoted.as_bytes(), false, "t3", &utc), None);
-}
-
-#[test]
-fn the_time_to_try_again_is_written_as_codex_writes_it() {
-    let utc = FixedOffset::east_opt(0).unwrap();
-    let kyiv = FixedOffset::east_opt(2 * 3600).unwrap();
-    let day = |day: u32, hour: u32| {
-        Utc.with_ymd_and_hms(2026, 12, day, hour, 5, 0)
-            .unwrap()
-            .timestamp()
-    };
-    for (on, text) in [
-        (1, "Dec 1st, 2026 12:05 AM"),
-        (2, "Dec 2nd, 2026 12:05 AM"),
-        (3, "Dec 3rd, 2026 12:05 AM"),
-        (4, "Dec 4th, 2026 12:05 AM"),
-        (11, "Dec 11th, 2026 12:05 AM"),
-        (12, "Dec 12th, 2026 12:05 AM"),
-        (13, "Dec 13th, 2026 12:05 AM"),
-        (21, "Dec 21st, 2026 12:05 AM"),
-        (22, "Dec 22nd, 2026 12:05 AM"),
-        (23, "Dec 23rd, 2026 12:05 AM"),
-        (31, "Dec 31st, 2026 12:05 AM"),
-    ] {
-        assert_eq!(codex_time(day(on, 0), None, &utc).as_deref(), Some(text));
-    }
-    let failed = Some(day(10, 8));
-    assert_eq!(
-        codex_time(day(10, 13), failed, &utc).as_deref(),
-        Some("1:05 PM")
-    );
-    assert_eq!(
-        codex_time(day(10, 13), failed, &kyiv).as_deref(),
-        Some("3:05 PM")
-    );
-    // The day is that of the time zone: 22:05 UTC is already the next day in Kyiv.
-    assert_eq!(
-        codex_time(day(10, 22), failed, &utc).as_deref(),
-        Some("10:05 PM")
-    );
-    assert_eq!(
-        codex_time(day(10, 22), failed, &kyiv).as_deref(),
-        Some("Dec 11th, 2026 12:05 AM")
-    );
+    assert_eq!(turn_end_in(quoted.as_bytes(), false, "t3"), None);
 }
 
 /// Временный каталог, удаляется в `Drop`.
