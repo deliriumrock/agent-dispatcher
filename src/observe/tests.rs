@@ -501,6 +501,9 @@ fn apply_records_turns_like_hooks_do() {
     let waiting = State::Waiting("permission prompt".to_string());
     assert_eq!(apply(&store, &settings, &look(waiting), 1110), 1);
     assert_eq!((read().status, read().detail), (Status::Waiting, "разрешение".to_string()));
+    // Each notification is written by a process of its own, so two sent one right after the
+    // other may land in either order: the first one is waited for before the next is sent.
+    assert_eq!(notes(&dir, 1).len(), 1);
     assert_eq!(apply(&store, &settings, &look(State::Busy), 1120), 1);
     assert_eq!(read().status, Status::Working);
     assert_eq!(apply(&store, &settings, &look(State::Idle), 1200), 1);
