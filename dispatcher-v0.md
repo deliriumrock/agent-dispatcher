@@ -1,50 +1,53 @@
-# Диспетчер сессий AI-агентов — v0
+# Session dispatcher for AI agents — v0
 
-Дата: 2026-11-14. Статус: скрипт установлен в `~/.local/bin/disp` и проходит 114 проверок на симулированных событиях. На живых Claude Code 2.1.325 и Codex CLI 0.168.0 проверен короткий цикл (SessionStart → UserPromptSubmit → PostToolUse → Stop → SessionEnd).
+> Translated on 2026-12-10 from the Russian original, which is kept unchanged in
+> [dispatcher-v0.ru.md](dispatcher-v0.ru.md) for reference and is not updated. Maintain this file.
 
-## Что это решает
+Date: 2026-11-14. Status: the script is installed as `~/.local/bin/disp` and passes 114 checks on simulated events. A short cycle (SessionStart → UserPromptSubmit → PostToolUse → Stop → SessionEnd) has been checked on live Claude Code 2.1.325 and Codex CLI 0.168.0.
 
-Поводом стал забытый билд под macOS: задание выдано, результат никто не забрал. Доска со статусами от этого не спасает, на неё тоже надо смотреть. Спасают две вещи, и v0 построен вокруг них:
+## What it solves
 
-1. **Агент сам зовёт тебя**, когда закончил длинный ход или упёрся в разрешение.
-2. **Ничто не уходит из списка без твоего явного «убрать»**. Законченная сессия висит в таблице, пока ты не выполнишь `disp ok` (в панели — клавиша `x`).
+It started with a forgotten macOS build: the task was given, and nobody picked up the result. A status board does not prevent that, since someone has to look at it too. Two things do, and v0 is built around them:
 
-Живая таблица «что сейчас работает и где» идёт третьим пунктом.
+1. **The agent calls you itself** when it has finished a long turn or hit a permission prompt.
+2. **Nothing leaves the list without your explicit "remove"**. A finished session stays in the table until you run `disp ok` (the `x` key in the panel).
 
-## Как устроено
+A live table of "what is working now and where" comes third.
+
+## How it works
 
 ```
 Claude Code     ─┐
-Codex CLI       ─┼─ хук ─> disp hook <агент> ─> один JSON-файл на сессию ─> disp watch (панель zellij)
-Gemini CLI      ─┤                                   │                  └─> уведомление (desktop, Telegram)
-Antigravity CLI ─┘                                   └─> events.jsonl (журнал смен статуса)
+Codex CLI       ─┼─ hook ─> disp hook <agent> ─> one JSON file per session ─> disp watch (zellij pane)
+Gemini CLI      ─┤                                   │                    └─> notification (desktop, Telegram)
+Antigravity CLI ─┘                                   └─> events.jsonl (log of status changes)
 ```
 
-- Единица учёта — **сессия**. У одного агента их может быть сколько угодно, над одной задачей могут работать сессии разных агентов.
-- **Задача** определяется автоматически: имя каталога git-репозитория (или worktree), в котором запущена сессия. Каталог запуска запоминается при первом событии сессии (поле `root`), и задача не меняется, когда агент уходит в подкаталог или во временный каталог. Claude Code передаёт каталог проекта хуку в `CLAUDE_PROJECT_DIR`; если переменной нет, он берётся из первой записи транскрипта. У остальных агентов это каталог первого события. В bash-версии 0.1.0 задача бралась из текущего каталога и плыла вслед за ним.
+- The unit of tracking is the **session**. One agent can have any number of them, and sessions of different agents can work on one task.
+- The **task** is found automatically: the name of the directory of the git repository (or worktree) the session was started in. The launch directory is recorded at the first event of the session (the `root` field), and the task does not change when the agent moves into a subdirectory or a temporary directory. Claude Code passes the project directory to the hook in `CLAUDE_PROJECT_DIR`; without that variable it is taken from the first record of the transcript. For the other agents it is the directory of the first event. In bash version 0.1.0 the task was taken from the current directory and drifted along with it.
 
-  Если агент запущен в общем каталоге (не внутри git-репозитория), а работает в одном из подкаталогов, задача — этот подкаталог (поле `project`). Его выдаёт файл, который агент только что записал: Claude Code и Gemini CLI передают путь в данных инструмента записи, Codex — в тексте правки `apply_patch`. Проект — каталог на пути от каталога запуска к файлу, в котором есть признак проекта: сначала ищется репозиторий (`.git`), затем манифест (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `Makefile` и подобные); из нескольких берётся ближайший к каталогу запуска, так что вложенный пакет отдельным проектом не становится. Если признаков нет, проектом считается ближайший к файлу каталог, не считая служебных (`src`, `tests`, `docs` и подобных); такая догадка не перебивает уже известный проект, пока агент пишет внутри него. Пока агент ничего не записал, подсказкой служит его текущий каталог, если он внутри каталога запуска. Файлы вне каталога запуска (временные каталоги, настройки в домашнем каталоге) и файлы прямо в нём задачу не меняют; чтение и команды оболочки — тоже. Агент, запущенный внутри репозитория, остаётся одной задачей — этим репозиторием. Отсюда правило: одна задача — один worktree — одно имя (каталог, ветка, таб zellij, окно VSCode). Имя можно задать и вручную: `DISP_TASK=nbx-142 claude`.
+  If the agent is started in a shared directory (not inside a git repository) and works in one of its subdirectories, the task is that subdirectory (the `project` field). It is given away by the file the agent has just written: Claude Code and Gemini CLI pass the path in the data of the write tool, Codex in the text of the `apply_patch` edit. The project is the directory on the path from the launch directory to the file that has a project marker: first a repository (`.git`) is looked for, then a manifest (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `Makefile` and the like); of several, the one closest to the launch directory is taken, so a nested package does not become a project of its own. With no markers, the project is the directory closest to the file, not counting auxiliary ones (`src`, `tests`, `docs` and the like); such a guess does not override a project already known while the agent writes inside it. Until the agent has written anything, its current directory serves as a hint if it is inside the launch directory. Files outside the launch directory (temporary directories, settings in the home directory) and files directly in it do not change the task; neither do reads and shell commands. An agent started inside a repository stays one task — that repository. Hence the rule: one task — one worktree — one name (directory, branch, zellij tab, VSCode window). The name can also be set by hand: `DISP_TASK=nbx-142 claude`.
 - **Where** — the zellij session and pane number (`zellij:dev#3`); for an agent inside an app with a window of its own, that app: `vscode` (the editor extensions), `claude-desktop` (Claude Code in Claude Desktop), `chatgpt` (Codex in the ChatGPT desktop app), `antigravity` (an agent of the Antigravity app or its editor); otherwise the terminal name. The pane number is the one in `zellij action ... --pane-id terminal_3`.
-- **Что** — краткое название, которое агент сам дал сессии. У Claude Code оно берётся из транскрипта (запись `ai-title`, после `/rename` — `custom-title`), у Codex — из его списка сессий `~/.codex/session_index.jsonl`, а если там названия нет — из заголовка панели zellij (он ставит туда «тема | проект»). Пока названия нет, показывается начало первого промпта. Название, заданное через `disp name`, агент не перетирает.
-- Скрипт один, `disp`, на bash + jq. Он же принимает события от хуков и рисует таблицу.
+- **What** — the short title the agent itself gave the session. For Claude Code it is taken from the transcript (the `ai-title` record, after `/rename` — `custom-title`), for Codex from its list of sessions `~/.codex/session_index.jsonl`, and if there is no title there, from the title of the zellij pane (Codex puts "topic | project" there). Until there is a title, the start of the first prompt is shown. The agent does not overwrite a title set with `disp name`.
+- There is one script, `disp`, in bash + jq. It both takes the events from the hooks and draws the table.
 
-### Статусы в таблице
+### Statuses in the table
 
-| На доске | Что значит | Что делать |
+| On the board | What it means | What to do |
 |---|---|---|
-| `! ЖДЁТ` | Агент остановился и ждёт разрешения или ответа | Идти в панель из колонки ГДЕ |
-| `x СБОЙ` | Ход оборвался ошибкой (у Claude Code — событие StopFailure) | Смотреть `disp show <id>` |
-| `x ПРЕРВАНА` | Сессию закрыли посреди работы, или процесса агента больше нет (пометка «агент закрыт») | Решить, перезапускать ли |
-| `? завис` | Числится работающей, 30+ минут без событий; процесс агента жив, но команд у него нет | Идти в панель и смотреть |
-| `✓ ГОТОВО` | Ход закончен, строка ещё не убрана | `disp show <id>`, потом `disp ok <id>` |
-| `● работает` | Идёт ход. Если событий нет 30+ минут, но у агента идёт команда, в «ЧТО» видно её: «команда 42м: pytest -q» | Ничего |
-| `◐ в фоне` | Агент закончил ответ, но ход не окончен: идёт его фоновая работа (агенты, команда, монитор, воркфлоу), и когда она кончится, он продолжит ход сам. В «ЧТО» — чего ждёт, у команды — она сама: «команда 4м: make test» | Ничего |
-| `? молчит` | Числится работающей, 30+ минут без событий, а проверить процессы агента нельзя | Посмотреть самому |
-| `○ простой` | Сессия открыта, заданий не было | Ничего |
+| `! WAITING` | The agent has stopped and waits for a permission or an answer | Go to the pane from the WHERE column |
+| `x FAILED` | The turn broke off with an error (for Claude Code, the StopFailure event) | Look at `disp show <id>` |
+| `x LOST` | The session was closed in the middle of work, or the agent's process is gone (note "agent closed") | Decide whether to restart it |
+| `? stuck` | Counted as working, 30+ minutes without events; the agent's process is alive but runs no commands | Go to the pane and look |
+| `✓ DONE` | The turn is over, the row has not been removed yet | `disp show <id>`, then `disp ok <id>` |
+| `● working` | A turn is running. If there have been no events for 30+ minutes but the agent runs a command, WHAT shows it: "command 42m: pytest -q" | Nothing |
+| `◐ bg work` | The agent has finished its answer, but the turn is not over: its background work is running (agents, a command, a monitor, a workflow), and when that ends, the agent continues the turn itself. WHAT shows what it waits for, and for a command the command itself: "command 4m: make test" | Nothing |
+| `? quiet` | Counted as working, 30+ minutes without events, and the agent's processes cannot be checked | Look yourself |
+| `○ idle` | The session is open, there have been no tasks | Nothing |
 
-Сортировка по статусу: сверху то, что требует тебя (ждёт, сбой, прервана, завис), затем работающие и молчащие, затем простаивающие, в конце готовые; внутри группы — самое давнее. В bash-версии 0.1.0 готовые шли сразу за требующими тебя. В панели `disp watch` список можно отсортировать и по другим колонкам. Колонка ПОДЗ: `1/3` — подзадачи (только Claude Code), `а2` — активные субагенты, `ф1` — фоновые задачи, оставшиеся после остановки хода.
+Sorting by status: on top what needs you (waiting, failed, lost, stuck), then working and quiet, then idle, done at the end; within a group the oldest first. In bash version 0.1.0 done rows came right after the ones that need you. In the `disp watch` panel the list can be sorted by other columns too. The SUB column: `1/3` — subtasks (Claude Code only), `a2` — active subagents, `b1` — background tasks left after the turn stopped.
 
-Пример (вывод из тестового прогона):
+Example (output of a test run):
 
 ```
 ждут тебя: 1 · работают: 0 · молчат: 0 · готово: 3
@@ -55,13 +58,13 @@ ID     СТАТУС     АГЕНТ  ЗАДАЧА                 ПОДЗ    Г�
 siond4 ✓ ГОТОВО   gemini site-31                —       закрыта            1м   Сгенерируй варианты заголовка
 ```
 
-## Установка
+## Installation
 
-Нужны `bash`, `jq`. Желательны `flock`, `git`, `notify-send`, `curl` (в Ubuntu всё, кроме jq, обычно уже стоит).
+Required: `bash`, `jq`. Recommended: `flock`, `git`, `notify-send`, `curl` (on Ubuntu everything but jq is usually installed already).
 
-### 1. Скрипт
+### 1. The script
 
-Вытащить скрипт из этого файла (приложение A) и положить в `~/.local/bin`:
+Extract the script from this file (Appendix A) and put it in `~/.local/bin`:
 
 ```bash
 mkdir -p ~/.local/bin
@@ -70,53 +73,53 @@ chmod +x ~/.local/bin/disp
 disp doctor
 ```
 
-`disp doctor` покажет, чего не хватает и от каких агентов уже приходили события.
+`disp doctor` shows what is missing and which agents have already sent events.
 
-По желанию — прогнать тесты на своей машине (приложение B):
+Optionally, run the tests on your machine (Appendix B):
 
 ```bash
 awk '/^```bash title="test.sh"$/{f=1;next} /^```$/{f=0} f' dispatcher-v0.md > /tmp/disp-test.sh
 bash /tmp/disp-test.sh ~/.local/bin/disp
 ```
 
-### 2. Хуки Claude Code
+### 2. Hooks of Claude Code
 
-Проще всего одной командой:
+The simplest way is one command:
 
 ```bash
 disp install claude
 ```
 
-Она добавляет в `~/.claude/settings.json` только недостающие записи, чужие хуки и остальные ключи не трогает, а прежний файл сохраняет рядом как `settings.json.bak-disp`. Повторный запуск ничего не меняет.
+It adds only the missing entries to `~/.claude/settings.json`, leaves foreign hooks and the other keys alone, and keeps the previous file next to it as `settings.json.bak-disp`. Running it again changes nothing.
 
 After an update that moved the program — Nix and Homebrew put every version in a directory of its own — run `disp install` again. A disp hook left by the earlier install gets the new path where it stands, so its matcher, timeout and position are kept. Disp hooks that repeat one another — the same matcher and the same command apart from the program path — are reduced to one, and the one that stays is the most durable: a stable name of this program (a link kept by the package manager, `disp` from `PATH`) before its versioned path, and that before an earlier install; disp hooks that differ in anything else, such as a `NAME=value` prefix, all stay. `disp install` takes a hook for its own only when the command is a plain call, `[NAME=value …] <program> hook <agent>` with optional redirections, and the program is disp. A hook that reaches this program by a stable name — a symbolic link kept by a package manager, or the bare name `disp` found in `PATH` — is already current and is left as it is. Commands that run something else as well, wrappers and anything with substitutions are foreign and are never changed. A settings file that is a symbolic link stays a link: the new text goes to the file behind it, and when that file cannot be written — home-manager keeps it in the read-only store — nothing is changed and the message says where the link leads. Only a missing settings file is a fresh start: a file that exists but cannot be read (no permission, a directory in its place) is never taken for an empty one, nothing is changed and the message says why. The five most recent copies of the settings are kept as `settings.json.bak-disp`, `settings.json.1.bak-disp` and so on.
 
-То же вручную, с проверкой глазами. `disp config claude` печатает готовый блок с абсолютным путём к скрипту; его надо **добавить** к существующим хукам, а не заменить ими файл:
+The same by hand, checked by eye. `disp config claude` prints a ready block with the absolute path to the script; it has to be **added** to the existing hooks, not replace the file:
 
 ```bash
 MERGE='.[0] as $a | .[1] as $b | $a + {hooks: (reduce ($b.hooks | to_entries[]) as $e (($a.hooks // {}); .[$e.key] = ((.[$e.key] // []) + $e.value)))}'
 disp config claude > /tmp/disp-claude.json
 jq -s "$MERGE" ~/.claude/settings.json /tmp/disp-claude.json > /tmp/claude-settings.merged.json
 diff <(jq -S . ~/.claude/settings.json) <(jq -S . /tmp/claude-settings.merged.json)
-# если diff устраивает:
+# if the diff looks right:
 cp ~/.claude/settings.json ~/.claude/settings.json.bak
 cp /tmp/claude-settings.merged.json ~/.claude/settings.json
 ```
 
-Ручной рецепт выполнять один раз: повторный запуск добавит записи второй раз (у `disp install` этой проблемы нет).
+Run the manual recipe once: running it again adds the entries a second time (`disp install` does not have this problem).
 
-### 3. Хуки Codex CLI
+### 3. Hooks of Codex CLI
 
 ```bash
-disp install codex    # создаёт ~/.codex/hooks.json или дополняет существующий
+disp install codex    # creates ~/.codex/hooks.json or adds to it
 ```
 
-Потом в Codex открыть `/hooks` и **подтвердить доверие** новым хукам. Без этого Codex их молча пропускает. Любая правка определения хука (даже путь) сбрасывает доверие. Судя по описанию, доверие привязано к определению, а не к содержимому скрипта, так что сам `disp` можно обновлять без повторного подтверждения.
+Then open `/hooks` in Codex and **confirm trust** in the new hooks. Without that, Codex silently skips them. Any change to the definition of a hook (even the path) resets the trust. Judging by the description, trust is tied to the definition, not to the contents of the script, so `disp` itself can be updated without confirming again.
 
-### 4. Хуки Gemini CLI (по желанию)
+### 4. Hooks of Gemini CLI (optional)
 
 ```bash
-disp install gemini   # создаёт ~/.gemini/settings.json или дополняет существующий
+disp install gemini   # creates ~/.gemini/settings.json or adds to it
 ```
 
 ### 4a. Hooks of Antigravity CLI (optional)
@@ -127,183 +130,183 @@ disp install agy      # creates ~/.gemini/config/hooks.json or adds to it; `anti
 
 agy keeps named hooks side by side; disp owns the one named `disp` and rewrites it whole, hooks under other names stay. A hook named `disp` that runs anything but disp is the user's own: install refuses to touch it and says so. The hook covers five events (`SessionStart`, `PreInvocation`, `PostInvocation`, `PostToolUse`, `Stop`) with the command `<disp> hook agy >/dev/null 2>&1 || true`. `PreToolUse` is left out: agy blocks the tool when a hook of that event fails or prints anything. agy picks up the file without a restart.
 
-### 5. Панель и уведомления
+### 5. Panel and notifications
 
-Панель: в любой панели zellij запустить `disp watch`. Сверху сводка, ниже список сессий: в широкой панели — таблица, в узкой (до ~60 колонок) — карточки по две строки. Список обновляется сам, когда агент присылает событие.
+The panel: run `disp watch` in any zellij pane. A summary on top, the list of sessions below: in a wide pane a table, in a narrow one (up to ~60 columns) cards of two lines each. The list updates itself when an agent sends an event.
 
-| Клавиша | Действие |
+| Key | Action |
 |---|---|
-| `↑` `↓`, `j` `k` | выбор строки |
-| `Enter`, `d` | подробности выбранной сессии: промпт, ответ, каталог, время, подзадачи |
-| `a` | принять: ответить агенту вариантом по умолчанию — нажать Enter в его панели zellij; только для строки `! ЖДЁТ` |
-| `x` | убрать из списка: результат посмотрел; про работающую сессию панель сначала спросит |
-| `u` | вернуть убранную сессию в список (она видна после `Tab`) |
-| `g` | перейти в панель zellij, где идёт сессия |
-| `n` | дать строке название |
-| `l` | журнал смен статуса |
-| `s` | сортировка по следующей колонке: статус, агент, задача, где, возраст |
-| `S` | обратный порядок сортировки |
-| `t` | лента времени вместо колонки «ЧТО»: чем сессия была занята последние часы |
-| `+` `-` | масштаб ленты: 30 минут, 1, 3, 6, 12 и 24 часа |
-| `Tab` | показать и убранные |
-| `?` | справка по клавишам |
-| `q`, `Ctrl-C` | выход |
+| `↑` `↓`, `j` `k` | select a row |
+| `Enter`, `d` | details of the selected session: prompt, reply, directory, times, subtasks |
+| `a` | approve: answer the agent with the default option — press Enter in its zellij pane; only for a `! WAITING` row |
+| `x` | remove from the list: you have seen the result; for a working session the panel asks first |
+| `u` | bring a removed session back to the list (it is visible after `Tab`) |
+| `g` | go to the zellij pane where the session runs |
+| `n` | give the row a title |
+| `l` | log of status changes |
+| `s` | sort by the next column: status, agent, task, where, age |
+| `S` | reverse the sort order |
+| `t` | timeline instead of the WHAT column: what the session was busy with in the last hours |
+| `+` `-` | timeline scale: 30 minutes, 1, 3, 6, 12 and 24 hours |
+| `Tab` | show removed ones too |
+| `?` | key help |
+| `q`, `Ctrl-C` | quit |
 
-Строки, которые требуют тебя, залиты целиком: ждущая — жёлтым, сбой и обрыв — красным; их видно при любой сортировке. Выбранную строку показывает отметка `▶` слева. У колонки, по которой отсортирован список, в заголовке стоит стрелка; сортировка не по статусу подписана ещё и в верхней строке.
+Rows that need you are filled whole: a waiting one in yellow, a failed or lost one in red; they are visible under any sort order. The selected row is shown by a `▶` mark on the left. The column the list is sorted by has an arrow in its header; a sort other than by status is also named in the top line.
 
-Верхняя строка состояния и нижняя строка подсказок — полосы с тёмно-серым фоном, чтобы они отличались от списка. В подсказках клавиши выделены ярким. Счётчик «ждут тебя», когда он не ноль, стоит в верхней полосе жёлтой плашкой; вопрос о приёмке работающей сессии занимает всю нижнюю полосу тем же цветом. Цвета полос взяты из 256-цветной палитры (`BAR_*` в `src/tui/view.rs`) и от темы терминала не зависят.
+The top status line and the bottom line of hints are bars with a dark grey background, so that they stand apart from the list. In the hints the keys are highlighted. The "waiting" counter, when it is not zero, stands in the top bar as a yellow tile; the question about accepting a working session fills the whole bottom bar in the same colour. The bar colours come from the 256-colour palette (`BAR_*` in `src/tui/view.rs`) and do not depend on the terminal theme.
 
-Буквы работают и в русской раскладке. `disp watch --plain [сек]` — прежняя таблица без управления; она же включается сама, если вывод идёт не в терминал.
+The letter keys work in the Russian keyboard layout too. `disp watch --plain [sec]` is the old table without controls; it also turns on by itself when the output does not go to a terminal.
 
-Уведомления на рабочий стол работают сразу, если есть `notify-send`. Для Telegram создай `~/.config/disp/env` (и `chmod 600`). Токен впиши сам, в этом документе и в скрипте его нет:
+Desktop notifications work at once if `notify-send` is there. For Telegram, create `~/.config/disp/env` (and `chmod 600` it). Enter the token yourself; it is not in this document or in the script:
 
 ```
-DISP_TG_TOKEN=<токен бота>
+DISP_TG_TOKEN=<bot token>
 DISP_TG_CHAT=<chat id>
 DISP_NOTIFY_MIN_SEC=120
 DISP_STALE_MIN=30
 DISP_AUTO_OK_ON_EXIT=0
 ```
 
-Файл читается как данные, не исполняется; как у оболочки, при повторе ключа действует последняя строка, а пустое значение — то же, что ключа нет. Переменная окружения важнее файла. Работающие значок, панель и окно читают настройки при запуске: после правки файла их нужно перезапустить.
+The file is read as data, not executed; as in a shell, when a key repeats, the last line counts, and an empty value is the same as no key. An environment variable takes precedence over the file. A running tray icon, panel and window read the settings at start: after editing the file, restart them.
 
-Язык интерфейса — `DISP_LANG=en`, `ru` или `uk` (в окружении или в этом же файле; окружение важнее). Без него берётся язык системы: первый из `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`, который удалось понять (`uk_UA.UTF-8` — украинский); если он ни один из трёх — английский. На выбранном языке всё, что пишет `disp`: таблица, панель, окно, значок с меню, справка, сообщения команд и уведомления, в том числе в Telegram. То, что записано в файл сессии (название, место, деталь вроде «разрешение»), остаётся на языке, на котором его записали. Какой язык выбран, показывает `disp doctor`.
+The interface language is `DISP_LANG=en`, `ru` or `uk` (in the environment or in the same file; the environment takes precedence). Without it the system language is used: the first of `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG` that can be understood (`uk_UA.UTF-8` is Ukrainian); if it is none of the three, English. Everything `disp` writes is in the chosen language: the table, the panel, the window, the icon with its menu, the help, the messages of commands and the notifications, Telegram included. What is written to the session file (the title, the place, a detail such as "permission") stays in the language it was written in. `disp doctor` shows which language is chosen.
 
-Если у тебя уже есть скрипт отправки в ops-шлюз, проще указать его: `DISP_NOTIFY_CMD=/путь/к/скрипту` — он получит текст первым аргументом.
+If you already have a script that sends to an ops gateway, it is simpler to point to it: `DISP_NOTIFY_CMD=/path/to/script` — it gets the text as its first argument.
 
-Что и когда отправляется:
+What is sent and when:
 
-- **агент ждёт тебя** — сразу, один раз на ожидание;
-- **ход закончен** — только если ход длился дольше `DISP_NOTIFY_MIN_SEC` (по умолчанию 2 минуты), чтобы не звенело на каждый короткий ответ;
-- **сбой** — всегда.
+- **the agent waits for you** — at once, once per wait;
+- **the turn is over** — only if the turn lasted longer than `DISP_NOTIFY_MIN_SEC` (2 minutes by default), so that it does not ring on every short answer;
+- **failure** — always.
 
-В уведомлении только строка статуса: задача, агент, длительность, место. Текста промптов и кода в ней нет. Локально в файлах состояния (права 600) хранятся обрезанные первый и последний промпт и последний ответ агента, до 300 символов.
+A notification holds only the status line: task, agent, duration, place. There is no prompt text or code in it. Locally, the state files (mode 600) keep the first and the last prompt and the agent's last reply, cut to 300 characters.
 
-### 6. Проверка на живых агентах
+### 6. Checking on live agents
 
-Это первый запуск на реальных событиях, поэтому сначала убедиться, что поля совпадают с ожидаемыми:
+This is the first run on real events, so first make sure the fields match the expected ones:
 
-1. Добавить в `~/.config/disp/env` строку `DISP_DEBUG=1`. Сырые события начнут писаться в `~/.local/state/disp/payloads.tsv`.
-2. В каждом агенте: открыть сессию, дать задание с вызовом инструмента, дождаться конца хода.
-3. `disp doctor` — у каждого агента должно быть «последнее событие N мин назад». `disp ls` — по строке на сессию со статусом ГОТОВО.
-4. Если строки нет или статус неверный — смотреть `payloads.tsv` (какие события и поля реально пришли) и `~/.local/state/disp/hook.log`.
-5. Убрать `DISP_DEBUG=1` и удалить `payloads.tsv`: в нём полные промпты и вывод инструментов.
+1. Add the line `DISP_DEBUG=1` to `~/.config/disp/env`. Raw events start being written to `~/.local/state/disp/payloads.tsv`.
+2. In each agent: open a session, give a task that calls a tool, wait for the end of the turn.
+3. `disp doctor` — each agent should show "last event N min ago". `disp ls` — one row per session with the status DONE.
+4. If a row is missing or the status is wrong, look at `payloads.tsv` (which events and fields actually came) and `~/.local/state/disp/hook.log`.
+5. Remove `DISP_DEBUG=1` and delete `payloads.tsv`: it holds full prompts and tool output.
 
-### 7. Агенты в контейнерах
+### 7. Agents in containers
 
-Ставить ничего не нужно. Агентов в контейнерах — dev-контейнерах VS Code, Docker, Podman — `disp` видит сам: значок, `disp watch`, `disp gui` и `disp` раз в несколько секунд заглядывают в контейнеры (`src/observe/`). Хуки в контейнере не нужны, менять настройки контейнера (`devcontainer.json`, образ) тоже: контейнер может быть общим для команды, а `disp` есть не у всех.
+Nothing needs to be installed. `disp` sees agents in containers — VS Code dev containers, Docker, Podman — by itself: the icon, `disp watch`, `disp gui` and `disp` look into the containers every few seconds (`src/observe/`). No hooks are needed in the container, and no changes to the container settings (`devcontainer.json`, the image) either: a container can be shared by a team, and not everyone has `disp`.
 
-Что видно. Claude Code ведёт на каждый процесс файл `~/.claude/sessions/<pid>.json` с номером сессии, каталогом и `status`: `busy` — «работает», `waiting` с причиной в `waitingFor` — «ждёт тебя» (так и при запросе разрешения в расширении VS Code, проверено), `idle` — ход закончен. Codex пишет журнал сессии `~/.codex/sessions/ГГГГ/ММ/ДД/rollout-*.jsonl`: `task_started` — «работает», `task_complete` — «готово». Запросы разрешения Codex в журнал не пишет, поэтому ждущий разрешения Codex выглядит работающим. Служебные потоки Codex (проверка Guardian, субагенты) пропускаются. Промпт, ответ и название берутся из транскрипта Claude (`last-prompt`, `assistant`, `ai-title`) и из журнала Codex и его `session_index.jsonl`; задача и ветка — по git внутри контейнера.
+What is visible. Claude Code keeps a file `~/.claude/sessions/<pid>.json` for each process, with the session id, the directory and `status`: `busy` — "working", `waiting` with the reason in `waitingFor` — "waiting for you" (a permission request in the VS Code extension too, checked), `idle` — the turn is over. Codex writes a session log `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`: `task_started` — "working", `task_complete` — "done". Codex does not write permission requests to the log, so a Codex waiting for permission looks as if it is working. Auxiliary threads of Codex (the Guardian check, subagents) are skipped. The prompt, the reply and the title come from the Claude transcript (`last-prompt`, `assistant`, `ai-title`) and from the Codex log and its `session_index.jsonl`; the task and the branch from git inside the container.
 
-Как. На Linux у контейнера общее с хостом ядро: процессы агентов видны в `/proc`, а файлы — через `/proc/<pid>/root`, если агент запущен от того же пользователя (dev-контейнеры так и делают: пользователь контейнера получает uid хоста). Контейнер узнаётся по своему пространству имён файловой системы и cgroup движка (`docker-<id>.scope`, `libpod-…`, `cri-containerd-…`, `crio-…`), поэтому агенты в песочницах snap и flatpak, у которых свои хуки, не попадают сюда дважды. Где так не видно — контейнер под другим пользователем или macOS, где Docker Desktop держит контейнеры в виртуальной машине, — `disp` спрашивает движок: `docker exec -u 0 <контейнер> sh -c …` (или `podman`). В контейнер ничего не ставится: короткий сценарий `sh` читает `/proc` контейнера и файлы агентов; нужны только `sh` и обычные утилиты, есть и в busybox. Через `/proc` смотрится раз в 2 секунды (весь `disp ls` — около 35 мс), командой движка — раз в 5 секунд (`docker ps` и один `exec` на контейнер, не дольше 5 секунд на ответ). Значок, панель и окно смотрят в отдельном фоновом потоке и не ждут движок: зависший контейнер не задерживает ни клавиши, ни меню. `disp ls` смотрит сам перед тем, как вывести таблицу. Агент другого пользователя узнаётся по cgroup, которая читается всегда, а прочитать его файлы с хоста не даёт ядро: тогда в его контейнер смотрим командой движка, а пока не посмотрели, его сессии не трогаем.
+How. On Linux a container shares the kernel with the host: the agents' processes are visible in `/proc`, and their files through `/proc/<pid>/root` if the agent runs as the same user (dev containers do that: the container user gets the host uid). A container is recognised by its own filesystem namespace and the engine's cgroup (`docker-<id>.scope`, `libpod-…`, `cri-containerd-…`, `crio-…`), so agents in snap and flatpak sandboxes, which have hooks of their own, do not show up here twice. Where this does not work — a container under another user, or macOS, where Docker Desktop keeps containers in a virtual machine — `disp` asks the engine: `docker exec -u 0 <container> sh -c …` (or `podman`). Nothing is installed in the container: a short `sh` script reads the container's `/proc` and the agents' files; it needs only `sh` and the usual utilities, which busybox has too. Through `/proc` it looks every 2 seconds (the whole `disp ls` takes about 35 ms), with the engine command every 5 seconds (`docker ps` and one `exec` per container, at most 5 seconds per answer). The icon, the panel and the window look in a separate background thread and do not wait for the engine: a hung container delays neither keys nor menus. `disp ls` looks itself before it prints the table. An agent of another user is recognised by its cgroup, which can always be read, while the kernel does not let the host read its files: then its container is looked into with the engine command, and until that is done, its sessions are left alone.
 
-Перемены становятся теми же событиями, что от хуков (`hook::step`): «начал ход», «ждёт», «закончил», «закрыт». Поэтому уведомления, журнал смен статуса, приёмка и лента работают как обычно; уведомление шлёт тот процесс, который заметил перемену первым (обычно значок), остальные видят её уже записанной. В колонке ГДЕ — `контейнер <8 знаков id>`. Сессия, которой в контейнере больше нет (агент вышел, контейнер остановлен), закрывается; если в контейнер заглянуть не удалось, его сессии не трогаются. Пока ход идёт, время сессии обновляется раз в минуту, и она не становится «молчащей». У Claude Code за этим стоит процесс, сверенный по времени запуска. Журнал Codex с процессом не связан, поэтому сессия Codex живёт, пока пишется её журнал: если агент пропал посреди хода, а другой Codex в том же контейнере работает, время не продлевается, и через `DISP_STALE_MIN` строка становится «молчит», а не работает вечно. Журналы Codex отбираются по времени изменения, а не по каталогу дня: каталог назван по дню создания сессии, а продолжить можно и давнюю. Проверка процессов молчащих сессий (раздел о 0.8.004) такие сессии не смотрит: номера процессов контейнера на хосте ничего не значат.
+Changes become the same events as those from hooks (`hook::step`): "started a turn", "waiting", "finished", "closed". So notifications, the log of status changes, acceptance and the timeline work as usual; the notification is sent by the process that noticed the change first (usually the icon), and the others see it already recorded. The WHERE column shows `container <8 characters of the id>`. A session that is no longer in the container (the agent exited, the container stopped) is closed; if the container could not be looked into, its sessions are left alone. While a turn runs, the session's time is updated once a minute, so it does not become "quiet". For Claude Code a process checked by its start time stands behind this. A Codex log is not tied to a process, so a Codex session lives while its log is being written: if the agent vanished in the middle of a turn while another Codex in the same container works, the time is not extended, and after `DISP_STALE_MIN` the row becomes "quiet" rather than working forever. Codex logs are selected by modification time, not by the day directory: the directory is named after the day the session was created, and an old session can be continued too. The process check of quiet sessions (the section on 0.8.004) does not look at such sessions: the container's process ids mean nothing on the host.
 
-`DISP_CONTAINERS=0` выключает наблюдение, `DISP_CONTAINERS=exec` смотрит только командой движка (для проверки).
+`DISP_CONTAINERS=0` turns the watching off, `DISP_CONTAINERS=exec` looks only with the engine command (for testing).
 
-## Работа каждый день
+## Every day
 
 ```
-disp                 таблица незакрытых сессий
-disp watch           живая панель: выбор строки, приёмка, подробности, переход к агенту
-disp show <id>       подробности: промпты, последний ответ агента, подзадачи, каталог
-disp ok <id>         убрать из списка: результат посмотрел; можно по имени задачи: disp ok nbx-142
-disp ok --ended      убрать все закрытые сессии разом
-disp ok -f <id>      убрать активную сессию, если она на самом деле мертва
-disp yes <id>        ответить ждущему агенту «да»: Enter в его панели zellij (то же, что `a` в панели)
-disp name <id> ...   дать строке понятное название
-disp log [N]         журнал: что меняло статус, пока тебя не было
-disp ls -a           показать и убранные; disp ls --json — данные для своих инструментов
-disp gui             графическая оболочка: в панели — через term-everything
-disp gc              удалить убранные записи старше 7 дней
-disp label           подписать панели zellij открытых сессий: «#номер название»
-disp unlabel         снять эти подписи со всех панелей
+disp                 table of open sessions
+disp watch           live panel: row selection, acceptance, details, jump to the agent
+disp show <id>       details: prompts, the agent's last reply, subtasks, directory
+disp ok <id>         remove from the list: result seen; works by task name too: disp ok nbx-142
+disp ok --ended      remove all closed sessions at once
+disp ok -f <id>      remove an active session if it is actually dead
+disp yes <id>        answer a waiting agent "yes": Enter in its zellij pane (same as `a` in the panel)
+disp name <id> ...   give the row a clear title
+disp log [N]         log: what changed status while you were away
+disp ls -a           show removed ones too; disp ls --json — data for your own tools
+disp gui             graphical shell: in a pane, through term-everything
+disp gc              delete removed records older than 7 days
+disp label           label the zellij panes of open sessions: "#number title"
+disp unlabel         take these labels off all panes
 ```
 
-Правило, ради которого всё затевалось: **`disp ok` — только когда результат у тебя в руках.** Агент запустил сборку в CI и закончил ход — строку не убирать, а переименовать: `disp name <id> "жду macOS-билд из CI"`. Она останется наверху списка.
+The rule all of this was started for: **`disp ok` only when the result is in your hands.** If the agent started a build in CI and finished its turn, do not remove the row but rename it: `disp name <id> "waiting for the macOS build from CI"`. It stays at the top of the list.
 
-Защита от самообмана встроена:
+Protection against fooling yourself is built in:
 
-- `disp ok` отказывается убирать сессию, которая ещё работает или ждёт тебя;
-- если убранная сессия снова закончила ход, упала или запросила разрешение, она возвращается в список;
-- закрытие сессии само по себе ничего не убирает (переключатель `DISP_AUTO_OK_ON_EXIT=1` убирает строку при явном выходе, когда список начнёт раздражать).
+- `disp ok` refuses to remove a session that is still working or waiting for you;
+- if a removed session finishes a turn again, fails or asks for permission, it comes back to the list;
+- closing a session removes nothing by itself (the switch `DISP_AUTO_OK_ON_EXIT=1` removes the row on an explicit exit, for when the list starts to annoy you).
 
-## Что проверено и что нет
+## What has been checked and what has not
 
-Проверено тестами (приложение B, 114 проверок, все проходят):
+Checked by tests (Appendix B, 114 checks, all pass):
 
-- полный цикл Claude Code, Codex и Gemini CLI на событиях, собранных по документации;
-- несколько одновременных сессий одного агента и двух агентов над одной задачей;
-- хук не мешает агенту: всегда код 0, ничего не пишет в stdout для Claude, Codex и Antigravity CLI, отдаёт `{}` для Gemini. Проверено на пустом вводе, битом JSON, событии на 400 КБ, отсутствии jq, недоступном каталоге, испорченном файле состояния;
-- 30 одновременных событий одной сессии ничего не теряют;
-- файл настроек не исполняется как shell; файлы состояния не создаются вне своего каталога;
+- the full cycle of Claude Code, Codex and Gemini CLI on events built from the documentation;
+- several concurrent sessions of one agent, and two agents on one task;
+- the hook does not get in the agent's way: always exit code 0, writes nothing to stdout for Claude, Codex and Antigravity CLI, returns `{}` for Gemini. Checked on empty input, broken JSON, a 400 KB event, missing jq, an inaccessible directory, a corrupted state file;
+- 30 concurrent events of one session lose nothing;
+- the settings file is not executed as shell; state files are not created outside their directory;
 - `disp install` keeps foreign hooks and all other keys, duplicates nothing on a second run, repairs the path in a hook of an earlier install where it stands, leaves foreign commands that merely look like a disp hook alone, writes through a symbolic link, keeps earlier copies of the settings and does not touch a broken settings file.
 
-Задержка одного вызова хука в тестовой среде — около 40 мс.
+One hook call takes about 40 ms in the test environment.
 
-Не проверено:
+Not checked:
 
-- **Claude Code: события вне короткого цикла.** Живой прогон (2.1.325, режим `-p`) подтвердил SessionStart, UserPromptSubmit, PostToolUse, Stop и SessionEnd с ожидаемыми полями (`last_assistant_message`, `background_tasks`, `reason`). PermissionRequest, Notification, TaskCreated, TaskCompleted, SubagentStart, SubagentStop и StopFailure есть в схеме настроек этой версии, но вживую ещё не приходили.
-- **Codex: события вне короткого цикла.** Имена событий сверены с бинарником codex-cli 0.168.0 и со страницей документации (официальный адрес перенаправляет на learn.chatgpt.com/docs/hooks); отсюда появились Interrupt и SessionEnd с таймаутом 3 с. Живой прогон (`codex exec`, после подтверждения доверия в `/hooks`) подтвердил SessionStart, UserPromptSubmit, PostToolUse, Stop и SessionEnd с ожидаемыми полями. PermissionRequest, SubagentStart, SubagentStop и Interrupt вживую ещё не приходили.
-- **Расширения VSCode.** Расширения Claude Code и Codex должны читать те же настройки и вызывать те же хуки, но я этого не проверял.
+- **Claude Code: events outside the short cycle.** A live run (2.1.325, `-p` mode) confirmed SessionStart, UserPromptSubmit, PostToolUse, Stop and SessionEnd with the expected fields (`last_assistant_message`, `background_tasks`, `reason`). PermissionRequest, Notification, TaskCreated, TaskCompleted, SubagentStart, SubagentStop and StopFailure are in the settings schema of this version but have not come live yet.
+- **Codex: events outside the short cycle.** The event names were checked against the codex-cli 0.168.0 binary and the documentation page (the official address redirects to learn.chatgpt.com/docs/hooks); that is where Interrupt and SessionEnd with a 3 s timeout came from. A live run (`codex exec`, after confirming trust in `/hooks`) confirmed SessionStart, UserPromptSubmit, PostToolUse, Stop and SessionEnd with the expected fields. PermissionRequest, SubagentStart, SubagentStop and Interrupt have not come live yet.
+- **VSCode extensions.** The Claude Code and Codex extensions should read the same settings and call the same hooks, but I have not checked that.
 - **Antigravity CLI.** The events and their fields were seen live with agy 1.5.24, in print mode and interactively, through a project hooks file (`.agents/hooks.json`). The global file `~/.gemini/config/hooks.json` that `disp install agy` writes has not been seen firing yet, nor has a subagent (`rootConversationId` different from `conversationId`), nor `Stop` with `fullyIdle` false or `USER_CANCELED`. A subagent's transcript is taken from its own events; when they name none, it is looked for next to the root one (`brain/<conversation>/…`). That layout, and what a subagent's `lastUserInput` holds, are inferred, not seen. That the Antigravity app and its editor keep transcripts under `antigravity/` and `antigravity-ide/` comes from the documentation bundled with agy.
 - **Desktop apps.** That Codex in the ChatGPT desktop app runs the hooks of `~/.codex` follows from its server's environment (no `CODEX_HOME`, so the default home) and from the Codex source; no live session of the app has been seen by the dispatcher yet. Whether the Code tab of Claude Desktop runs the hooks of `~/.claude/settings.json` has not been checked.
-- Уведомления через `notify-send` и Telegram: в тестах проверен только общий механизм (через `DISP_NOTIFY_CMD`).
+- Notifications through `notify-send` and Telegram: the tests check only the common mechanism (through `DISP_NOTIFY_CMD`).
 
-## Ограничения v0
+## Limitations of v0
 
-- **Roo Code не охвачен**: готового механизма хуков у него я не нашёл.
-- **Подзадачи есть только у Claude Code** (события TaskCreated и TaskCompleted). У Codex и Gemini колонка будет пустой.
-- **«Где» — это сессия zellij и номер панели, не имя таба.** Имя таба хуку недоступно, поэтому и нужно правило «таб называется как задача».
-- **Конец сессии Codex** приходит событием SessionEnd только при штатном закрытии (или через 30 минут простоя без клиента). Убитую сессию Codex в zellij проверка процессов через 30 минут покажет как ПРЕРВАНА: окна Codex в её каталоге больше нет. В VS Code окна нет и у живой сессии, там строка останется «молчит», её снимает `disp ok -f`.
-- **Прерывание по Esc.** В Codex приходит событие Interrupt: строка становится ГОТОВО с пометкой «ход прерван» и ждёт приёмки. В Claude Code события остановки нет: строка останется «работает»; обычно её чинит уведомление о простое, а если его не было, через 30 минут проверка процессов покажет «завис».
-- **Проверка процессов молчащей сессии** (с 0.8.004) отличает долгую команду от зависшего или закрытого агента, но видит только Claude Code и Codex. Процесс Claude Code запоминает хук; у записей, сделанных до 0.8.004, его нет, и они «молчат», пока не придёт следующее событие. Gemini всегда «молчит». Порог молчания меняется через `DISP_STALE_MIN`.
+- **Roo Code is not covered**: I found no ready hook mechanism in it.
+- **Only Claude Code has subtasks** (the TaskCreated and TaskCompleted events). For Codex and Gemini the column stays empty.
+- **"Where" is the zellij session and the pane number, not the tab name.** The hook cannot get the tab name, hence the rule "the tab is named after the task".
+- **The end of a Codex session** comes as a SessionEnd event only on a normal close (or after 30 minutes idle without a client). The process check shows a killed Codex session in zellij as LOST after 30 minutes: there is no Codex window in its directory any more. In VS Code even a live session has no window, so there the row stays "quiet", and `disp ok -f` removes it.
+- **Interrupting with Esc.** Codex sends an Interrupt event: the row becomes DONE with the note "turn interrupted" and waits to be accepted. Claude Code has no stop event: the row stays "working"; usually the idle notification fixes it, and if there was none, the process check shows "stuck" after 30 minutes.
+- **The process check of a quiet session** (since 0.8.004) tells a long command from a stuck or closed agent, but sees only Claude Code and Codex. The hook records the Claude Code process; records made before 0.8.004 lack it and stay "quiet" until the next event comes. Gemini is always "quiet". The silence threshold is changed with `DISP_STALE_MIN`.
 - **A Codex turn that ends with an error** (since 0.8.037). Codex 0.175 runs no hook when a turn ends with an error, such as a spent usage limit: no Stop, and it has no hook for errors. It only writes `task_complete` with `error` to the rollout of the session. The hooks of the session's own thread name their turn (`turn_id`, kept in `Session::turn_id`; a prompt without one clears it) and its rollout; a hook of a child agent names the child's turn and rollout, so only the session's own hooks change `Session::transcript`. Once a working or waiting session has said nothing for 5 seconds, the sweep reads the last MiB of its rollout (`Session::transcript`, `observe::codex_turn_end`) and ends that turn as the hook would have. An error makes it "failed" with the ⛔ notification: for a spent usage limit (`usage_limit_exceeded`) the detail says until when. The time is the one the message of the failure gives ("… try again at Dec 10th, 2026 9:49 AM.", or only "9:49 AM" on the day of the failure), and the detail keeps those words ("usage limit spent until Dec 10th, 2026 9:49 AM"). Codex takes that time from the answer that refused the turn and writes it as a time of the clock in its own local time, without the offset (`format_retry_timestamp` in `codex-rs/protocol/src/error.rs`). So the words name no moment here: the same words mean another moment in another time zone, and two moments in one time zone when the clocks go back. They are neither converted nor matched against the counts of tokens (`observe::failure_reset`). The counts before the failure may show another reset for the same limit. Only when the message gives no time ("try again later") does the latest count of the limit behind the failure that shows its windows give it, in local time ("usage limit spent until 10.12 11:49"). That limit is the one the message names ("usage limit for <name>"), or, when it names none, the only one still spent when the failure was written (by the `timestamp` of the record). Several limits may be spent at once, each until its own time. A later count that shows the limit restored gives no time, and a time of the counts that has passed by the sweep is left out. The words of the message stay as they are, since the moment they mean is not known. For other errors the detail is the message of Codex. A turn that completed is "done", an aborted one "turn interrupted". A session that waits for a child agent after its own turn ended with the hook (`Session::turn_over`) is not read: that end is already applied. As for other changes the sweep makes, the record must be untouched since the sweep read it and still in that turn, under the lock. The answer is kept while the rollout keeps its size; an end further back than the last MiB is not seen.
 - **Antigravity CLI** (since 0.8.034) reports neither a question it asks nor an Esc in the middle of a turn nor the end of the session. Since 0.8.035 the sweep reads the zellij pane of a working or waiting agy session instead (`zellij action dump-screen`, `antigravity::choice`). A question is two or more answers numbered from 1, exactly one of them marked as selected (`>`, `❯`, `›` and the like), at the bottom of the pane. An answer may wrap onto lines indented past its number; below the last one at most four lines of hints may follow, and no part of the prompt box (a horizontal rule, a bare prompt mark). Words are not read, so any language works, and the session shows the question line, or the answers when there is none. The question is told apart by a digest of its whole block (`Choice::key`, kept in `Session::question_key`): from the heading above the nearest horizontal rule down to the last answer and the lines it wraps onto, so the file it asks about and its preview too. Lines are taken as drawn, spaces inside them included, since they can matter (the indent of a line in a diff, two spaces in a file name); only blank lines, rules and the mark of the selected answer are left out. A moved cursor leaves the key as it is; the same words about another file, or a pane drawn anew at another width, give another key, and the question is taken anew. Every question the session starts to wait on also gets the next number (`Session::question_no`), the same question asked again included, and keeps it while it stays open. A record removed with `disp gc` and made anew counts from the start again, so a question is told by the start of its record too (`Session::started`): `disp gc` removes a record only a second or more after its last change, and the new one starts later. A numbered list in a reply has no selected item, and a request of the user echoed as `> 1. …` stands above the prompt box, which agy hides while it asks, so neither is taken for a question. A question makes the session "waiting" with the notification of a permission request (`Action::Asked`); another question in its place, even in the same words, replaces it with a notification of its own. Background work the turn waits for is kept. The session works again on the next hook event of its own, or when two looks in different seconds, by any process, find no question (`Action::Answered`, `Session::unseen`); one look could catch a redraw. An event of a child agent between the two looks leaves the question open and the first look counted. Only the session the pane shows is looked at: one whose recorded process is neither gone, nor stopped with Ctrl+Z, nor in the background of its terminal, and the only such open session in that pane. A process in the foreground of its own terminal is not enough, since a terminal multiplexer inside the pane gives each window a terminal of its own; two such sessions in one pane are ambiguous, and neither is looked at. Idle and finished sessions are not looked at, since a menu then is one the user opened. A look changes the record only under the lock, waiting for it at most 200 ms, and only if the record is still open, not accepted and at the same revision (`Session::rev`, raised by every step); a hook that came in meanwhile wins. By the records as they are under the lock, the session must also still be the only one the pane may show: another conversation may have come to the pane while it was read. A sweep reads the panes before anything else, all at once and by one deadline two seconds away: a zellij that hangs costs it that time once, and the panes of another zellij are read all the same. A pane not read in time does not count as silence, so a held turn is not ended for it; a pane zellij cannot show at all does not keep the turn. The end of a held turn for silence also checks, under the lock, that the record is open, not accepted and at the same revision, so a session removed with `disp ok` meanwhile stays removed; without the lock nothing is written, and the next sweep tries again. `disp yes` and the "yes" buttons read the pane themselves. Enter goes only to a working or waiting session the pane shows, only while a question is there, only if it is the question the row showed when you chose it, by the start of the record, the number and the key (`Session::shown_question`: the panel and the window pass the one their row showed, and an item of the tray menu carries the one it was built with; `disp yes` takes the one of the record as it read it), so a "yes" chosen for one request never answers a later one in the same words, and only with the first answer selected. All of it is decided by `panes::approve` under the lock of the state, and without the lock (busy for three seconds) no Enter goes; after the pane is read the record is read once more and must still show that question in the same place, and by the records as they are then the pane must still show this session alone, since a hook that waited too long for the lock writes without it, and another conversation may have come to the pane. So it never reaches a draft in the prompt, a menu you opened, or a question that replaced the one you read. Outside zellij a question still looks like work, and an interrupted turn stays "working" until the next prompt. The hook records the `agy` process; the sweep, and `disp ok`, `disp name` and `disp label` before they select, mark the session closed once that process is gone, an accepted one too (Linux only: on macOS such a session stays open until `disp ok`). The label of its pane stays until another session labels the pane or `disp unlabel` removes it: the exit is noticed late, when the pane may belong to another session or carry a title set by hand. A turn held for background work ends after `DISP_STALE_MIN` without events and without changes of its transcript or of the transcripts of its working subagents, as a Claude Code turn held for a server does.
-- **Агенты в контейнерах** (с 0.8.013) видны без хуков, но грубее: у Codex нет «ждёт разрешения», подзадач и субагентов не видно ни у кого. Контейнеры на другой машине (Codespaces, удалённый Docker) не видны. Агента под другим пользователем без доступа к `docker`/`podman` не видно.
-- **Работа вне агентов не видна**: ручные задачи, CI, рендеры. Для них нужен реестр задач (Backlog.md), это отдельный слой.
+- **Agents in containers** (since 0.8.013) are visible without hooks, but more coarsely: Codex has no "waiting for permission", and no agent's subtasks or subagents are visible. Containers on another machine (Codespaces, remote Docker) are not visible. An agent under another user is not visible without access to `docker`/`podman`.
+- **Work outside agents is not visible**: manual tasks, CI, renders. That needs a task registry (Backlog.md), which is a separate layer.
 
-## Дальше
+## Next
 
-### Панель на Rust с графикой
+### A Rust panel with graphics
 
-**Состояние на 2026-11-14: этап 1 (ядро) готов.** В этом каталоге лежит Rust-версия (`Cargo.toml`, `src/`): тот же хук и те же команды, тот же формат файлов. Она проходит тот же набор проверок (`bash test.sh target/release/disp`), на живом состоянии печатает то же, что bash-версия, и установлена как `~/.local/bin/disp`. Вызов хука занимает около 2 мс вместо 48. Bash-версия сохранена как `~/.local/bin/disp.sh`; вернуть её: `cp ~/.local/bin/disp.sh ~/.local/bin/disp`. Сборка: `cargo build --release`.
+**State as of 2026-11-14: stage 1 (the core) is done.** This directory holds the Rust version (`Cargo.toml`, `src/`): the same hook and the same commands, the same file format. It passes the same set of checks (`bash test.sh target/release/disp`), prints the same as the bash version on the live state, and is installed as `~/.local/bin/disp`. A hook call takes about 2 ms instead of 48. The bash version is kept as `~/.local/bin/disp.sh`; to bring it back: `cp ~/.local/bin/disp.sh ~/.local/bin/disp`. Build: `cargo build --release`.
 
-**Номер сборки, оболочка в основной ветке, сборка 0.8.003.** Третья цифра версии теперь номер сборки и показывается тремя знаками: `disp 0.8.003` в `disp --version`, в шапке `disp watch` и в шапке окна оболочки. В `Cargo.toml` номер записан без нулей (`0.8.3`, раздел `[workspace.package]`, общий для `disp` и `disp-gui`): semver не допускает ведущих нулей, строку для показа собирает `build.rs`. `make bump` повышает номер; его повышают перед каждой сборкой, которая уходит в работу, чтобы по шапке было видно, что запущена новая. Ветка `gui` влита в основную: `make install-gui` ставит `disp-gui` в `~/.local/bin`, и `disp gui` запускается без пути к каталогу сборки.
+**Build number, the graphical shell in the main branch, build 0.8.003.** The third number of the version is now the build number and is shown with three digits: `disp 0.8.003` in `disp --version`, in the header of `disp watch` and in the header of the shell window. In `Cargo.toml` the number is written without zeros (`0.8.3`, the `[workspace.package]` section, shared by `disp` and `disp-gui`): semver does not allow leading zeros, and `build.rs` builds the string for display. `make bump` raises the number; it is raised before every build that goes into use, so that the header shows a new one is running. The `gui` branch is merged into the main one: `make install-gui` installs `disp-gui` into `~/.local/bin`, and `disp gui` starts without a path to the build directory.
 
-Нижняя строка `disp watch`: с 0.8.0 подсказка стала длиннее, и в панели шириной 79 колонок первой пропадала «Enter подробности». Теперь подсказки разделены одним пробелом, а не двумя, и по мере сужения панели первыми уходят выход, сортировка, лента и справка; Enter держится дольше всех. В 79 колонках: `Enter подробности a принять x убрать g перейти s сорт. t лента ? справка`.
+The bottom line of `disp watch`: since 0.8.0 the hint has been longer, and in a pane 79 columns wide "Enter подробности" was the first to go. Now the hints are separated by one space, not two, and as the pane narrows, quit, sort, timeline and help go first; Enter stays longest. In 79 columns: `Enter подробности a принять x убрать g перейти s сорт. t лента ? справка`.
 
-**Панель выходит, когда пропал терминал, сборка 0.8.005.** Найдено по нагрузке на процессор: `disp watch`, оставшаяся после закрытой сессии zellij, 2,8 часа занимала 94% ядра. Когда терминал пропадает, crossterm при чтении клавиш получает конец потока или EIO и читает по кругу, не возвращаясь в цикл панели. Поэтому флаг остановки, который ставят SIGHUP и SIGTERM, панель не проверяла, и даже SIGTERM её не останавливал. Теперь обработчик сигналов даёт панели секунду выйти самой, а потом завершает процесс. Сторожевой поток раз в 2 секунды проверяет терминал (`isatty`: на запросы к пропавшему терминалу ядро отвечает EIO) — на случай, когда сигнал до панели не дошёл. `disp watch --plain` выходит, когда закрыт её вывод. Проверка — `dev/hangup.py`: сборка 0.8.004 в обоих случаях не вышла за 6 секунд и занимала ядро целиком; 0.8.005 выходит через 1 с по SIGHUP и через 3 с без него. В обычной работе панель занимает около 0,1% ядра (10 мс процессора за 10 секунд), вызов хука — около 2 мс, у Codex на промпт — около 20 мс: он спрашивает у zellij заголовок панели.
+**The panel exits when its terminal is gone, build 0.8.005.** Found by CPU load: a `disp watch` left behind after a closed zellij session had taken 94% of a core for 2.8 hours. When the terminal is gone, crossterm gets end of stream or EIO when reading keys and reads in a loop, never returning to the panel loop. So the panel never checked the stop flag that SIGHUP and SIGTERM set, and even SIGTERM did not stop it. Now the signal handler gives the panel a second to exit by itself and then ends the process. A watchdog thread checks the terminal every 2 seconds (`isatty`: the kernel answers EIO to requests to a vanished terminal), in case the signal did not reach the panel. `disp watch --plain` exits when its output is closed. The check is `dev/hangup.py`: build 0.8.004 did not exit within 6 seconds in either case and took a whole core; 0.8.005 exits after 1 s on SIGHUP and after 3 s without it. In normal work the panel takes about 0.1% of a core (10 ms of CPU in 10 seconds), a hook call about 2 ms, and for Codex about 20 ms per prompt: it asks zellij for the pane title.
 
-**Значок в трее на Linux и macOS, сборка 0.8.006.** Отдельный пакет `tray/`, программа `disp-tray`; `disp tray` запускает её в фоне, в своей группе процессов, и второй значок не появится: запущенный держит замок `tray.lock` в каталоге состояния. Значок — кружок, нарисованный в памяти, с числом точечным шрифтом: жёлтый — столько сессий ждут человека (ждёт, сбой, прервана, завис), зелёный — столько готовых, голубое кольцо — сессии работают, серое — открытых нет. Меню: сводка, группы «Ждут тебя», «Готово», «Работают» (до 10 сессий в каждой), у сессии подменю со статусом, местом и кнопками «Ответить «да»» (только ждущей), «Перейти к панели» (только в zellij), «Убрать из списка» (только неработающей); внизу «Открыть панель» (`disp-gui` окном) и «Убрать значок». Кнопки перечитывают файл сессии под блокировкой, как `disp yes` и `disp ok`; неудача показывается уведомлением. Значок раз в секунду смотрит на каталог сессий и раз в 30 секунд пересчитывается сам; меню перестраивается, только когда изменилось то, что в нём написано. Крейт `tray-icon`: на Linux с бэкендом `ksni` — StatusNotifierItem по D-Bus, без GTK и libappindicator, главный поток только ждёт нажатий; на macOS — строка меню AppKit, цикл событий ведёт `tao`, без значка в Dock. `disp tray --autostart` пишет `~/.config/autostart/disp-tray.desktop` или агента launchd `~/Library/LaunchAgents/local.disp-tray.plist` (с нынешним `PATH`, иначе launchd не найдёт zellij из Homebrew). Проверено на Ubuntu 26.04 с GNOME 50: меню прочитано и нажато через D-Bus (`com.canonical.dbusmenu`), «да» дошло Enter-ом до панели zellij, цвет менялся вслед за файлами; без событий значок не тратит процессор (0 мс за 10 секунд), памяти — 5 МБ. На macOS код проверен только сборкой (`cargo check`/`clippy` для `aarch64-apple-darwin` и `x86_64-apple-darwin`). Заодно для macOS: уведомления рабочего стола идут через `osascript`, а проверка процессов, не найдя `/proc`, отвечает «неизвестно» — раньше молчащий Codex в zellij там считался бы закрытым.
+**A tray icon on Linux and macOS, build 0.8.006.** A separate package `tray/`, the program `disp-tray`; `disp tray` starts it in the background, in its own process group, and no second icon appears: the running one holds the lock `tray.lock` in the state directory. The icon is a circle drawn in memory, with a number in a dot font: yellow — that many sessions wait for a person (waiting, failed, lost, stuck), green — that many are done, a light blue ring — sessions are working, a grey one — none are open. The menu: a summary, the groups "Waiting for you", "Done", "Working" (up to 10 sessions each), a submenu per session with its status, place and the buttons "Answer "yes"" (only for a waiting one), "Go to the pane" (only in zellij), "Remove from the list" (only for one that is not working); at the bottom "Open the panel" (`disp-gui` as a window) and "Remove the icon". The buttons re-read the session file under the lock, like `disp yes` and `disp ok`; a failure is shown as a notification. The icon looks at the sessions directory once a second and recounts itself every 30 seconds; the menu is rebuilt only when what is written in it has changed. The `tray-icon` crate: on Linux with the `ksni` backend — StatusNotifierItem over D-Bus, without GTK and libappindicator, the main thread only waits for clicks; on macOS — an AppKit menu bar item, with the event loop run by `tao` and no Dock icon. `disp tray --autostart` writes `~/.config/autostart/disp-tray.desktop` or a launchd agent `~/Library/LaunchAgents/local.disp-tray.plist` (with the current `PATH`, or launchd will not find zellij from Homebrew). Checked on Ubuntu 26.04 with GNOME 50: the menu was read and clicked over D-Bus (`com.canonical.dbusmenu`), "yes" reached the zellij pane as an Enter, the colour followed the files; without events the icon uses no CPU (0 ms in 10 seconds), and 5 MB of memory. On macOS the code was checked only by building it (`cargo check`/`clippy` for `aarch64-apple-darwin` and `x86_64-apple-darwin`). Also for macOS: desktop notifications go through `osascript`, and the process check, finding no `/proc`, answers "unknown" — before, a quiet Codex in zellij would have counted as closed there.
 
-**Панель и значок одной командой, порядок как в таблице, сборка 0.8.007.** `disp watch` (кроме `--plain`) и `disp gui` сами показывают значок в трее, если его ещё нет; значок один на каталог состояния и остаётся, когда панель закрыта. Не показывают при `DISP_TRAY=0`, в сеансе SSH (`SSH_CONNECTION`: значок появился бы на рабочем столе, которого не видно) и без рабочего стола (нет `WAYLAND_DISPLAY` и `DISPLAY`; на macOS рабочий стол есть всегда). Значок запускается через промежуточную `sh`, которая сразу выходит: он не становится дочерним процессом панели и не остаётся зомби, когда его убирают. Переменные zellij ему не передаются: он ведёт себя одинаково, откуда бы его ни запустили. Путь к программе можно задать `DISP_TRAY_BIN`. Меню значка идёт в порядке таблицы: «Ждут тебя», «Работают», «Простой» (раньше простаивающих в меню не было), «Готово»; по тому же старшинству выбирается вид значка — зелёный с числом готовых, только когда ничего не работает. Проверено: `disp watch` в фоновой сессии zellij поднял значок с тестовым состоянием, меню шло в новом порядке; после закрытия сессии панель вышла, значок остался.
+**The panel and the icon with one command, order as in the table, build 0.8.007.** `disp watch` (except `--plain`) and `disp gui` show the tray icon themselves if it is not there yet; there is one icon per state directory, and it stays when the panel is closed. They do not show it with `DISP_TRAY=0`, in an SSH session (`SSH_CONNECTION`: the icon would appear on a desktop nobody sees) or without a desktop (no `WAYLAND_DISPLAY` and `DISPLAY`; on macOS there is always a desktop). The icon is started through an intermediate `sh` that exits at once: it does not become a child process of the panel and is not left a zombie when it is removed. The zellij variables are not passed to it: it behaves the same wherever it is started from. The path to the program can be set with `DISP_TRAY_BIN`. The icon menu follows the order of the table: "Waiting for you", "Working", "Idle" (idle sessions used to be missing from the menu), "Done"; the look of the icon is chosen by the same precedence — green with the number of done ones only when nothing is working. Checked: `disp watch` in a background zellij session brought up the icon with a test state, and the menu came in the new order; after the session closed, the panel exited and the icon stayed.
 
-**Число на каждом виде значка, сборка 0.8.008.** Значок — всегда кружок с числом сессий той группы, которая задала его цвет: жёлтый — сколько ждут человека, синий — сколько работают (молчащие считаются с работающими, как в меню), зелёный — сколько готово, когда ничего не работает, серый — сколько простаивают. Пустое серое кольцо осталось только для случая, когда открытых сессий нет. Синий и серый стали заливкой, а цвета чуть темнее: белые цифры на прежнем голубом и светло-сером в 16 пикселях не читались.
+**A number on every look of the icon, build 0.8.008.** The icon is always a circle with the number of sessions in the group that set its colour: yellow — how many wait for a person, blue — how many are working (quiet ones count with working ones, as in the menu), green — how many are done, when nothing is working, grey — how many are idle. The empty grey ring is left only for when there are no open sessions. Blue and grey became fills, and the colours a bit darker: white digits on the former light blue and light grey could not be read at 16 pixels.
 
-**Исправления по ревью и значок крупнее, сборка 0.8.009.** Ревью PR #2 нашло три ошибки, все подтвердились. Первая: `disp tray` запускал значок через `sh -c '"$0" &'` и считал успехом выход оболочки, поэтому при неверном `DISP_TRAY_BIN` или файле без права исполнения писал «значок в трее запущен» с кодом 0. Теперь `disp` запускает `disp-tray --detach` и ждёт его: ошибку запуска самой программы возвращает `spawn`, а `--detach` запускает значок отдельным процессом, сразу выходит и сообщает результат кодом (0 — запущен, 3 — уже в трее) и текстом. Значок по-прежнему не становится дочерним процессом панели. Что запущенный так значок пишет о своих ошибках, попадает в `tray.log` в каталоге состояния. Вторая: `notify::spawn` бросал запущенный процесс, не дожидаясь его. Хуку это не вредит, а значок и панель живут часами, и у них копились зомби: каждое уведомление об ошибке нажатия, каждая подпись панели zellij. Теперь завершившийся процесс забирает фоновый поток; тест запускает несколько процессов и проверяет, что у теста не осталось детей. Третья: путь с `%` в строке `Exec=` файла автозапуска. По спецификации знак пишется `%%`, и так он теперь и пишется, но проверка через Gio показала, что GNOME такой файл не загружает вовсе: Gio сверяет программу из `Exec=` с диском, не раскрывая `%%`. Без экранирования он вырезает `%f` из пути. Надёжного способа нет, поэтому `--autostart` отказывается от такого пути и объясняет почему. Значок: кружок теперь во весь квадрат (было 42 пикселя из 44), цифры крупнее (точка шрифта 4,6 пикселя вместо 4, у «9+» — 3,3 вместо 3) и сглажены. Больше сделать нельзя: расширение AppIndicator рисует любой значок в квадрате 16×16 точек (`PANEL_ICON_SIZE`). Крупнее — только настройкой самого расширения `icon-size`, и она меняет все его значки.
+**Fixes after review and a bigger icon, build 0.8.009.** The review of PR #2 found three errors, all confirmed. First: `disp tray` started the icon through `sh -c '"$0" &'` and took the exit of the shell for success, so with a wrong `DISP_TRAY_BIN` or a file without the execute permission it wrote "the tray icon is running" with code 0. Now `disp` runs `disp-tray --detach` and waits for it: a failure to start the program itself comes back from `spawn`, and `--detach` starts the icon as a separate process, exits at once and reports the result by code (0 — started, 3 — already in the tray) and text. The icon still does not become a child process of the panel. What an icon started this way writes about its errors goes to `tray.log` in the state directory. Second: `notify::spawn` dropped the process it started without waiting for it. That does no harm to the hook, but the icon and the panel live for hours, and zombies piled up in them: every notification about a failed click, every zellij pane label. Now a background thread collects the finished process; a test starts several processes and checks that the test has no children left. Third: a path with `%` in the `Exec=` line of the autostart file. By the specification the sign is written `%%`, and that is how it is written now, but a check through Gio showed that GNOME does not load such a file at all: Gio checks the program of `Exec=` against the disk without expanding `%%`. Without escaping it cuts `%f` out of the path. There is no reliable way, so `--autostart` refuses such a path and explains why. The icon: the circle now fills the whole square (it was 42 pixels of 44), the digits are bigger (a font dot of 4.6 pixels instead of 4, 3.3 instead of 3 for "9+") and anti-aliased. More cannot be done: the AppIndicator extension draws any icon in a square of 16×16 points (`PANEL_ICON_SIZE`). Bigger is possible only through the extension's own `icon-size` setting, and that changes all its icons.
 
-**Честный ответ о запуске значка, сборка 0.8.010.** Повторное ревью нашло последнюю форму ложного успеха: `--detach` выходил с кодом 0, как только значок запустился процессом, ещё до того, как тот подключился к D-Bus. Без шины значок тут же падал, ошибка попадала только в `tray.log`, а `disp tray` писал «запущен». Теперь `--detach` запускает значок со скрытым ключом `--detached-child` и каналом вместо stdout. Значок, показавшись или не сумев, пишет в канал одну строку — `ready`, `running` (замок уже занят) или текст ошибки — и отпускает канал: `dup2` ставит на место stdout `/dev/null`, так что `--detach` видит конец канала и выходит, а поздняя запись в stdout не обрывает работающий значок. `--detach` ждёт ответа не дольше 10 секунд; значок, который молчит дольше, останавливается, чтобы не появиться после сообщения о неудаче. Без шины `disp tray` теперь пишет «не удалось запустить: … значок не создан: D-Bus connection error: …» с кодом 1; ответ при удаче приходит за ~10 мс. На macOS значок отвечает из первого события цикла AppKit, где он и создаётся. Тесты: протокол на подставных процессах (ответ, «уже в трее», ошибка, молчаливый выход, таймаут) и настоящий `disp-tray --detach` без шины и на своей шине `dbus-daemon` (код 0, значок работает после выхода `--detach`, повторный запуск — код 3).
+**An honest answer about starting the icon, build 0.8.010.** A re-review found the last form of false success: `--detach` exited with code 0 as soon as the icon had started as a process, before it had connected to D-Bus. Without a bus the icon crashed at once, the error went only to `tray.log`, and `disp tray` wrote "running". Now `--detach` starts the icon with a hidden switch `--detached-child` and a pipe instead of stdout. The icon, once it has shown itself or failed to, writes one line to the pipe — `ready`, `running` (the lock is already taken) or the error text — and lets the pipe go: `dup2` puts `/dev/null` in place of stdout, so `--detach` sees the end of the pipe and exits, and a late write to stdout does not break the working icon. `--detach` waits at most 10 seconds for an answer; an icon silent for longer is stopped, so that it does not appear after a failure has been reported. Without a bus `disp tray` now writes "could not start: … icon not created: D-Bus connection error: …" with code 1; on success the answer comes in ~10 ms. On macOS the icon answers from the first event of the AppKit loop, where it is created. Tests: the protocol on stand-in processes (an answer, "already in the tray", an error, a silent exit, a timeout) and the real `disp-tray --detach` without a bus and on its own `dbus-daemon` bus (code 0, the icon works after `--detach` exits, a second start gives code 3).
 
-**Значок — плашка вместо круга, сборка 0.8.011.** Круг уже занимал весь квадрат 16×16 точек, который расширение AppIndicator отводит значку (`_setImageContent(…, scaledSize, scaledSize)`, `icon-size` 0 — это `PANEL_ICON_SIZE`), и вырасти мог только вместе со всеми значками панели. Теперь значок — квадрат во весь значок со скруглёнными углами радиусом в четверть стороны (в панели — 4 точки из 16): цветного места примерно на 20% больше, чем у круга. Пустой значок — рамка той же формы. Цифры прежние. Тест проверяет, что стороны закрашены целиком, кроме скруглений, что угол закрашен там, куда круг не доходил, и что закрашенная площадь больше круга во весь значок не меньше чем на 15%. Картинки сравнены глазами в 16×16 на тёмной и светлой панели.
+**The icon is a tile instead of a circle, build 0.8.011.** The circle already filled the whole 16×16-point square that the AppIndicator extension gives an icon (`_setImageContent(…, scaledSize, scaledSize)`; `icon-size` 0 means `PANEL_ICON_SIZE`), and could grow only together with all the icons of the panel. Now the icon is a square as big as the whole icon, with corners rounded at a radius of a quarter of the side (4 points of 16 in the panel): about 20% more coloured area than the circle. An empty icon is a frame of the same shape. The digits are as before. A test checks that the sides are filled whole except for the roundings, that a corner is filled where the circle did not reach, and that the filled area is at least 15% bigger than a circle as big as the whole icon. The pictures were compared by eye at 16×16 on a dark and a light panel.
 
-**Сводка в порядке таблицы, сборка 0.8.012.** Счётчики шли «ждут тебя · готово · работают · молчат», а таблица и меню значка — «ждут тебя, работают, простой, готово». Теперь везде порядок таблицы: «ждут тебя · работают · молчат · готово» — в строке над таблицей `disp`, в верхней полосе `disp watch` (и в узкой: `! 1  ● 1  ? 0  ✓ 1`), в шапке `disp-gui` и в первой строке меню значка. В меню значка «простой» стоит между молчащими и готовыми, где простаивающие и в таблице (`Counts::line_with_idle`), и, как прежде, только когда они есть. Нулевые счётчики, как и прежде, видны.
+**The summary in the order of the table, build 0.8.012.** The counters went "waiting · done · working · quiet", while the table and the icon menu went "Waiting for you, Working, Idle, Done". Now the order of the table is used everywhere: "waiting · working · quiet · done" — in the line above the `disp` table, in the top bar of `disp watch` (in the narrow one too: `! 1  ● 1  ? 0  ✓ 1`), in the header of `disp-gui` and in the first line of the icon menu. In the icon menu "idle" stands between quiet and done, where idle sessions stand in the table too (`Counts::line_with_idle`), and, as before, only when there are any. Zero counters stay visible, as before.
 
-**Агенты в контейнерах, сборка 0.8.013.** Агент, работавший в dev-контейнере VS Code, в списке не появлялся: в контейнере нет ни `disp`, ни хуков, а события легли бы в каталог состояния контейнера. Менять настройки контейнера ради `disp` не стоит — контейнер бывает общим для команды. Теперь `disp` смотрит в контейнеры сам, снаружи (раздел «7. Агенты в контейнерах»): через `/proc` хоста на Linux и командой `docker exec`/`podman exec` там, где так не видно, в том числе на macOS. Перед этим проверено, на что можно опереться: у Claude Code файл `sessions/<pid>.json` с `status` есть и в режиме расширения VS Code, и запрос разрешения там ставит `waiting` с `waitingFor: "permission prompt"` (запуск с теми же ключами, что у расширения, и командой, требующей разрешения); у Codex в журнале есть начало и конец хода, а запросов разрешения нет. Новое поле сессии `container` отличает такие записи: их не трогает проверка процессов, а запись, которую ведут хуки, наблюдатель не перебивает. На живом контейнере nebularix оба пути дали одно и то же: две сессии Claude Code и одну Codex с их названиями; через `/proc` — 35 мс на весь `disp ls`, через `docker exec` — 565 мс вместе с первым чтением подробностей. Заодно: пустой каталог `.git` (такой нашёлся в `app-desktop`) больше не считается репозиторием — git его тоже пропускает, — и задача там теперь `nebularix@ветка`, как и у хуков. Приёмочный набор ставит `DISP_CONTAINERS=0`: агенты машины, где он идёт, в тестовый список не попадают.
+**Agents in containers, build 0.8.013.** An agent that worked in a VS Code dev container did not appear in the list: the container has neither `disp` nor hooks, and the events would have gone to the container's state directory. Changing the container settings for the sake of `disp` is not worth it — a container is sometimes shared by a team. Now `disp` looks into containers itself, from outside (the section "7. Agents in containers"): through the host's `/proc` on Linux and with `docker exec`/`podman exec` where that does not work, macOS included. Before that, it was checked what can be relied on: for Claude Code the file `sessions/<pid>.json` with `status` exists in the VS Code extension mode too, and a permission request there sets `waiting` with `waitingFor: "permission prompt"` (a run with the same switches as the extension's, and a command that needs permission); for Codex the log has the start and the end of a turn, but no permission requests. A new session field `container` marks such records: the process check does not touch them, and the observer does not override a record that hooks keep. On the live nebularix container both paths gave the same: two Claude Code sessions and one Codex session with their titles; through `/proc` 35 ms for the whole `disp ls`, through `docker exec` 565 ms including the first read of the details. Also: an empty `.git` directory (one turned up in `app-desktop`) no longer counts as a repository — git skips it too — and the task there is now `nebularix@branch`, as with hooks. The acceptance suite sets `DISP_CONTAINERS=0`: agents of the machine it runs on do not get into the test list.
 
-**Исправления по ревью наблюдателя, сборка 0.8.014.** Ревью PR #8 нашло шесть ошибок, все подтвердились. Первая: состояние Codex искалось по словам `task_started`, `task_complete` в любом месте строки журнала, и сообщение агента «Checking task_complete handling» посреди хода делало сессию «готовой» с ложным уведомлением; теперь событием считается только точный `payload.type` после разбора JSON. Вторая: у агента другого пользователя `ns/mnt` не читается так же, как `environ`, а это чтение стояло раньше определения контейнера — контейнер не попадал в «невидимые», запасной путь через движок не включался, а его сессии могли закрыться; теперь контейнер узнаётся сначала по cgroup, а отказ в доступе значит «не вижу», а не «нет». Третья: журналы Codex отбирались по каталогу дня, и продолженная давняя сессия (журнал в каталоге её создания) не находилась; теперь — по времени изменения во всех днях, как и в сценарии для движка. Четвёртая: все процессы Codex с общим каталогом подтверждали жизнь всех свежих журналов, и сессия убитого посреди хода Codex, пока в контейнере работал другой, вечно «работала»; теперь время сессии Codex продлевается только по записи в её журнал, и такая сессия через `DISP_STALE_MIN` становится «молчит». Пятая: неудачное чтение первой строки журнала (её ещё не дописали) запоминалось навсегда, и значок больше не видел сессию; теперь запоминается только разобранная строка. Шестая: значок, панель и окно смотрели в контейнеры в своём потоке, и неотвечающий `docker exec` задерживал клавиши и меню — ревью намерило 9,5 секунды на `q`; теперь смотрит один фоновый поток на процесс, а интерфейс видит перемены по файлам сессий. Та же проба (настоящий `disp watch` в PTY, подставной `docker`, который не отвечает на `exec`): `q` обработана сразу, при висящем `docker exec`. На каждую из пяти ошибок разбора добавлен тест.
+**Fixes after the review of the observer, build 0.8.014.** The review of PR #8 found six errors, all confirmed. First: the Codex state was looked for by the words `task_started`, `task_complete` anywhere in a log line, and the agent's message "Checking task_complete handling" in the middle of a turn made the session "done" with a false notification; now only the exact `payload.type` after parsing the JSON counts as an event. Second: for an agent of another user `ns/mnt` cannot be read, just like `environ`, and this read came before the container was identified — the container did not get into the "invisible" ones, the fallback through the engine did not turn on, and its sessions could be closed; now the container is recognised first by its cgroup, and a denied access means "cannot see", not "not there". Third: Codex logs were selected by the day directory, and a continued old session (its log in the directory of the day it was created) was not found; now they are selected by modification time across all days, as in the script for the engine. Fourth: all Codex processes with a shared directory confirmed the life of all fresh logs, and the session of a Codex killed in the middle of a turn, while another one worked in the container, was "working" forever; now the time of a Codex session is extended only by a write to its log, and such a session becomes "quiet" after `DISP_STALE_MIN`. Fifth: a failed read of the first line of a log (not yet written in full) was remembered forever, and the icon no longer saw the session; now only a parsed line is remembered. Sixth: the icon, the panel and the window looked into containers in their own thread, and a `docker exec` that did not answer delayed keys and menus — the review measured 9.5 seconds for `q`; now one background thread per process looks, and the interface sees the changes through the session files. The same probe (a real `disp watch` in a PTY, a stand-in `docker` that does not answer `exec`): `q` is handled at once, with `docker exec` hanging. A test was added for each of the five parsing errors.
 
-**Три языка интерфейса, сборка 0.8.015.** Интерфейс был только русским, а репозиторий станет открытым. Теперь `disp`, панель, окно, значок, справка и уведомления говорят по-английски, по-русски или по-украински: `DISP_LANG`, иначе язык системы, иначе английский (`src/i18n.rs`). Строки переводятся на месте макросами `tr!("English", "Русский", "Українська")` (с аргументами, как у `format!`) и `t!` (неизменная строка): все три языка стоят рядом, пропустить один не даст компилятор, новых зависимостей нет. Надписи окна (Slint) ставит программа через глобальный объект `Texts`. Одна логика зависела от текста — `disp install` решал, печатать ли подсказку, по словам «изменений нет»; теперь по признаку «файл изменён». Ширины выдержаны на всех языках: подписи статусов не шире колонки (10 знаков; «x ОБІРВАНА»), возраст — не шире четырёх (`59с`, `12хв`, `23г`, `9д`), это проверяют тесты. Украинская раскладка: клавиша `s` там — `і`, панель понимает и её. Файл автозапуска получил описание на трёх языках (`Comment`, `Comment[ru]`, `Comment[uk]`). Модульные тесты ядра идут по-русски, остальные тесты и приёмочный набор ставят `DISP_LANG=ru`; английский и украинский проверяют отдельные тесты: таблица, полоса и заголовки панели, язык из файла настроек и из системы, откат на английский для чужой локали.
+**Three interface languages, build 0.8.015.** The interface was Russian only, and the repository is going to be public. Now `disp`, the panel, the window, the icon, the help and the notifications speak English, Russian or Ukrainian: `DISP_LANG`, otherwise the system language, otherwise English (`src/i18n.rs`). Strings are translated in place by the macros `tr!("English", "Русский", "Українська")` (with arguments, as in `format!`) and `t!` (a fixed string): all three languages stand side by side, the compiler does not let one be skipped, and there are no new dependencies. The labels of the window (Slint) are set by the program through the global object `Texts`. One piece of logic depended on text: `disp install` decided whether to print a hint by the words "no changes"; now it decides by a "file changed" flag. Widths hold in all languages: status labels are no wider than the column (10 characters; "x ОБІРВАНА"), the age no wider than four (`59с`, `12хв`, `23г`, `9д`); tests check this. The Ukrainian layout: the `s` key is `і` there, and the panel understands it too. The autostart file got a description in three languages (`Comment`, `Comment[ru]`, `Comment[uk]`). The unit tests of the core run in Russian, and the other tests and the acceptance suite set `DISP_LANG=ru`; English and Ukrainian are checked by separate tests: the table, the bar and the headers of the panel, the language from the settings file and from the system, the fallback to English for a foreign locale.
 
-**Узкое окно и английский README, сборка 0.8.016.** Ревью PR #10 нашло: украинская подпись «чекають на тебе» длиннее русской, и в окне шириной 420 px (наименьшая — 360) счётчик «готово» уходил за край. Теперь программа решает по ширине окна, что поместится в верхнюю полосу (`header_fit` в `gui/src/main.rs`), как она уже решает про ленты времени: привязка к ширине прямо в разметке зациклила бы расчёт раскладки. Нужную ширину она не угадывает, а берёт из разметки: невидимые копии надписей отдают свою предпочтительную ширину (`title-width`, `badges-width`, `compact-width` и другие). Счётчики важнее всего: сначала справа налево уходят версия, время и сортировка, а если тесно и без них, подписи счётчиков сжимаются до значков `! ● ? ✓`, как в узкой панели `disp watch`. Проверено отрисовкой настоящего окна на трёх языках при 360, 420, 640 и 960 px: все четыре числа видны всегда; русский при 420 px показывает полные подписи без надписей справа, украинский — значки с сортировкой и временем. README переведён на английский (репозиторий станет открытым); русский текст — в `README.ru.md`, ссылки друг на друга вверху.
+**A narrow window and an English README, build 0.8.016.** The review of PR #10 found that the Ukrainian label "чекають на тебе" is longer than the Russian one, and in a window 420 px wide (the smallest is 360) the "done" counter went past the edge. Now the program decides by the window width what fits in the top bar (`header_fit` in `gui/src/main.rs`), as it already decides about the timelines: binding to the width right in the markup would make the layout calculation loop. It does not guess the needed width but takes it from the markup: invisible copies of the labels give their preferred width (`title-width`, `badges-width`, `compact-width` and others). The counters matter most: first the version, the time and the sort go, from right to left, and if it is still tight without them, the counter labels shrink to the signs `! ● ? ✓`, as in the narrow `disp watch` panel. Checked by rendering the real window in three languages at 360, 420, 640 and 960 px: all four numbers are always visible; Russian at 420 px shows the full labels without the text on the right, Ukrainian the signs with the sort and the time. The README is translated into English (the repository is going to be public); the Russian text is in `README.ru.md`, with links to each other at the top.
 
-**Повтор ключа в файле настроек, сборка 0.8.017.** После `echo 'DISP_LANG=uk' >> env` и затем `echo 'DISP_LANG=en' >> env` язык оставался украинским: при повторе ключа `disp` брал первую строку файла, а для файла в стиле оболочки естественно последнее присваивание. Ошибка касалась любой настройки. Теперь, как у оболочки, действует последняя строка, а пустое значение (`DISP_LANG=`) — то же, что ключа нет; окружение по-прежнему важнее файла. Тест на разбор файла и проверка в приёмочном наборе: `uk`, пустое, `en` дают `en`.
+**A repeated key in the settings file, build 0.8.017.** After `echo 'DISP_LANG=uk' >> env` and then `echo 'DISP_LANG=en' >> env` the language stayed Ukrainian: when a key repeated, `disp` took the first line of the file, while for a shell-style file the last assignment is the natural one. The error affected any setting. Now, as in a shell, the last line counts, and an empty value (`DISP_LANG=`) is the same as no key; the environment still takes precedence over the file. A test of parsing the file and a check in the acceptance suite: `uk`, empty, `en` give `en`.
 
-**Codex из VS Code — «?» в колонке ГДЕ, сборка 0.8.018.** Сессия Codex из расширения VS Code показывала место «?». Хуки такой сессии исполняет сервер расширения (`~/.vscode/extensions/openai.chatgpt-…/codex app-server`), а `disp` принимал его за общий фоновый процесс Codex и искал окно терминала с тем же каталогом, которого у сессии из редактора нет. Теперь хук различает, кто его запустил (`codex_host` в `src/detect.rs`): сервер из каталога расширения редактора — место `vscode`, как у Claude Code в VS Code; общий фоновый процесс — по-прежнему поиск окна; сам агент — окружение хука. Каталог расширения узнаётся и у `~/.vscode-server` (удалённые и контейнерные окна), и у ветвей VS Code вроде Cursor. Проверка в приёмочном наборе запускает хук под поддельным сервером расширения; на сборке 0.8.017 она падает.
+**Codex from VS Code — "?" in the WHERE column, build 0.8.018.** A Codex session from the VS Code extension showed the place "?". The hooks of such a session are run by the extension's server (`~/.vscode/extensions/openai.chatgpt-…/codex app-server`), and `disp` took it for the shared background process of Codex and looked for a terminal window with the same directory, which a session from the editor does not have. Now the hook tells who started it (`codex_host` in `src/detect.rs`): a server from the editor's extension directory gives the place `vscode`, as for Claude Code in VS Code; the shared background process, a window search as before; the agent itself, the hook's environment. The extension directory is recognised under `~/.vscode-server` too (remote and container windows), and in VS Code forks such as Cursor. A check in the acceptance suite runs the hook under a fake extension server; build 0.8.017 fails it.
 
-**Claude в фоне — «завис» и пустая сессия, сборки 0.8.019, 0.8.020 и 0.8.022.** Сессию Claude Code отправили в фон, и в списке остались две лишние строки. Прежняя сессия висела «? завис»: Claude Code продолжает разговор в новой фоновой сессии, а прежняя не присылает ни Stop, ни SessionEnd. Он только дописывает в её транскрипт последнюю запись `{"type":"continued-in","continuedInSessionId":"<новая>"}`; процесс в панели при этом жив и показывает уже фоновую сессию. Рядом появлялась пустая сессия «○ простой» с задачей по каталогу запуска: это запасной процесс `claude bg-spare --bg-spare <сокет>`, который Claude Code держит наготове. Он сообщает SessionStart сразу при запуске, а работу может так и не получить. Теперь хук запоминает транскрипт сессии (поле `transcript`), а каждая сверка (`observe::sync`: значок, `disp watch` и окно раз в 2 с, `disp ls` перед выводом) смотрит концы транскриптов открытых сессий Claude Code (`src/handover.rs`). Сессия, транскрипт которой кончается записью `continued-in`, закрывается и убирается из списка (причина `continued`), работа видна в строке новой. Если после этой записи в прежней сессии снова есть ход (`user` или `assistant`), она не трогается. Транскрипт, не изменившийся с прошлой сверки, не перечитывается. В 0.8.019 это проверял хук на первом событии новой сессии; ревью показало, что запись может появиться позже этого события, и тогда прежняя строка оставалась. Второе ревью нашло гонку: сверка читала транскрипт до блокировки, и если за это время сессия получила новый ход, её всё равно закрывали. В 0.8.022 под блокировкой запись сессии сверяется с той, что видела сверка, а конец транскрипта читается заново. SessionStart от запасного процесса пропускается (`under_claude_spare`): строка фоновой сессии появляется с её первым настоящим событием, а запасной процесс без работы в список не попадает. Раздел 15 приёмочного набора проверяет оба случая, запись о передаче в нём появляется после первого события фоновой сессии; на сборке 0.8.019 две его проверки падают.
+**Claude in the background — "stuck" and an empty session, builds 0.8.019, 0.8.020 and 0.8.022.** A Claude Code session was sent to the background, and two extra rows were left in the list. The earlier session hung as "? stuck": Claude Code continues the conversation in a new background session, and the earlier one sends neither Stop nor SessionEnd. Claude Code only appends a last record `{"type":"continued-in","continuedInSessionId":"<new>"}` to its transcript; the process in the pane stays alive and by then shows the background session. Next to it an empty "○ idle" session appeared, with the task of the launch directory: this is the spare process `claude bg-spare --bg-spare <socket>` that Claude Code keeps ready. It reports SessionStart right at start and may never get any work. Now the hook records the session's transcript (the `transcript` field), and every sweep (`observe::sync`: the icon, `disp watch` and the window every 2 s, `disp ls` before printing) looks at the ends of the transcripts of open Claude Code sessions (`src/handover.rs`). A session whose transcript ends with a `continued-in` record is closed and removed from the list (reason `continued`); the work is visible in the row of the new one. If the earlier session has a turn again after that record (`user` or `assistant`), it is left alone. A transcript that has not changed since the last sweep is not re-read. In 0.8.019 the hook checked this on the first event of the new session; the review showed that the record can appear after that event, and then the earlier row stayed. A second review found a race: the sweep read the transcript before taking the lock, and if the session got a new turn meanwhile, it was closed anyway. In 0.8.022 the session record is compared under the lock with the one the sweep saw, and the end of the transcript is read again. SessionStart from the spare process is skipped (`under_claude_spare`): the row of the background session appears with its first real event, and a spare process without work does not get into the list. Section 15 of the acceptance suite checks both cases, with the handover record appearing after the first event of the background session; build 0.8.019 fails two of its checks.
 
-**Ход ждёт фоновую работу: «◐ в фоне», сборки 0.8.026 и 0.8.027.** В панели 4 Claude Code запустил проверки supremus фоновой командой, ответил «идёт полный прогон…; после него закоммичу» и закончил ответ. Диспетчер показал «✓ ГОТОВО · ф1» и прислал уведомление о конце хода, хотя через четыре минуты, когда команда доработала, Claude Code сам продолжил ход. На конце хода Claude Code передаёт хуку `background_tasks` — всю идущую фоновую работу сессии (`id`, `type`: `shell`, `subagent`, `monitor`, `workflow`…, `status`, `description`, у команд `command`); по описанию в его схеме поле для того и есть, чтобы отличать «сессия закончила» от «сессия ждёт фоновую работу, которая её разбудит». Теперь задачи с типом, кроме агентов (агентов по-прежнему решают их файлы, `agents::waiting_for`), держат ход: сессия остаётся «работает» с отметкой `awaiting`, поле `held` — сколько задач её держит, в «ЧТО» — описание первой. Такой ход — и ход, ждущий фоновых агентов, — показывается новым видом «◐ в фоне» (`View::Background`, синий): в `disp`, панели, окне, меню значка; в сводке он считается среди работающих. По процессам видно и саму команду: «команда 4м: make test»; если процесса агента нет — «ПРЕРВАНА». Продолжение приходит как `UserPromptSubmit` с текстом `<task-notification>…` (`origin: system`): оно продолжает тот же ход — время хода и уведомление считаются от запроса человека — и не подменяет его последний запрос. Без этого итоговое уведомление терялось: доработка шла 53 секунды, меньше порога. Напоминание `idle_prompt`, которое Claude Code шлёт, пока ждёт ввода, ход в фоне не завершает. Фоновая команда, которая сама не кончится (сервер), держит ход не дольше порога молчания (`DISP_STALE_MIN`): потом сверка завершает ход — «готово» и уведомление «в фоне: N». Задачи без типа и число вместо списка (старый вид поля) ход не держат. Раздел 17 приёмочного набора проверяет команду от конца ответа до уведомления за весь ход и сервер; на 0.8.025 падают 10 его проверок. Ревью 0.8.026 нашло, что начало хода сохранялось, только если уведомление о задаче застало ожидание: первое уведомление ожидание снимает, и второе — фоновых задач было две — или уведомление о старой задаче посреди нового запроса человека начинало ход заново, так что итоговое уведомление снова терялось. В 0.8.027 запрос не от человека посреди идущего хода (работает или ждёт) ход продолжает, а без идущего хода начинает новый. Раздел 17 проверяет второе уведомление; на 0.8.026 падают две проверки.
+**A turn waits for background work: "◐ bg work", builds 0.8.026 and 0.8.027.** In pane 4 Claude Code started the supremus checks as a background command, answered "a full run is under way…; I will commit after it" and finished its answer. The dispatcher showed "✓ DONE · b1" and sent a turn-end notification, although four minutes later, when the command had finished, Claude Code continued the turn by itself. At the end of a turn Claude Code passes the hook `background_tasks` — all the running background work of the session (`id`, `type`: `shell`, `subagent`, `monitor`, `workflow`…, `status`, `description`, and `command` for commands); by the description in its schema, the field exists precisely to tell "the session has finished" from "the session waits for background work that will wake it". Now tasks of any type except agents (agents are still decided by their files, `agents::waiting_for`) hold the turn: the session stays "working" with the `awaiting` mark, the `held` field says how many tasks hold it, and WHAT shows the description of the first. Such a turn — and a turn waiting for background agents — is shown with a new look, "◐ bg work" (`View::Background`, blue): in `disp`, the panel, the window and the icon menu; in the summary it counts among the working ones. Through the processes the command itself is visible too: "command 4m: make test"; if the agent's process is gone, "LOST". The continuation comes as `UserPromptSubmit` with the text `<task-notification>…` (`origin: system`): it continues the same turn — the turn time and the notification count from the person's request — and does not replace the person's last request. Without that, the final notification was lost: the rest of the work took 53 seconds, below the threshold. The `idle_prompt` reminder that Claude Code sends while it waits for input does not end a turn in the background. A background command that does not end by itself (a server) holds the turn for at most the silence threshold (`DISP_STALE_MIN`): then the sweep ends the turn — "done" and the notification "in background: N". Tasks without a type, and a number instead of a list (the old form of the field), do not hold the turn. Section 17 of the acceptance suite checks a command from the end of the answer to the notification for the whole turn, and a server; 0.8.025 fails 10 of its checks. The review of 0.8.026 found that the start of the turn was kept only if the task notification came while the turn was still awaiting: the first notification ends the awaiting, and a second one — there were two background tasks — or a notification about an old task in the middle of a new request of the person started the turn anew, so the final notification was lost again. In 0.8.027 a request not from a person in the middle of a running turn (working or waiting) continues the turn, and without a running turn starts a new one. Section 17 checks the second notification; 0.8.026 fails two checks.
 
 **Antigravity CLI, build 0.8.034.** A session of Antigravity CLI (`agy` 1.5.24) ran in pane 1, and the dispatcher did not show it: disp had no hooks for that agent. agy runs the commands of `~/.gemini/config/hooks.json` (and of `.agents/hooks.json` in a project) at six points: `SessionStart`, `PreInvocation` and `PostInvocation` around each model call, `PreToolUse` and `PostToolUse` around each tool, and `Stop`; its validator rejects every other name. The payload is camelCase. Live runs in a scratch project, in print mode and interactively in a background zellij session, showed:
 
@@ -375,136 +378,136 @@ The eighth review found two more faults, both fixed:
 
 **Hooks after an update: `disp install` repairs instead of adding, builds 0.8.028, 0.8.029 and 0.8.030.** A hook holds the canonical path of the program, and `disp install` used to recognise its own hook only by that exact command. Under Nix and Homebrew the path changes with every update, so a second `disp install` added a second set of hooks: while the old program was still there every event was handled twice, Telegram notifications included, and once it was collected every event ran a hook that failed with 127 (PR #24). Now `disp install` reads the command the way a shell would and takes it for its own when it is a plain call `[NAME=value …] <program> hook <agent>`, redirections allowed, whose program is disp. Such a hook gets the current path in place: only the program word changes, so the matcher, the timeout, other keys and the position stay. Disp hooks that repeat one another — the same matcher and the same command apart from the program path, as a run of earlier installs leaves them — are reduced to one. Hooks under different matchers, or with a different `NAME=value` prefix or redirection, are separate on purpose and all stay (in 0.8.028 any second disp hook under a matcher went, so of two hooks writing to different `DISP_STATE_DIR` one was lost). Of the repeats, the most durable one stays: a stable name of this program, then its versioned path, then an earlier install. In 0.8.028 the first one stayed, so a path of an earlier install standing before a stable link was repaired and the link removed; in 0.8.029 the versioned path of the current version standing before the link still won. In both cases the next update left a hook that failed with 127. This is done for every event in the file, not only the ones this version subscribes to. A hook that already reaches this program by a stable name — a link kept by the package manager, the bare name in `PATH`, a path with `~` or `$HOME` — is current and is not touched. A command that only has a disp path among its arguments, several commands in one line, wrappers and commands with substitutions are foreign: they are never changed, and the disp hook is added next to them. The path is quoted when the shell needs it. Two more things in the same place. A settings file that is a symbolic link (stow, a dotfiles repository) stays a link and the text goes to the file behind it; before, the link became a regular file with the mode of its target. When the target cannot be written, as in home-manager's read-only store, nothing changes and the message says where the link leads. And the copy made before a change no longer overwrites the only earlier one: the five most recent copies are kept, `<file>.bak-disp` being the newest and `<file>.1.bak-disp` … `<file>.4.bak-disp` the older ones.
 
-**Агенты, которых запускает сессия, сборки 0.8.021, 0.8.023, 0.8.024 и 0.8.025.** В панели 4 Claude Code закончил ход и ждал двух фоновых агентов («Waiting for 2 background agents to finish»), а диспетчер показывал «✓ ГОТОВО» и пометку `ф2`: самих агентов видно не было, и уведомление о конце хода приходило, хотя работа шла. Теперь сверка (`observe::sync`) собирает у открытых сессий список агентов (`src/agents.rs`, поле `agents`). Claude Code кладёт рядом с транскриптом сессии `<сессия>/subagents/agent-<id>.meta.json`: тип, описание, фоновый ли агент, а по окончании — `"finished": true`; транскрипт агента рядом. Codex пишет журнал дочернего агента как отдельную сессию, в первой строке — `source.subagent.thread_spawn` с `parent_thread_id`, именем (`Newton`) и путём задачи (`/root/errors`) (`observe::codex_children`); проверки Guardian агентами сессии не считаются. Агент без отметки об окончании считается работающим, пока его журнал менялся не дольше порога молчания (`DISP_STALE_MIN`). В списке — агенты текущего хода и те, что ещё работают, не больше 20. Работающие агенты видны строками под сессией в `disp`, в панели (`└ ● general-purpose: Survey wiki · 7м`, не больше четырёх строк и «… ещё агентов: N») и в окне; в подробностях — все, законченные с ✓; в меню значка — работающие. Колонка ПОДЗ считает работающих агентов; `ф` для фоновых задач не показывается, если они и есть эти агенты. На конце хода хук смотрит, не ждёт ли Claude Code своих фоновых агентов (`agents::waiting_for`): тогда сессия остаётся «работает» и уведомления нет — Claude Code сам продолжит ход, когда агенты закончат, и сообщит о конце уже он. Работающие агенты считаются и для порога молчания: дочерние агенты Codex событий в сессию не присылают. Раздел 16 приёмочного набора проверяет фонового агента Claude от конца хода до уведомления и дочернего агента Codex. Ревью 0.8.021 нашло три ошибки, исправлены в 0.8.023. Ход держался и по агенту без отметки об окончании, хотя его «работает» — только догадка по свежести журнала, и если продолжения от Claude Code не было, сессия так и оставалась «работает». Теперь ход держат только фоновые агенты, которым Claude Code ставит отметку `finished`: запущенные инструментом Agent, у них в meta.json есть `toolUseId` (у агентов воркфлоу его нет). Агент без отметки считается законченным и тогда, когда последняя запись его журнала — ответ с `stop_reason: end_turn`. Если ход всё же ждал агентов, они закончили, а Claude Code минуту молчит, ход завершает сверка тем же путём, что Stop: «готово» и уведомление (поле `awaiting` — когда ход начал ждать). Лимит в 20 агентов вытеснял и работающих: теперь он касается только законченных, работающие остаются все. Дочерних агентов Codex искали только с начала хода родителя, и новый ход прятал агента, работающего с прошлого: теперь поиск охватывает и всё окно, в котором агент ещё может считаться работающим. Повторное ревью 0.8.023 нашло, что сверка завершала ход, который Claude Code уже продолжил сам: о начале своего инструмента он не сообщает, и пока, например, шли тесты, минута без хуков выглядела молчанием — приходили «готово» и уведомление. Теперь сверка завершает ход, только если и транскрипт сессии минуту не менялся, и последняя запись разговора в нём — конец ответа, а не вызов инструмента (0.8.024). Раздел 16 проверяет это долгой командой родителя после окончания агента; на 0.8.023 падают две проверки. Проверка 0.8.024 нашла остаток той же ошибки: транскрипт проверялся до блокировки хранилища, а под ней — только запись сессии. Если Claude Code продолжил ход, пока сверка ждала блокировку, запись не менялась (хука о начале команды нет), и устаревшее решение всё равно давало «готово» и уведомление. Теперь под блокировкой заново проверяется всё, на чём основано решение: агенты закончили, транскрипт минуту не менялся и кончается концом ответа (0.8.025). Гонку повторяет модульный тест, а на собранном бинарнике её воспроизводит скрипт, который держит блокировку и дописывает транскрипт, пока `disp ls` её ждёт: 0.8.024 даёт `done` и уведомление, 0.8.025 — `working` без уведомления.
+**Agents a session starts, builds 0.8.021, 0.8.023, 0.8.024 and 0.8.025.** In pane 4 Claude Code finished its turn and waited for two background agents ("Waiting for 2 background agents to finish"), while the dispatcher showed "✓ DONE" and the mark `b2`: the agents themselves were not visible, and the turn-end notification came although the work went on. Now the sweep (`observe::sync`) collects a list of agents for open sessions (`src/agents.rs`, the `agents` field). Claude Code puts `<session>/subagents/agent-<id>.meta.json` next to the session transcript: the type, the description, whether the agent runs in the background, and when it ends, `"finished": true`; the agent's transcript is next to it. Codex writes the log of a child agent as a separate session, with `source.subagent.thread_spawn` in the first line, holding `parent_thread_id`, the name (`Newton`) and the task path (`/root/errors`) (`observe::codex_children`); Guardian checks do not count as agents of the session. An agent without an end mark counts as working while its log has changed within the silence threshold (`DISP_STALE_MIN`). The list holds the agents of the current turn and those still working, at most 20. Working agents are shown as rows under the session in `disp`, in the panel (`└ ● general-purpose: Survey wiki · 7m`, at most four rows and "… N more agents") and in the window; the details list all of them, finished ones with ✓; the icon menu, the working ones. The SUB column counts working agents; `b` for background tasks is not shown if those tasks are these agents. At the end of a turn the hook checks whether Claude Code waits for its background agents (`agents::waiting_for`): then the session stays "working" and there is no notification — Claude Code continues the turn itself when the agents finish, and then it is the one to report the end. Working agents also count for the silence threshold: child agents of Codex send no events into the session. Section 16 of the acceptance suite checks a background Claude agent from the end of the turn to the notification, and a Codex child agent. The review of 0.8.021 found three errors, fixed in 0.8.023. The turn was also held by an agent without an end mark, although its "working" is only a guess from how fresh its log is, and if Claude Code did not continue, the session stayed "working" for good. Now only background agents that Claude Code gives the `finished` mark hold the turn: those started by the Agent tool, which have `toolUseId` in meta.json (workflow agents do not). An agent without the mark also counts as finished when the last record of its log is an answer with `stop_reason: end_turn`. If the turn did wait for agents, they finished, and Claude Code stays silent for a minute, the sweep ends the turn the same way as Stop does: "done" and a notification (the `awaiting` field says when the turn started waiting). The limit of 20 agents pushed out working ones too: now it applies only to finished ones, and all working ones stay. Codex child agents were looked for only from the start of the parent's turn, and a new turn hid an agent working since the previous one: now the search also covers the whole window in which an agent can still count as working. The re-review of 0.8.023 found that the sweep ended a turn that Claude Code had already continued by itself: it does not report the start of its own tool, and while, say, tests ran, a minute without hooks looked like silence — "done" and a notification came. Now the sweep ends a turn only if the session transcript has not changed for a minute either and the last conversation record in it is the end of an answer, not a tool call (0.8.024). Section 16 checks this with a long command of the parent after the agent ended; 0.8.023 fails two checks. The check of 0.8.024 found the rest of the same error: the transcript was checked before taking the lock of the store, and under it only the session record. If Claude Code continued the turn while the sweep waited for the lock, the record did not change (there is no hook for the start of a command), and the stale decision still gave "done" and a notification. Now everything the decision rests on is checked again under the lock: the agents have finished, the transcript has not changed for a minute and ends with the end of an answer (0.8.025). A unit test repeats the race, and on the built binary a script reproduces it by holding the lock and appending to the transcript while `disp ls` waits for it: 0.8.024 gives `done` and a notification, 0.8.025 `working` without a notification.
 
-**Молчащие сессии: проверка процессов, сборка 0.8.004.** Статус «тихо» был догадкой: сессия числится работающей, а событий нет 30 минут. Так выглядели и долгая команда (тесты в контейнере), и зависший агент, и агент, которого закрыли без события конца. Теперь для такой сессии `disp` смотрит процессы (`src/procs.rs`):
+**Quiet sessions: the process check, build 0.8.004.** The "quiet" status was a guess: the session counts as working, and there have been no events for 30 minutes. A long command (tests in a container), a stuck agent and an agent closed without an end event all looked like that. Now for such a session `disp` looks at the processes (`src/procs.rs`):
 
-- **Идёт команда агента** — строка остаётся «● работает», в «ЧТО» видно команду и сколько она идёт: «команда 42м: pytest -q». Команда Claude Code — оболочка, запущенная самим `claude`; в её окружении `CLAUDE_CODE_SESSION_ID` и `CLAUDE_PID`. Серверы MCP получают ту же переменную, но они не оболочки. Команды интерфейса Codex 0.169 запускает не окно сессии, а общий фоновый процесс `codex app-server` через свою песочницу (`codex-linux-sandbox`, `bwrap`); с сессией их связывает `CODEX_THREAD_ID` в окружении.
+- **An agent command is running** — the row stays "● working", and WHAT shows the command and how long it has run: "command 42m: pytest -q". A Claude Code command is a shell started by `claude` itself; its environment has `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`. MCP servers get the same variable, but they are not shells. The commands of the Codex 0.169 interface are started not by the session window but by the shared background process `codex app-server`, through its sandbox (`codex-linux-sandbox`, `bwrap`); `CODEX_THREAD_ID` in their environment ties them to the session.
 - **No agent process**: "x LOST" marked "agent closed"; `disp ok` removes such a row without `-f`. The hook keeps the process of Claude Code in the `process` field (its number and start time, so another process under the same number is not taken for it) when the `CLAUDE_CODE_SESSION_ID` of the hook matches the session. Codex is alive while a process of its window is in the directory the session works in or in the one Codex was started in (`Session::root`), and in the session's zellij pane by the environment of that process (`ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`): several panes may run Codex in one directory. This is checked only for sessions in zellij. The window keeps the directory it was started in while the hooks name the one the agent works in: before 0.8.037 an agent reviewing in a fresh clone under `/tmp` was taken for closed.
-- **Агент жив, команд нет** — «? завис», считается в «ждут тебя» и подсвечен, как строки, требующие человека.
-- **Проверить нельзя** (Gemini, Codex в VS Code, записи без процесса) — «? молчит»; счётчик в шапке называется «молчат».
+- **The agent is alive, no commands** — "? stuck"; it counts among "waiting for you" and is highlighted like the rows that need a person.
+- **Cannot be checked** (Gemini, Codex in VS Code, records without a process) — "? quiet"; the counter in the header is called "quiet".
 
-Результат проверки держится 30 секунд: обход `/proc` занимает миллисекунды, а панель перечитывает сессии каждую секунду. Проверено модульными тестами на поддельном `/proc`, приёмочным разделом 14 (процесс агента изображает `sleep`) и на живых процессах: копия настоящего состояния со временем на 31 минуту вперёд показала эту сессию Claude Code как «работает · команда 31м», окно Codex в zellij — «завис», сессию Codex без окна — «ПРЕРВАНА · агент закрыт». Где Codex запускает команды и что в их окружении, проверено на настоящем Codex 0.169 в отдельной сессии zellij.
+The result of the check is kept for 30 seconds: walking `/proc` takes milliseconds, and the panel re-reads the sessions every second. Checked by unit tests on a fake `/proc`, by acceptance section 14 (the agent's process is played by `sleep`) and on live processes: a copy of the real state with the time set 31 minutes ahead showed this Claude Code session as "working · command 31m", the Codex window in zellij as "stuck", and a Codex session without a window as "LOST · agent closed". Where Codex runs commands and what is in their environment was checked on a real Codex 0.169 in a separate zellij session.
 
-Bash-версия 0.1.0 процессов не смотрит и в приёмочном наборе проваливает 10 проверок: «сводка», «но видна с -a», «молчит» и все семь проверок раздела 14.
+Bash version 0.1.0 does not look at processes and fails 10 checks of the acceptance suite: "сводка", "но видна с -a", "молчит" and all seven checks of section 14.
 
-**Надписи и ответ агенту, версия 0.8.0.** Слово «принять» значило «результат посмотрел, убери строку», а рядом со строкой `! ЖДЁТ` читалось как ответ «да» на вопрос агента. Теперь словарь такой:
+**Labels and answering the agent, version 0.8.0.** The word "accept" meant "result seen, remove the row", and next to a `! WAITING` row it read as answering "yes" to the agent's question. Now the vocabulary is:
 
-- **готово** — сводка вместо «не принято»: столько строк `✓ ГОТОВО`, которые ты ещё не убрал;
-- **убрать** (`x` в панели, `disp ok` в командной строке) — результат посмотрел, строка уходит из списка; пометка у таких строк в `disp ls -a` — `[убрано]`;
-- **принять** (`a` в панели) — ответить агенту вариантом по умолчанию.
+- **done** — in the summary, instead of "not accepted": that many `✓ DONE` rows you have not removed yet;
+- **remove** (`x` in the panel, `disp ok` on the command line) — result seen, the row leaves the list; such rows are marked `[removed]` in `disp ls -a`;
+- **approve** (`a` in the panel) — answer the agent with the default option.
 
-Поле `accepted` в файлах сессий осталось прежним — это формат данных, а значит оно «убрано из списка». Bash-версия 0.1.0 печатает старые надписи и в приёмочном наборе проваливает ровно две проверки: «сводка» и «но видна с -a».
+The `accepted` field in the session files stayed as it was — it is the data format — so it means "removed from the list". Bash version 0.1.0 prints the old labels and fails exactly two checks of the acceptance suite: "сводка" and "но видна с -a".
 
-То же из командной строки — `disp yes <id>`: она отвечает ровно одной сессии и отказывается, если под запрос подходит несколько. Ею проверен Codex: пока шла проверка, у тебя в `dev#3` ждал разрешения настоящий Codex, и нажимать `a` в общем списке рядом с ним было бы рискованно.
+The same from the command line is `disp yes <id>`: it answers exactly one session and refuses if several match the request. Codex was checked with it: while the check ran, a real Codex was waiting for permission in your `dev#3`, and pressing `a` in the shared list next to it would have been risky.
 
-Как работает «принять»: панель перечитывает запись сессии, и если агент всё ещё ждёт, нажимает Enter в его панели командой `zellij action write -p terminal_N 13` (`panes::approve` в `src/panes.rs`). Проверено вживую в отдельной сессии zellij 2026-11-15:
+How "approve" works: the panel re-reads the session record, and if the agent still waits, presses Enter in its pane with the command `zellij action write -p terminal_N 13` (`panes::approve` in `src/panes.rs`). Checked live in a separate zellij session on 2026-11-15:
 
-- Claude Code 2.1.325: в вопросе о разрешении команды подсвечен «1. Yes», `a` в `disp watch` выбрал его, команда выполнилась, строка перешла в «готово»;
-- Codex 0.169: в вопросе подсвечен «1. Yes, proceed (y)», Enter выбрал его.
+- Claude Code 2.1.325: in the question about permission for a command "1. Yes" was highlighted, `a` in `disp watch` chose it, the command ran, and the row went to "done";
+- Codex 0.169: in the question "1. Yes, proceed (y)" was highlighted, and Enter chose it.
 
-Ограничения: Enter выбирает вариант по умолчанию, а он не всегда «да». Так, вопрос Claude Code о доверии к каталогу по умолчанию предлагает «No, exit», но он задаётся при запуске, до хуков, и как «ждёт» в списке не появляется. В твоих настройках Claude Code разрешён весь `Bash`, поэтому он спрашивает редко; Codex с песочницей — чаще.
+Limitations: Enter chooses the default option, and it is not always "yes". For example, the Claude Code question about trusting a directory offers "No, exit" by default, but it is asked at start, before the hooks, and does not show up in the list as "waiting". Your Claude Code settings allow all of `Bash`, so it asks rarely; Codex with its sandbox asks more often.
 
-Попутно нашлась и исправлена ошибка места у Codex. Codex 0.169 исполняет хуки своим фоновым процессом `codex app-server`, общим для всех сессий; у того окружение панели, из которой он однажды запустился. Поэтому у любой сессии Codex место записывалось как эта панель (у тебя `zellij:dev#3`), и «перейти», «принять» и подписи панелей били бы мимо. Теперь хук распознаёт, что запущен фоновым процессом (по предкам в `/proc`), и берёт место из окружения процесса интерфейса Codex с тем же рабочим каталогом (`under_codex_daemon`, `codex_place` в `src/detect.rs`). Если таких интерфейсов несколько в разных местах и выбрать нельзя, место — «?», и «принять» с «перейти» отказывают, а не нажимают Enter наугад.
+Along the way an error in the place of Codex sessions was found and fixed. Codex 0.169 runs hooks in its background process `codex app-server`, shared by all sessions; that process has the environment of the pane it was once started from. So for any Codex session the place was recorded as that pane (for you `zellij:dev#3`), and "go to", "approve" and the pane labels would have missed. Now the hook recognises that it was started by the background process (by its ancestors in `/proc`) and takes the place from the environment of the Codex interface process with the same working directory (`under_codex_daemon`, `codex_place` in `src/detect.rs`). If there are several such interfaces in different places and none can be chosen, the place is "?", and "approve" and "go to" refuse rather than press Enter at random.
 
-**Графическая оболочка, ветка `gui`, disp-gui 0.1.0.** Опыт: то же, что `disp watch`, но обычным окном Wayland на Slint, а в панели терминала — через term-everything из соседнего каталога `../term-everything`. Ядро диспетчера вынесено в библиотеку (`src/lib.rs`), оболочка — отдельный пакет `gui/` в той же рабочей области. Её тяжёлые зависимости не попадают в `disp`, которую хуки запускают на каждое событие: `cargo build` в корне по-прежнему собирает только `disp`. Оболочка собирается командой `make gui` (минуты полторы, программа около 15 МБ) и ставится командой `make install-gui`.
+**The graphical shell, branch `gui`, disp-gui 0.1.0.** An experiment: the same as `disp watch`, but as an ordinary Wayland window in Slint, and in a terminal pane through term-everything from the neighbouring directory `../term-everything`. The dispatcher core is moved into a library (`src/lib.rs`), and the shell is a separate package `gui/` in the same workspace. Its heavy dependencies do not get into `disp`, which the hooks run on every event: `cargo build` at the root still builds only `disp`. The shell is built with `make gui` (about a minute and a half, the program is about 15 MB) and installed with `make install-gui`.
 
-- `disp gui` в панели терминала, который сообщает свой размер в пикселях, запускает `term-everything --virtual-monitor-size <панель> -- disp-gui`; с ключом `--window` или без терминала открывает обычное окно. Пути задаются `DISP_GUI_BIN` и `DISP_TERM_EVERYTHING`, по умолчанию берутся из `PATH`, а `disp-gui` ищется и рядом с `disp`.
-- В окне: счётчики, список карточками (статус плашкой, задача, название, агент, место, возраст), ленты времени справа (с ширины окна 620 логических пикселей), подробности с кнопками «Принять», «Перейти», «Назвать». Клавиши те же, что в `disp watch`; щелчок выбирает строку, двойной щелчок переходит в панель агента. Логика общая с текстовой панелью: приёмка, название, переход, подробности, сортировка.
-- Рендерер программный (`renderer-software`): term-everything не даёт программам видеокарту.
-- В простое окно перерисовывается раз в минуту (часы без секунд, возраст меньше минуты — «<1м»), с открытыми подробностями — раз в секунду: в панели каждая перерисовка — целый кадр через zellij. Проверено подсчётом кадров: за 15 секунд простоя — один, с подробностями — двенадцать за двенадцать секунд.
+- `disp gui` in a pane of a terminal that reports its size in pixels runs `term-everything --virtual-monitor-size <pane> -- disp-gui`; with the `--window` switch or without a terminal it opens an ordinary window. The paths are set by `DISP_GUI_BIN` and `DISP_TERM_EVERYTHING` and by default taken from `PATH`, and `disp-gui` is also looked for next to `disp`.
+- In the window: counters, a list of cards (status as a tile, task, title, agent, place, age), timelines on the right (from a window width of 620 logical pixels), details with the buttons "Approve", "Go to", "Name". The keys are the same as in `disp watch`; a click selects a row, a double click goes to the agent's pane. The logic is shared with the text panel: acceptance, naming, jumping, details, sorting.
+- The renderer is software (`renderer-software`): term-everything gives programs no GPU.
+- When idle, the window redraws once a minute (a clock without seconds, an age under a minute shown as "<1m"), and with the details open once a second: in a pane every redraw is a whole frame through zellij. Checked by counting frames: in 15 seconds idle, one; with the details, twelve in twelve seconds.
 
-Что мешает в term-everything 0.7.6 и как это исправить. Нашлись три ошибки; правки к ним (`seat-version.patch`, `pixel-order.patch`, `idle-frames.patch`) применяются поверх пяти уже существующих:
+What gets in the way in term-everything 0.7.6 and how to fix it. Three errors were found; the patches for them (`seat-version.patch`, `pixel-order.patch`, `idle-frames.patch`) apply on top of the five existing ones:
 
-- **Мышь не работает** в программах на winit и smithay-client-toolkit, к которым относится Slint. Объект мыши получает версию протокола 1 вместо версии, с которой программа подключила `wl_seat`, поэтому событие `wl_pointer.frame` не посылается, а такие программы копят события мыши до него. По трассировке протокола (`WAYLAND_DEBUG=1`): движения и нажатия доходят, `frame` — ни разу. Клавиатура работает.
-- **Красный и синий поменяны местами** у всех программ на хосте с Wayland: кадр собирается из буферов `argb8888` (в памяти это BGRA), а term-everything в режиме Kitty считает его RGBA. Проверено окном GTK с полосами чистых цветов. Пока правки нет, `disp gui` выставляет `TERM_EVERYTHING_PIXEL_TYPE=BGRA8`, но тогда кадры идут медленным путём через chafa, мимо быстрого из `kitty-frames.patch`.
-- **Треть ядра в простое.** Кадр всего экрана собирается 60 раз в секунду, даже когда ни одно окно не менялось и в терминал ничего не уходит. Замер: 32–34% ядра на term-everything и с приостановленной оболочкой, и с работающей; у самой `disp-gui` — около 1%.
+- **The mouse does not work** in programs on winit and smithay-client-toolkit, Slint among them. The pointer object gets protocol version 1 instead of the version the program bound `wl_seat` with, so the `wl_pointer.frame` event is never sent, and such programs hold mouse events until it comes. By a protocol trace (`WAYLAND_DEBUG=1`): motions and clicks arrive, `frame` never does. The keyboard works.
+- **Red and blue are swapped** for all programs on a host with Wayland: the frame is assembled from `argb8888` buffers (BGRA in memory), and term-everything in Kitty mode takes it for RGBA. Checked with a GTK window with stripes of pure colours. Until the patch is in, `disp gui` sets `TERM_EVERYTHING_PIXEL_TYPE=BGRA8`, but then frames take the slow path through chafa, bypassing the fast one from `kitty-frames.patch`.
+- **A third of a core when idle.** A frame of the whole screen is assembled 60 times a second, even when no window has changed and nothing goes to the terminal. Measured: 32–34% of a core for term-everything, with the shell both suspended and running; `disp-gui` itself takes about 1%.
 
-Правки применяются к чистым исходникам по порядку, как в README term-everything. Собрано 2026-11-15 в docker, как там же описано, и проверено в отдельной сессии zellij с поддельным терминалом:
+The patches apply to clean sources in order, as in the term-everything README. Built on 2026-11-15 in docker, as described there, and checked in a separate zellij session with a fake terminal:
 
-- цвета: окно GTK с полосами чистых цветов без всяких подсказок показывает красный, зелёный и синий на своих местах;
-- мышь: наведение подсвечивает строку оболочки, щелчок её выбирает, двойной щелчок переходит к агенту (на строке из vscode — сообщение «эта сессия не в zellij»);
-- нагрузка в простое на окне 1200×740: 3,4% ядра вместо 32–34%; около 17 мс процессора на кадр;
-- кадры идут быстрым путём из `kitty-frames.patch`: сжатые, под одним номером, без растяжения терминалом (заголовок `a=T,i=1,f=32,o=z,…,C=1,q=2`) — и с подсказкой `TERM_EVERYTHING_PIXEL_TYPE=BGRA8`, и без неё.
+- colours: a GTK window with stripes of pure colours shows red, green and blue in their places without any hints;
+- mouse: hovering highlights a row of the shell, a click selects it, a double click goes to the agent (on a row from vscode, the message "this session is not in zellij");
+- idle load with a 1200×740 window: 3.4% of a core instead of 32–34%; about 17 ms of CPU per frame;
+- frames take the fast path from `kitty-frames.patch`: compressed, under one id, not stretched by the terminal (header `a=T,i=1,f=32,o=z,…,C=1,q=2`) — both with the hint `TERM_EVERYTHING_PIXEL_TYPE=BGRA8` and without it.
 
-Под рамкой уведомлений zellij в правом верхнем углу картинка не рисуется: zellij сам вырезает это место.
+Under the zellij notification frame in the top right corner the picture is not drawn: zellij cuts that area out itself.
 
-**Задача по проекту, над которым работает агент, версия 0.7.0.** Агент, запущенный в общем каталоге вроде `~/projects/tools`, теперь называется по подкаталогу, в который пишет файлы (`model_dispatcher`), а не по каталогу запуска (`written_path` и `project_dir` в `src/detect.rs`, поле `project` в записи сессии). На настоящих Claude Code 2.1.325 и Codex 0.168 проверено, в каком виде приходит путь: `tool_input.file_path` у `Write` и `Edit`, текст правки в `tool_input.command` у `apply_patch`. Запись через команды оболочки (Codex часто пишет файлы скриптом на Python) не распознаётся: по команде не понять, читали файл или писали. Поиск репозитория, как у git, не поднимается выше `GIT_CEILING_DIRECTORIES`.
+**The task by the project the agent works on, version 0.7.0.** An agent started in a shared directory such as `~/projects/tools` is now named after the subdirectory it writes files to (`model_dispatcher`), not after the launch directory (`written_path` and `project_dir` in `src/detect.rs`, the `project` field in the session record). On real Claude Code 2.1.325 and Codex 0.168 it was checked in what form the path comes: `tool_input.file_path` for `Write` and `Edit`, the text of the edit in `tool_input.command` for `apply_patch`. Writes through shell commands (Codex often writes files with a Python script) are not recognised: a command does not tell whether a file was read or written. The repository search, as in git, does not go above `GIT_CEILING_DIRECTORIES`.
 
-**Задача по каталогу запуска, версия 0.6.1.** Раньше колонка «ЗАДАЧА» определялась по текущему каталогу из события и менялась, когда агент переходил в другой каталог: в списке появлялись `tui` и `scratchpad`. Теперь каталог запуска хранится в сессии (`root`), задача и ветка определяются по нему (`launch_dir` в `src/detect.rs`). Запись прежней версии, где `root` нет, исправляется на первом же событии, не дожидаясь промпта, а у молчащих сессий — при запуске панели или командой `disp repair`: каталог запуска сессии Claude Code находится по её транскрипту (`~/.claude/projects/<проект>/<id>.jsonl`). На настоящем Claude Code 2.1.325 проверено: `CLAUDE_PROJECT_DIR` приходит хуку и не меняется после `cd`, а `cwd` в данных события меняется. Тесты — `tests/task_name.rs`.
+**The task by the launch directory, version 0.6.1.** Before, the TASK column was determined by the current directory of the event and changed when the agent moved to another directory: `tui` and `scratchpad` appeared in the list. Now the launch directory is stored in the session (`root`), and the task and the branch are determined by it (`launch_dir` in `src/detect.rs`). A record of the previous version without `root` is fixed at its very first event, without waiting for a prompt, and for quiet sessions when the panel starts or with `disp repair`: the launch directory of a Claude Code session is found from its transcript (`~/.claude/projects/<project>/<id>.jsonl`). Checked on real Claude Code 2.1.325: `CLAUDE_PROJECT_DIR` reaches the hook and does not change after `cd`, while `cwd` in the event data does. Tests: `tests/task_name.rs`.
 
-В версии 0.6.2 длинное имя задачи сжимается (не уже 12 знакомест), прежде чем из таблицы пропадут колонки «ID» и «ГДЕ»: номер панели нужнее хвоста имени.
+In version 0.6.2 a long task name is shortened (to no fewer than 12 character cells) before the ID and WHERE columns drop out of the table: the pane number is more useful than the tail of the name.
 
-**Сортировка и выделение, версия 0.6.0.** Порядок по статусу изменён: требующие человека, работающие, простаивающие, готовые (`View` в `src/model.rs`); он общий для `disp ls` и панели. В панели клавиши `s` и `S` сортируют список по агенту, задаче, месту и возрасту (`sort_rows` в `src/board.rs`); место сортируется по номеру панели как по числу. Строки, требующие человека, залиты фоном, выбор показывает отметка слева. Проверено модульными тестами и в отдельной сессии zellij.
+**Sorting and highlighting, version 0.6.0.** The order by status is changed: needing a person, working, idle, done (`View` in `src/model.rs`); it is shared by `disp ls` and the panel. In the panel the `s` and `S` keys sort the list by agent, task, place and age (`sort_rows` in `src/board.rs`); the place is sorted by the pane number, as a number. Rows that need a person are filled with a background, and a mark on the left shows the selection. Checked by unit tests and in a separate zellij session.
 
-**Подписи панелей zellij, версия 0.5.0.** Номера панелей в zellij идут в порядке создания, а не по расположению, поэтому по колонке «ГДЕ» (`zellij:dev#4`) панель глазами не найти. С `DISP_PANE_LABEL=1` в настройках диспетчер ставит этот номер на саму панель: её имя становится `#4 Название сессии` (`src/panes.rs`).
+**zellij pane labels, version 0.5.0.** Pane numbers in zellij go in the order of creation, not by position, so a pane cannot be found by eye from the WHERE column (`zellij:dev#4`). With `DISP_PANE_LABEL=1` in the settings the dispatcher puts this number on the pane itself: its name becomes `#4 Session title` (`src/panes.rs`).
 
-- Подпись ставит хук отдельным процессом `zellij action rename-pane`, которого не ждёт: на границах хода и когда изменилось название. На событиях инструментов zellij не вызывается. При закрытии сессии подпись снимается (`undo-rename-pane`), и в заголовок панели возвращается то, что ставит программа.
-- `disp label` подписывает панели всех открытых сессий сразу; у сессии без названия берёт его из заголовка панели. `disp unlabel` снимает подписи диспетчера со всех панелей.
-- Имя панели заменяет заголовок, который ставит программа, в том числе в `zellij action list-panes`. Поэтому название сессии Codex теперь берётся из его списка сессий `~/.codex/session_index.jsonl` (поле `thread_name`), а заголовок панели — запасной источник; подпись диспетчера за название от агента не принимается.
-- Подписываются только панели с сессиями агентов, о которых диспетчер знает. Сессия, запущенная до подключения хуков, появится после перезапуска агента.
+- The label is set by the hook through a separate process `zellij action rename-pane`, which it does not wait for: at turn boundaries and when the title has changed. On tool events zellij is not called. When the session closes, the label is taken off (`undo-rename-pane`), and the pane title goes back to what the program sets.
+- `disp label` labels the panes of all open sessions at once; for a session without a title it takes one from the pane title. `disp unlabel` takes the dispatcher's labels off all panes.
+- The pane name replaces the title the program sets, in `zellij action list-panes` too. So the title of a Codex session is now taken from its list of sessions `~/.codex/session_index.jsonl` (the `thread_name` field), and the pane title is a fallback source; a dispatcher label is not taken for a title from the agent.
+- Only panes with sessions of agents the dispatcher knows about are labelled. A session started before the hooks were connected appears after the agent restarts.
 
-Проверено: модульные тесты, тесты с поддельным zellij (`tests/pane_labels.rs`) и вживую в сессии `dev` — командой `disp label` и событиями хука, поданными вручную с отдельным каталогом состояния: промпт поставил подпись на панель, закрытие сессии вернуло заголовок программы. На событиях настоящего агента смена подписи ещё не наблюдалась.
+Checked: unit tests, tests with a fake zellij (`tests/pane_labels.rs`) and live in the `dev` session — with `disp label` and with hook events fed by hand with a separate state directory: a prompt put a label on the pane, and closing the session brought the program's title back. A label change on the events of a real agent has not been seen yet.
 
-**Этап 3 (лента времени) готов, версия 0.4.0.** Клавиша `t` в панели заменяет колонку «ЧТО» лентой времени по каждой сессии; `+` и `-` меняют окно от 30 минут до суток. Лента строится по `events.jsonl` (`src/timeline.rs`). Высота полосы показывает важность: ожидание человека и сбой — самые высокие (жёлтый, красный), работа — средняя (голубой), молчание — такая же сиреневая, готовый и не принятый результат — узкая зелёная, простой — тонкая серая линия. У принятой сессии лента обрывается в момент приёмки.
+**Stage 3 (the timeline) is done, version 0.4.0.** The `t` key in the panel replaces the WHAT column with a timeline for each session; `+` and `-` change the window from 30 minutes to a day. The timeline is built from `events.jsonl` (`src/timeline.rs`). The height of the bar shows importance: waiting for a person and a failure are the highest (yellow, red), work is medium (light blue), silence is the same in lilac, a done and not accepted result is a narrow green bar, idle a thin grey line. For an accepted session the timeline breaks off at the moment of acceptance.
 
-Рисуется лента двумя способами (`src/tui/gfx.rs`, `src/tui/view.rs`):
+The timeline is drawn in two ways (`src/tui/gfx.rs`, `src/tui/view.rs`):
 
-- **Картинками** по протоколу Kitty graphics, как в term-gfx: на каждую строку — своя картинка RGBA с прозрачным фоном, шириной в ленту и высотой в одно знакоместо. При запуске панель спрашивает терминал, знает ли он протокол, и берёт размер знакоместа в пикселях. Картинка отправляется заново, только когда изменилась; окно сдвигается целыми пикселями, поэтому при окне три часа это раз в полминуты.
-- **Символами** (`━` и `─` в цвете статуса), если терминал протокола не знает или не сообщает размер в пикселях. `DISP_GFX=0` в настройках включает этот режим принудительно, `DISP_GFX=1` — картинки без вопроса к терминалу.
+- **As pictures** with the Kitty graphics protocol, as in term-gfx: each row gets a picture of its own, RGBA with a transparent background, as wide as the timeline and one character cell high. At start the panel asks the terminal whether it knows the protocol and takes the size of a character cell in pixels. A picture is sent again only when it has changed; the window shifts by whole pixels, so with a three-hour window that is once every half minute.
+- **As characters** (`━` and `─` in the colour of the status) if the terminal does not know the protocol or does not report its size in pixels. `DISP_GFX=0` in the settings forces this mode, `DISP_GFX=1` forces pictures without asking the terminal.
 
-Как это проверено. Экрана я не вижу, поэтому собран поддельный терминал (`dev/faketerm.py`): клиент zellij в псевдотерминале, который отвечает на запросы как терминал с протоколом и пишет в файл всё, что zellij ему присылает; `dev/shots.py` собирает из этого журнала PNG с картинками на их местах. Так проверено в отдельной сессии zellij 0.46: zellij сам декодирует картинки и размещает их заново, обрезая по границам панели и вокруг плавающих панелей; прозрачность сохраняется; текст и стирание строки поверх картинки её не удаляют; картинка с тем же номером заменяет прежнюю; при выходе из панели и при выключении ленты картинки удаляются. Ленты стоят на строках своих сессий в таблице и в карточках, а на настоящем состоянии совпадают с журналом. Не проверено: как это выглядит в Ghostty — цвета на прозрачном фоне, нет ли мигания при замене картинок, ровно ли лента стоит относительно текста.
+How this was checked. I cannot see the screen, so a fake terminal was built (`dev/faketerm.py`): a zellij client in a pseudo-terminal that answers requests like a terminal with the protocol and writes everything zellij sends it to a file; `dev/shots.py` builds a PNG from that log with the pictures in their places. This way it was checked in a separate zellij 0.46 session: zellij decodes the pictures itself and places them anew, clipping them at the pane borders and around floating panes; transparency is kept; text and line erasure over a picture do not remove it; a picture with the same id replaces the earlier one; on leaving the panel and on turning the timeline off the pictures are deleted. The timelines stand on the rows of their sessions in the table and in the cards, and on the real state they match the log. Not checked: how it looks in Ghostty — colours on a transparent background, whether pictures flicker when replaced, whether the timeline lines up evenly with the text.
 
-**Этап 2 (панель) готов, версия 0.3.0.** `disp watch` — панель на ratatui: выбор строки, подробности, приёмка с подтверждением для работающих сессий, название, журнал, переход в панель агента (`zellij action focus-pane-id terminal_N`). Клавиши — в разделе «Панель и уведомления». Код панели — `src/tui/`, общие с командами правила отбора и приёмки — `src/board.rs`. Проверено модульными тестами (отрисовка в память при ширине 50, 60, 80 и 110 колонок, разбор клавиш) и вживую в отдельной сессии zellij на тестовом состоянии: таблица (140 колонок) и карточки (50 колонок), все действия из таблицы клавиш, обновление при изменении файлов, выход по `q` и по SIGTERM с восстановлением терминала. Не проверено: переход `g` в панель на другой вкладке и вид панели рядом с настоящими агентами — это видно только на живом экране. Сборка, проверка и установка: `make`, `make test`, `make install` (ставит в `~/.local/bin/disp` переименованием, хуки не прерываются). Дальше: этап 3 — графика.
+**Stage 2 (the panel) is done, version 0.3.0.** `disp watch` is a panel on ratatui: row selection, details, acceptance with a confirmation for working sessions, naming, the log, a jump to the agent's pane (`zellij action focus-pane-id terminal_N`). The keys are in the "Panel and notifications" section. The panel code is in `src/tui/`, and the selection and acceptance rules it shares with the commands are in `src/board.rs`. Checked by unit tests (rendering to memory at widths of 50, 60, 80 and 110 columns, key parsing) and live in a separate zellij session on a test state: the table (140 columns) and the cards (50 columns), all actions from the key table, updates when files change, exit on `q` and on SIGTERM with the terminal restored. Not checked: the `g` jump to a pane on another tab, and how the panel looks next to real agents — that is visible only on a live screen. Build, test and install: `make`, `make test`, `make install` (installs into `~/.local/bin/disp` by renaming, so the hooks are not interrupted). Next: stage 3, graphics.
 
-Идея ложится на эту схему без переделок: панель — второй читатель тех же файлов, хуки трогать не нужно.
+The idea fits this scheme without rework: the panel is a second reader of the same files, and the hooks need no changes.
 
-Контракт данных, на который панель может опираться:
+The data contract the panel can rely on:
 
-- `~/.local/state/disp/sessions/<агент>-<session_id>.json` — одна строка JSON на сессию. Поля: `agent`, `session_id`, `cwd` (текущий каталог), `root` (каталог запуска), `project` (каталог проекта, если он глубже каталога запуска), `task`, `branch`, `where`, `status` (`idle`, `working`, `waiting`, `done`, `error`), `detail`, `title`, `tsrc` (откуда название: `agent` — от самого агента, `name` — задано через `disp name`, нет поля — из первого промпта), `last_prompt`, `last_reply`, `started`, `updated`, `turn_started`, `done_at`, `ended`, `end_reason`, `accepted`, `subtasks` (`{id: {s: текст, d: готово}}`), `subagents`, `bg`. Времена — unix-секунды.
-- `events.jsonl` — журнал смен статуса: `ts`, `agent`, `sid`, `task`, `where`, `from`, `to`.
-- `disp ls --json` — то же плюс вычисленные `sid` (короткий id) и `view` (`wait`, `err`, `lost`, `done`, `quiet`, `work`, `idle`).
-- Запись атомарная (временный файл и rename), читать можно в любой момент. Панель пять раз в секунду сверяет имена, время изменения и размер файлов в каталоге сессий и перечитывает их только при изменении; отдельная подписка через inotify не понадобилась.
-- Действия панель выполняет тем же кодом, что `disp ok` и `disp name`: под общей блокировкой перечитывает файл сессии и пишет в него.
+- `~/.local/state/disp/sessions/<agent>-<session_id>.json` — one JSON line per session. Fields: `agent`, `session_id`, `cwd` (the current directory), `root` (the launch directory), `project` (the project directory, if it is deeper than the launch directory), `task`, `branch`, `where`, `status` (`idle`, `working`, `waiting`, `done`, `error`), `detail`, `title`, `tsrc` (where the title comes from: `agent` — from the agent itself, `name` — set with `disp name`, no field — from the first prompt), `last_prompt`, `last_reply`, `started`, `updated`, `turn_started`, `done_at`, `ended`, `end_reason`, `accepted`, `subtasks` (`{id: {s: text, d: done}}`), `subagents`, `bg`. Times are unix seconds.
+- `events.jsonl` — the log of status changes: `ts`, `agent`, `sid`, `task`, `where`, `from`, `to`.
+- `disp ls --json` — the same plus the computed `sid` (short id) and `view` (`wait`, `err`, `lost`, `done`, `quiet`, `work`, `idle`).
+- Writes are atomic (a temporary file and rename), so the files can be read at any moment. Five times a second the panel compares the names, modification times and sizes of the files in the sessions directory and re-reads them only when they change; a separate inotify subscription was not needed.
+- The panel performs actions with the same code as `disp ok` and `disp name`: under the shared lock it re-reads the session file and writes to it.
 
-Что рисовать пикселями, а что оставить текстом:
+What to draw in pixels and what to leave as text:
 
-- **Текстом** (ratatui): сама таблица. Имена задач и статусы должны читаться при любом размере панели.
-- **Пикселями** (тем же протоколом, что в term-gfx): лента времени по каждой сессии за последние часы из `events.jsonl` — цветные отрезки «работает / ждёт / готово». По ней сразу видно, кто сколько простоял в ожидании тебя. Туда же кольца прогресса подзадач и пульсация ждущих строк.
-- **Запасной режим** псевдографикой (блоки, Брайль), когда графический протокол недоступен.
+- **As text** (ratatui): the table itself. Task names and statuses must be readable at any pane size.
+- **In pixels** (with the same protocol as in term-gfx): a timeline for each session over the last hours from `events.jsonl` — coloured segments "working / waiting / done". It shows at once who has spent how long waiting for you. Also rings of subtask progress and pulsing of waiting rows.
+- **A fallback mode** in pseudo-graphics (blocks, Braille) when the graphics protocol is not available.
 
-Лента времени и запасной режим сделаны (этап 3, выше). Кольца подзадач и пульсация ждущих строк — нет.
+The timeline and the fallback mode are done (stage 3, above). Subtask rings and pulsing of waiting rows are not.
 
-Перерисовывать только при изменении файлов: 131 кадр в секунду здесь не нужен.
+Redraw only when files change: 131 frames a second are not needed here.
 
-Делать это стоит на твоей машине, рядом с term-gfx: графику в панели zellij надо видеть глазами, из облака я её проверить не могу.
+This is worth doing on your machine, next to term-gfx: graphics in a zellij pane have to be seen by eye, and I cannot check them from the cloud.
 
-### Остальное
+### Other
 
-- `disp go <id>` — переход в панель сессии из командной строки. В панели это уже делает клавиша `g` (`zellij action focus-pane-id terminal_N`); осталось вынести в отдельную команду.
-- Подзадачи Codex: смотреть в `payloads.tsv`, приходит ли PostToolUse на обновление плана.
-- Реестр задач поверх сессий (Backlog.md) — когда понадобится видеть работу вне агентов.
+- `disp go <id>` — a jump to the session's pane from the command line. In the panel the `g` key already does this (`zellij action focus-pane-id terminal_N`); it remains to move it into a separate command.
+- Codex subtasks: look in `payloads.tsv` whether PostToolUse comes for a plan update.
+- A task registry on top of sessions (Backlog.md) — when work outside agents needs to be seen.
 
-## Источники
+## Sources
 
-- [Claude Code: справочник по хукам](https://code.claude.com/docs/en/hooks.md)
-- [Gemini CLI: справочник по хукам](https://geminicli.com/docs/hooks/reference/)
-- [Codex CLI: хуки после GA (сторонний разбор)](https://codex.danielvaughan.com/2026/05/25/codex-cli-hooks-after-ga-event-model-trust-verification-production-patterns/)
-- [Codex: официальная страница хуков](https://developers.openai.com/codex/hooks) (перенаправляет на [learn.chatgpt.com/docs/hooks](https://learn.chatgpt.com/docs/hooks))
+- [Claude Code: hooks reference](https://code.claude.com/docs/en/hooks.md)
+- [Gemini CLI: hooks reference](https://geminicli.com/docs/hooks/reference/)
+- [Codex CLI: hooks after GA (third-party review)](https://codex.danielvaughan.com/2026/05/25/codex-cli-hooks-after-ga-event-model-trust-verification-production-patterns/)
+- [Codex: the official hooks page](https://developers.openai.com/codex/hooks) (redirects to [learn.chatgpt.com/docs/hooks](https://learn.chatgpt.com/docs/hooks))
 
-## Приложение A. Скрипт `disp`
+## Appendix A. The `disp` script
 
 ```bash title="disp"
 #!/usr/bin/env bash
-# disp — диспетчер сессий AI-агентов (Claude Code, Codex CLI, Gemini CLI).
+# disp — a dispatcher for AI agent sessions (Claude Code, Codex CLI, Gemini CLI).
 #
-# Хуки агентов вызывают `disp hook <agent>`, скрипт ведёт по одному JSON-файлу
-# на сессию и показывает общую таблицу: что работает, что ждёт тебя,
-# что закончено и ещё не принято.
+# Agent hooks call `disp hook <agent>`. The script keeps one JSON file per session
+# and shows a shared table: what is working, what is waiting for you,
+# what is done and not yet accepted.
 #
-# Нужны: bash 4+, jq. Желательны: flock, git, notify-send, curl.
-# Состояние:  ${XDG_STATE_HOME:-~/.local/state}/disp/
-# Настройки:  ${XDG_CONFIG_HOME:-~/.config}/disp/env   (строки KEY=VALUE)
+# Required: bash 4+, jq. Recommended: flock, git, notify-send, curl.
+# State:     ${XDG_STATE_HOME:-~/.local/state}/disp/
+# Settings:  ${XDG_CONFIG_HOME:-~/.config}/disp/env   (KEY=VALUE lines)
 
 set -u
 VERSION="0.1.0"
@@ -514,7 +517,7 @@ CONF_FILE="${DISP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/disp/env}"
 
 now_ts() { printf '%s' "${DISP_NOW:-$(date +%s)}"; }
 
-# Читаем только известные ключи; файл не исполняется как shell.
+# Read only known keys; the file is not executed as shell.
 load_conf() {
   [ -r "$CONF_FILE" ] || return 0
   local k v
@@ -554,10 +557,10 @@ detect_where() {
   fi
 }
 
-# Краткое название сессии, которое агент придумал сам. Claude Code пишет его в транскрипт
-# (записи ai-title, после /rename — custom-title). У остальных агентов берём заголовок
-# панели zellij: Codex ставит туда «тема | проект».
-agent_title() { # agent_title <agent> <transcript_path> <full|fast> <имя каталога>
+# A short session title that the agent made up itself. Claude Code writes it to the transcript
+# (ai-title records; after /rename, custom-title). For the other agents we take the zellij
+# pane title: Codex puts "topic | project" there.
+agent_title() { # agent_title <agent> <transcript_path> <full|fast> <directory name>
   local agent="$1" tp="$2" mode="$3" dir="${4:-}" t="" id kind rest
   if [ "$agent" = claude ]; then
     [ -n "$tp" ] && [ -r "$tp" ] || return 0
@@ -575,8 +578,8 @@ agent_title() { # agent_title <agent> <transcript_path> <full|fast> <имя ка
     [ "$id" = "terminal_${ZELLIJ_PANE_ID}" ] && t="$rest" && break
   done < <("${zl[@]}" 2>/dev/null)
   [ -n "$t" ] || return 0
-  # Убираем спиннер в начале и « | проект» в конце; заголовок оболочки (user@host:путь),
-  # имя агента и имя каталога названием задачи не считаем.
+  # Strip the spinner at the start and " | project" at the end. A shell title (user@host:path),
+  # the agent name and the directory name do not count as a task title.
   printf '%s' "$t" | jq -rR --arg agent "$agent" --arg dir "$dir" '
     sub("^[^\\p{L}\\p{N}]+"; "")
     | (if $dir != "" and endswith(" | " + $dir) then .[0:(length - (" | " + $dir | length))] else . end)
@@ -596,7 +599,7 @@ send_note() {
   if [ "${DISP_DESKTOP:-1}" != 0 ] && command -v notify-send >/dev/null 2>&1; then
     (notify-send -a disp -- "$text" "$title" </dev/null >/dev/null 2>&1 &)
   fi
-  # В Telegram уходит только строка статуса: имя задачи, агент, место. Без текста промптов.
+  # Only the status line goes to Telegram: task name, agent, place. No prompt text.
   if [ -n "${DISP_TG_TOKEN:-}" ] && [ -n "${DISP_TG_CHAT:-}" ] && command -v curl >/dev/null 2>&1; then
     (printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$DISP_TG_TOKEN" |
       curl -sS --max-time 8 -o /dev/null -K - \
@@ -605,8 +608,8 @@ send_note() {
   fi
 }
 
-# Переход состояния. stdin: payload хука. Вывод, три строки JSON:
-# новое состояние, уведомление (или null), запись журнала (или null).
+# State transition. stdin: the hook payload. Output, three JSON lines:
+# the new state, a notification (or null), a log record (or null).
 read -r -d '' JQ_STEP <<'JQ' || true
 def oneline: tostring | gsub("[\\n\\r\\t]+"; " ") | gsub("^ +| +$"; "");
 def clip($n): if length > $n then .[0:$n - 1] + "…" else . end;
@@ -698,8 +701,8 @@ def dur($d): if $d < 60 then "\($d)с" elif $d < 3600 then "\($d / 60 | floor)м
      | $s + {status: "error", done_at: $now, detail: $d, accepted: false,
              _n: {text: "⛔ \($label) · \($who): \($d) · \($where)", title: $s.title}}
    elif $act == "intr" then
-     # Ход прерван пользователем (Codex: Interrupt). Он сам у клавиатуры, уведомление не нужно,
-     # но строка остаётся в списке до явной приёмки.
+     # The user interrupted the turn (Codex: Interrupt). The user is at the keyboard, so no
+     # notification is needed, but the row stays in the list until it is explicitly accepted.
      $s + (if $s.status == "working" or $s.status == "waiting"
            then {status: "done", done_at: $now, detail: "ход прерван", subagents: 0, accepted: false}
            else {} end)
@@ -786,8 +789,8 @@ hook_main() {
   where="$(detect_where)"
   now="$(now_ts)"
 
-  # Название, которое агент дал сессии сам. События инструментов самые частые, поэтому на них
-  # ищем название, только пока оно ещё не найдено и строка не названа вручную.
+  # The title the agent gave the session itself. Tool events are the most frequent, so on them
+  # we look for the title only while it is not found yet and the row is not named by hand.
   local atitle="" cur=""
   if [ "$act" = tool ]; then
     [ -s "$file" ] && cur="$(<"$file")"
@@ -816,7 +819,7 @@ hook_main() {
       "$JQ_STEP" 2>/dev/null
   }
   out="$(step "$oldsrc")" || out=""
-  # Битый файл состояния или битый payload: начинаем строку заново с пустого payload.
+  # A broken state file or a broken payload: start the row over from an empty payload.
   [ -n "$out" ] || out="$(payload='{}' step /dev/null)" || out=""
   [ -n "$out" ] || {
     echo "$(date '+%F %T') disp: не удалось обработать событие $ev ($agent/$sid)"
@@ -844,14 +847,14 @@ cmd_hook() {
   local agent="${1:-unknown}" ev_arg="${2:-}" payload=""
   (umask 077; mkdir -p "$SESS_DIR") 2>/dev/null
   payload="$(cat 2>/dev/null)" || payload=""
-  # Что бы ни случилось внутри, агенту возвращаем 0 и ничего не печатаем
-  # (Gemini CLI ждёт на stdout JSON, ему отдаём пустой объект).
+  # Whatever happens inside, return 0 to the agent and print nothing
+  # (Gemini CLI expects JSON on stdout, so it gets an empty object).
   (hook_main "$agent" "$ev_arg" "$payload") >>"$STATE_DIR/hook.log" 2>&1
   [ "$agent" = gemini ] && printf '{}\n'
   exit 0
 }
 
-# ---------------------------------------------------------------- вывод -----
+# ---------------------------------------------------------------- output ----
 
 need_jq() {
   command -v jq >/dev/null 2>&1 || {
@@ -993,7 +996,7 @@ cmd_show() {
     --arg q "$1" "$JQ_LIB $JQ_SHOW"
 }
 
-# Список файлов сессий, подходящих под селектор.
+# List of the session files that match the selector.
 match_files() {
   local q="$1" f
   shopt -s nullglob
@@ -1009,7 +1012,7 @@ match_files() {
   shopt -u nullglob
 }
 
-edit_file() { # edit_file <file> <jq-фильтр> [доп. аргументы jq]
+edit_file() { # edit_file <file> <jq filter> [extra jq arguments]
   local f="$1" filter="$2"
   shift 2
   local new
@@ -1036,7 +1039,8 @@ cmd_ok() {
     case "$q" in -f | --force) continue ;; esac
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      # Активную сессию принять нельзя: она исчезла бы из списка, пока ещё работает или ждёт тебя.
+      # An active session cannot be accepted: it would drop out of the list while it is still
+      # working or waiting for you.
       if [ "$force" = 0 ] && jq -e '(.status == "working" or .status == "waiting") and (.ended != true)' "$f" >/dev/null 2>&1; then
         skipped=$((skipped + 1))
         jq -r '"пропущено (ещё \(if .status == "waiting" then "ждёт тебя" else "работает" end)): \(.task // "?") [\(.agent // "?")] \(.title // "")"' "$f" >&2
@@ -1188,8 +1192,8 @@ EOF
   esac
 }
 
-# Идемпотентно подключает хуки к настройкам агента: добавляет только недостающие записи,
-# чужие хуки и остальные ключи не трогает, перед записью делает копию <файл>.bak-disp.
+# Idempotently wires the hooks into the agent's settings: adds only the missing entries,
+# leaves foreign hooks and the other keys alone, and makes a copy <file>.bak-disp before writing.
 cmd_install() {
   need_jq
   local agent="${1:-}" file hint
@@ -1325,19 +1329,19 @@ main() {
 main "$@"
 ```
 
-## Приложение B. Тесты
+## Appendix B. Tests
 
 ```bash title="test.sh"
 #!/usr/bin/env bash
-# Тесты disp на симулированных событиях хуков. Запуск: ./test.sh [путь к disp]
+# Tests of disp on simulated hook events. Run: ./test.sh [path to disp]
 set -u
 DISP="${1:-$(dirname "$(readlink -f "$0")")/disp}"
 T="$(mktemp -d)"
 export DISP_STATE_DIR="$T/state" DISP_CONFIG="$T/env" DISP_DESKTOP=0 DISP_COLOR=0 COLUMNS=140
-export DISP_PANE_TITLE=0   # настоящий zellij в тестах не опрашиваем; раздел 12 подставляет свой
-export DISP_CONTAINERS=0   # агенты в контейнерах этой машины в тестовый список не попадают
-export DISP_LANG=ru   # ожидания написаны по-русски; другие языки проверяет раздел 5
-export CODEX_HOME="$T/codex"   # дочерних агентов Codex ищем в тестовом каталоге, не в настоящем
+export DISP_PANE_TITLE=0   # the tests do not query the real zellij; section 12 substitutes its own
+export DISP_CONTAINERS=0   # agents in containers on this machine stay out of the test list
+export DISP_LANG=ru   # the expectations are written in Russian; section 5 checks other languages
+export CODEX_HOME="$T/codex"   # look for Codex child agents in the test directory, not the real one
 export XDG_STATE_HOME="$T/xdg"
 # The real zellij is never asked, not even for the screen of an agy pane: a stub that
 # fails stands first in PATH. Sections that need zellij put their own stub before it.
@@ -1359,10 +1363,10 @@ unset CLAUDE_CODE_ENTRYPOINT CODEX_INTERNAL_ORIGINATOR_OVERRIDE
 pass=0 fail=0
 ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
 no() { fail=$((fail + 1)); printf '  FAIL %s\n       %s\n' "$1" "${2:-}"; }
-check() { # check <описание> <ожидание> <факт>
+check() { # check <description> <expected> <actual>
   if [ "$2" = "$3" ]; then ok "$1"; else no "$1" "ожидалось [$2], получено [$3]"; fi
 }
-has() { # has <описание> <подстрока> <текст>
+has() { # has <description> <substring> <text>
   case "$3" in *"$2"*) ok "$1" ;; *) no "$1" "нет [$2] в: $3" ;; esac
 }
 hasnt() {
@@ -1371,15 +1375,15 @@ hasnt() {
 field() { jq -r "$2" "$DISP_STATE_DIR/sessions/$1.json" 2>/dev/null; }
 settle() { sleep 0.3; }
 
-# Рабочие каталоги: два worktree-подобных репозитория.
+# Working directories: two worktree-like repositories.
 mkdir -p "$T/nbx-142" "$T/site-31"
 git -C "$T/nbx-142" init -q -b nbx-142 2>/dev/null
 git -C "$T/site-31" init -q -b main 2>/dev/null
 
-CA="aaaaaaaa-1111-4111-8111-00000000a1b2"   # Claude, задача nbx-142
-CB="019a0000-0000-7000-8000-0000000c0de1"   # Codex,  задача nbx-142 (UUIDv7: общий префикс)
-CC="019a0000-0000-7000-8000-0000000c0de2"   # Codex,  задача site-31
-GD="gemini-session-d4"                       # Gemini, задача site-31
+CA="aaaaaaaa-1111-4111-8111-00000000a1b2"   # Claude, task nbx-142
+CB="019a0000-0000-7000-8000-0000000c0de1"   # Codex,  task nbx-142 (UUIDv7: shared prefix)
+CC="019a0000-0000-7000-8000-0000000c0de2"   # Codex,  task site-31
+GD="gemini-session-d4"                       # Gemini, task site-31
 
 ev() { # ev <agent> <json>  [env...]
   local agent="$1" json="$2"
@@ -1439,8 +1443,9 @@ ev codex "{\"session_id\":\"$CB\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"U
 ev codex "{\"session_id\":\"$CB\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\"}" "${V[@]}"
 check "Codex: waiting" "waiting" "$(field "codex-$CB" .status)"
 check "Codex: где = vscode" "vscode" "$(field "codex-$CB" .where)"
-# Codex из VS Code: хуки исполняет сервер расширения, окна терминала у сессии нет. Место —
-# vscode, даже если редактор запущен из панели zellij и её переменные достались серверу.
+# Codex from VS Code: the extension server runs the hooks, and the session has no terminal
+# window. The place is vscode, even when the editor was started from a zellij pane and the
+# server inherited its variables.
 EXT="$T/vscode/extensions/openai.chatgpt-9.9.9/bin/codex" VS="$(mktemp -d)"
 printf '%s' "{\"session_id\":\"$CB\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Сделай ревью\"}" |
   env "${Z[@]}" DISP_STATE_DIR="$VS" \
@@ -1613,7 +1618,7 @@ out="$(printf '{"session_id":"ro","hook_event_name":"SessionStart"}' | DISP_STAT
 check "недоступный каталог состояния: код 0" "0/" "$rc/$out"
 mkdir -p "$T/bin"
 for t in cat mkdir date tr cut basename dirname readlink; do ln -s "$(command -v "$t")" "$T/bin/$t"; done
-# bash-версию запускаем через bash по полному пути, скомпилированную — напрямую
+# run the bash version through bash by its full path, and the compiled one directly
 RUN=("$DISP")
 [ "$(head -c 2 "$DISP")" = '#!' ] && RUN=("$(command -v bash)" "$DISP")
 out="$(printf '{"session_id":"nojq","hook_event_name":"SessionStart"}' | PATH="$T/bin" "${RUN[@]}" hook gemini 2>/dev/null)"; rc=$?
@@ -1756,8 +1761,8 @@ echo "     hook.log:"; sed 's/^/     | /' "$DISP_STATE_DIR/hook.log" 2>/dev/null
 check "в hook.log нет ошибок самого скрипта" "0" "$(grep -Ec 'unbound variable|syntax error|command not found|compile error' "$DISP_STATE_DIR/hook.log" 2>/dev/null | head -n 1)"
 
 echo "== 14. Молчащая сессия: что с процессом агента"
-# Хук Claude Code получает CLAUDE_PID и CLAUDE_CODE_SESSION_ID и запоминает процесс агента,
-# если номер сессии совпал. Процесс агента здесь изображает обычный sleep.
+# The Claude Code hook gets CLAUDE_PID and CLAUDE_CODE_SESSION_ID and remembers the agent
+# process if the session ID matches. A plain sleep plays the agent process here.
 export DISP_NOW=20000
 SP="cccccccc-3333-4333-8333-0000000057c4"
 sleep 300 &
@@ -1778,18 +1783,19 @@ has "пометка о закрытом агенте" "агент закрыт" 
 check "строку закрытого агента убирают без -f" "true" "$(field "claude-$SP" .accepted)"
 
 echo "== 15. Claude: сессия ушла в фон"
-# Claude Code продолжает разговор в новой фоновой сессии, а в транскрипт прежней дописывает
-# continued-in. Ни Stop, ни SessionEnd прежняя сессия не присылает, а когда появится запись
-# относительно событий новой сессии, не определено: здесь — позже первого из них.
+# Claude Code goes on with the conversation in a new background session and appends
+# continued-in to the transcript of the earlier one. The earlier session sends neither Stop
+# nor SessionEnd, and when the record appears relative to the events of the new session is
+# not defined: here it comes after the first of them.
 export DISP_NOW=21000
-CP="dddddddd-4444-4444-8444-0000000b0a11"   # прежняя, в панели
-CN="eeeeeeee-5555-4555-8555-0000000b0a12"   # фоновая, в ней разговор продолжен
-CS="ffffffff-6666-4666-8666-0000000b0a13"   # запасной процесс, так и не получивший работы
+CP="dddddddd-4444-4444-8444-0000000b0a11"   # the earlier one, in the pane
+CN="eeeeeeee-5555-4555-8555-0000000b0a12"   # the background one, where the conversation goes on
+CS="ffffffff-6666-4666-8666-0000000b0a13"   # a spare process that never got any work
 TR="$T/claude-projects/-w"
 mkdir -p "$TR"
 printf '%s\n' "{\"type\":\"user\",\"cwd\":\"$T/site-31\"}" >"$TR/$CP.jsonl"
 ev claude "{\"session_id\":\"$CP\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CP.jsonl\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Поправь иконку\"}" "${Z[@]}"
-spare() { # spare <json>: хук под запасным процессом Claude Code (claude bg-spare --bg-spare …)
+spare() { # spare <json>: a hook under a spare Claude Code process (claude bg-spare --bg-spare …)
   printf '%s' "$1" | env "${Z[@]}" bash -c '"$0" hook claude; true' "$DISP" --bg-spare "$T/spare.sock"
 }
 spare "{\"session_id\":\"$CS\",\"cwd\":\"$T\",\"hook_event_name\":\"SessionStart\",\"source\":\"startup\"}"
@@ -1804,20 +1810,20 @@ check "прежняя сессия закрыта и убрана из спис�
 has "фоновая сессия осталась" "0b0a12" "$("$DISP" ls)"
 
 echo "== 16. Агенты, которых запускает сессия"
-# Claude Code: на каждого субагента meta.json рядом с транскриптом. Агентам инструмента
-# Agent (у них есть toolUseId) по окончании ставится "finished".
+# Claude Code: a meta.json for each subagent next to the transcript. Agents of the Agent
+# tool (they have a toolUseId) get "finished" when they end.
 export DISP_NOW=22000
 CA2="abababab-7777-4777-8777-0000000a9e01"
 TA="$TR/$CA2/subagents"
 mkdir -p "$TA"
 printf '%s\n' "{\"type\":\"user\",\"cwd\":\"$T/site-31\"}" >"$TR/$CA2.jsonl"
-stop2() { # stop2 <DISP_NOW>: конец хода сессии CA2
+stop2() { # stop2 <DISP_NOW>: the end of a turn of session CA2
   DISP_NOW="$1" ev claude "{\"session_id\":\"$CA2\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CA2.jsonl\",\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"Готово\"}" "${Z[@]}"
 }
-prompt2() { # prompt2 <DISP_NOW>: новый ход сессии CA2
+prompt2() { # prompt2 <DISP_NOW>: a new turn of session CA2
   DISP_NOW="$1" ev claude "{\"session_id\":\"$CA2\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CA2.jsonl\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Опиши виджеты\"}" "${Z[@]}"
 }
-agent2() { # agent2 <id> <meta.json> <последняя запись журнала>
+agent2() { # agent2 <id> <meta.json> <last log record>
   printf '%s' "$2" >"$TA/agent-$1.meta.json"
   printf '%s\n%s\n' '{"type":"user"}' "$3" >"$TA/agent-$1.jsonl"
 }
@@ -1840,19 +1846,22 @@ stop2 22500
 settle
 check "агенты закончили, ход окончен" "done" "$(field "claude-$CA2" .status)"
 has "уведомление о конце хода — теперь" "закончил ход (8м)" "$(tail -n 1 "$NOTES")"
-# Агенту воркфлоу отметку не ставят: что он работает — только догадка, ход по ней не держим.
+# A workflow agent gets no mark: that it is working is only a guess, and the turn is not
+# held on it.
 prompt2 23000
 agent2 w1 '{"agentType":"general-purpose","name":"/code-review 61","requestShape":"background"}' "$TOOLREC"
 stop2 23300
 check "агент без отметки об окончании ход не держит" "done" "$(field "claude-$CA2" .status)"
-# Ход ждал агента, агент закончил, а Claude Code молчит: ход завершает сверка.
+# The turn waited for an agent, the agent finished, and Claude Code is silent: the sweep
+# ends the turn.
 prompt2 24000
 agent2 a3 '{"agentType":"Explore","description":"Find icons","requestShape":"background","toolUseId":"toolu_3"}' "$TOOLREC"
 printf '%s\n' "$ENDREC" >>"$TR/$CA2.jsonl"
 stop2 24300
 check "второй ход ждёт агента" "working" "$(field "claude-$CA2" .status)"
 agent2 a3 '{"agentType":"Explore","description":"Find icons","requestShape":"background","toolUseId":"toolu_3","finished":true}' "$ENDREC"
-# Claude Code продолжил ход сам и запустил долгую команду: хуков нет, пока она не доработает.
+# Claude Code went on with the turn by itself and started a long command: no hooks come
+# until it finishes.
 printf '%s\n' "$TOOLREC" >>"$TR/$CA2.jsonl"
 before="$(wc -l <"$NOTES")"
 DISP_NOW=$(($(date +%s) + 120)) "$DISP" ls >/dev/null
@@ -1864,7 +1873,7 @@ DISP_NOW=$(($(date +%s) + 120)) "$DISP" ls >/dev/null
 settle
 check "ответ закончен, Claude Code молчит: ход окончен сверкой" "done" "$(field "claude-$CA2" .status)"
 check "и об этом пришло уведомление" "$((before + 1))" "$(wc -l <"$NOTES")"
-# Codex: журнал дочернего агента ссылается на родительскую сессию.
+# Codex: the rollout of a child agent refers to the parent session.
 CX="019a0000-0000-7000-8000-0000000c0de9"
 ev codex "{\"session_id\":\"$CX\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Проверь ошибки\"}" "${Z[@]}"
 mkdir -p "$CODEX_HOME/sessions/2026/11/22"
@@ -1946,12 +1955,12 @@ check "и пришло одно уведомление о сбое" "$((before +
 has "уведомление со знаком сбоя" "⛔" "$(tail -n 1 "$NOTES")"
 
 echo "== 17. Claude: ход ждёт фоновую команду"
-# Claude Code перечисляет на конце хода фоновые задачи: когда они кончатся, он сам продолжит
-# ход уведомлением о задаче. Пока ход ждёт, он не окончен.
+# Claude Code lists the background tasks at the end of a turn: when they finish, it goes on
+# with the turn by itself, through a task notification. While the turn waits, it is not over.
 export DISP_NOW=26000
 CB3="abababab-8888-4888-8888-0000000b9f03"
 printf '%s\n' "{\"type\":\"user\",\"cwd\":\"$T/site-31\"}" "$ENDREC" >"$TR/$CB3.jsonl"
-ev3() { # ev3 <DISP_NOW> <событие> <поля JSON>: событие сессии CB3
+ev3() { # ev3 <DISP_NOW> <event> <JSON fields>: an event of session CB3
   DISP_NOW="$1" ev claude "{\"session_id\":\"$CB3\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CB3.jsonl\",\"hook_event_name\":\"$2\",$3}" "${Z[@]}"
 }
 SHELLTASK='{"id":"b2v6","type":"shell","status":"running","description":"Full checks for build 0.1.094","command":"make test"}'
@@ -1969,14 +1978,16 @@ check "напоминание о простое ожидание не преры
 ev3 26840 UserPromptSubmit '"prompt":"<task-notification> <task-id>b2v6</task-id> <status>completed</status> </task-notification>","origin":"system"'
 check "уведомление о задаче продолжает тот же ход" "26000" "$(field "claude-$CB3" .turn_started)"
 check "и не подменяет запрос человека" "Прогони проверки и закоммить" "$(field "claude-$CB3" .last_prompt)"
-# Фоновых задач было две: о второй уведомление приходит, пока Claude Code ещё отвечает.
+# There were two background tasks: the notification of the second comes while Claude Code
+# is still answering.
 ev3 26870 UserPromptSubmit '"prompt":"<task-notification> <task-id>b3k9</task-id> <status>completed</status> </task-notification>","origin":"system"'
 check "второе уведомление о задаче — тот же ход" "26000" "$(field "claude-$CB3" .turn_started)"
 ev3 26900 Stop '"last_assistant_message":"Закоммитил","background_tasks":[]'
 settle
 check "ход окончен" "done" "$(field "claude-$CB3" .status)"
 has "уведомление — за весь ход" "закончил ход (15м)" "$(tail -n 1 "$NOTES")"
-# Сервер в фоне не кончится: ход, ждущий дольше порога молчания, окончен сверкой.
+# A server in the background does not end: a turn that waits longer than the silence
+# threshold is ended by the sweep.
 ev3 27000 UserPromptSubmit '"prompt":"Подними сервер"'
 ev3 27300 Stop '"background_tasks":[{"id":"b7","type":"shell","status":"running","command":"npm run dev"}]'
 settle
