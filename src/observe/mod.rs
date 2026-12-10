@@ -31,6 +31,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
 use serde_json::{Map, Value};
 
 use crate::config::{self, Settings};
@@ -586,7 +587,8 @@ pub(crate) enum TurnEnd {
     Completed,
     /// `task_complete` with an error: its message and its kind (`codex_error_info`, such
     /// as `usage_limit_exceeded`), and when a spent usage limit is restored (unix
-    /// seconds), by the last count of tokens before the end that showed one spent.
+    /// seconds): as the message says ([`retry_at`]), or else as the counts of tokens
+    /// before the end show the limit behind it ([`limit_spent_until`]).
     Failed {
         message: String,
         kind: String,
@@ -640,9 +642,9 @@ fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
     if cut {
         lines.next();
     }
-    // Until when each usage limit (`limit_id`) is spent, by its latest count that shows
-    // its windows: a later count that shows it restored puts an earlier spent one aside.
-    let mut limits: HashMap<String, Option<i64>> = HashMap::new();
+    // Each usage limit (`limit_id`) as its latest count that shows its windows shows it:
+    // a later count that shows it restored puts an earlier spent one aside.
+    let mut limits: HashMap<String, Limit> = HashMap::new();
     for line in lines {
         let line = String::from_utf8_lossy(line);
         if !["rate_limits", "task_complete", "turn_aborted"]
@@ -665,8 +667,15 @@ fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
             if let Some(rates) = payload.get("rate_limits")
                 && let Some(spent) = spent_until(rates)
             {
-                let limit = rates.get("limit_id").and_then(Value::as_str);
-                limits.insert(limit.unwrap_or_default().to_string(), spent);
+                let text = |key: &str| {
+                    let value = rates.get(key).and_then(Value::as_str);
+                    value.unwrap_or_default().trim().to_string()
+                };
+                let limit = Limit {
+                    name: text("limit_name"),
+                    until: spent,
+                };
+                limits.insert(text("limit_id"), limit);
             }
             continue;
         }
@@ -692,16 +701,75 @@ fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
                     Some(Value::Object(kinds)) => kinds.keys().next().cloned().unwrap_or_default(),
                     _ => String::new(),
                 };
+                let written = record.get("timestamp").and_then(Value::as_str);
+                let resets_at =
+                    retry_at(&message, written).or_else(|| limit_spent_until(&limits, &message));
                 return Some(TurnEnd::Failed {
                     message,
                     kind,
-                    resets_at: limits.values().flatten().max().copied(),
+                    resets_at,
                 });
             }
             _ => {}
         }
     }
     None
+}
+
+/// What the counts of tokens of a rollout last showed about one usage limit: its name
+/// (`limit_name`), by which a failure names it, and until when it is spent, if it is.
+struct Limit {
+    name: String,
+    until: Option<i64>,
+}
+
+/// When failure `message` says to try again. Codex writes the time it knows into the
+/// message of a spent usage limit, in its local time: "… try again at Dec 10th, 2026
+/// 9:49 AM.", or only "9:49 AM" on the day it wrote the failure (`written`, the
+/// timestamp of the record).
+fn retry_at(message: &str, written: Option<&str>) -> Option<i64> {
+    const MARK: &str = "try again at ";
+    // The lower case of ASCII letters keeps the byte offsets of the message.
+    let at = message.to_ascii_lowercase().rfind(MARK)? + MARK.len();
+    let when = message[at..].trim().trim_end_matches('.');
+    let local = match when.split_once(',') {
+        Some((day, rest)) => {
+            // The day without its ordinal suffix: "Dec 10th" is "Dec 10".
+            let day = day.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            NaiveDateTime::parse_from_str(&format!("{day},{rest}"), "%b %d, %Y %I:%M %p").ok()?
+        }
+        None => {
+            let time = NaiveTime::parse_from_str(when, "%I:%M %p").ok()?;
+            let day = DateTime::parse_from_rfc3339(written?).ok()?;
+            day.with_timezone(&Local).date_naive().and_time(time)
+        }
+    };
+    Local
+        .from_local_datetime(&local)
+        .earliest()
+        .map(|time| time.timestamp())
+}
+
+/// Until when the usage limit behind failure `message` is spent, by the counts of
+/// tokens before it (`limits`), when it is clear which limit that is: the one the
+/// message names ("You've hit your usage limit for <name>. …"), or, when it names
+/// none, the only one spent. Several limits may be spent at once, each until its own
+/// time.
+fn limit_spent_until(limits: &HashMap<String, Limit>, message: &str) -> Option<i64> {
+    const MARK: &str = "usage limit for ";
+    if let Some(at) = message.find(MARK) {
+        let rest = &message[at + MARK.len()..];
+        let name = rest.split_once(". ").map_or(rest, |(name, _)| name).trim();
+        return limits
+            .iter()
+            .find(|(id, limit)| {
+                id.eq_ignore_ascii_case(name) || limit.name.eq_ignore_ascii_case(name)
+            })
+            .and_then(|(_, limit)| limit.until);
+    }
+    let mut spent = limits.values().filter_map(|limit| limit.until);
+    let only = spent.next();
+    if spent.next().is_some() { None } else { only }
 }
 
 /// What usage limit `limits` (`rate_limits` of a count of tokens) shows: `None` when it

@@ -57,6 +57,48 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
     let blank = line(r#"{"type":"token_count","rate_limits":{"limit_id":"codex","primary":null}}"#);
     let silent = count("codex", 100.0, 1796800000) + &blank + &failed_at("t8");
     assert_eq!(ended(&silent, "t8"), Some(1796800000));
+    // Two limits are spent until different times. The time comes from the failure, by
+    // the limit it names or by the time it says; a failure that tells neither has none.
+    let named = |id: &str, name: &str, at: i64| {
+        line(&format!(
+            r#"{{"type":"token_count","rate_limits":{{"limit_id":"{id}","limit_name":"{name}","primary":{{"used_percent":100.0,"resets_at":{at}}}}}}}"#
+        ))
+    };
+    let both =
+        named("code_review", "Code Review", 1797591600) + &named("premium", "Premium", 1797508800);
+    let failure = |turn: &str, message: &str| {
+        line(&format!(
+            r#"{{"type":"task_complete","turn_id":"{turn}","error":{{"message":"{message}","codex_error_info":"usage_limit_exceeded"}}}}"#
+        ))
+    };
+    let premium =
+        "You’ve hit your usage limit for Premium. Switch to another model now, or try again later.";
+    let log_named = both.clone() + &failure("t9", premium);
+    assert_eq!(ended(&log_named, "t9"), Some(1797508800));
+    let log_blind = both.clone() + &failure("t10", "You’ve hit your usage limit. Try again later.");
+    assert_eq!(ended(&log_blind, "t10"), None);
+    let local = |text: &str| {
+        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
+            .ok()
+            .and_then(|time| Local.from_local_datetime(&time).earliest())
+            .map(|time| time.timestamp())
+    };
+    let dated = "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 9:49 AM.";
+    let log_dated = both.clone() + &failure("t11", dated);
+    assert_eq!(ended(&log_dated, "t11"), local("2026-12-10 09:49"));
+    // Only the time, on the day the failure was written, by the local date of its record.
+    let written = Local
+        .from_local_datetime(&NaiveDateTime::new(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap_or_default(),
+            NaiveTime::from_hms_opt(16, 27, 44).unwrap_or_default(),
+        ))
+        .earliest()
+        .map(|time| time.to_rfc3339())
+        .unwrap_or_default();
+    let today = format!(
+        r#"{{"timestamp":"{written}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t12","error":{{"message":"You’ve hit your usage limit. Try again at 11:05 PM.","codex_error_info":"usage_limit_exceeded"}}}}}}"#
+    ) + "\n";
+    assert_eq!(ended(&(both + &today), "t12"), local("2026-12-09 23:05"));
     // Another turn ended, or none.
     assert_eq!(turn_end_in(log.as_bytes(), false, "t2"), None);
     let completed = line(r#"{"type":"task_complete","turn_id":"t3","last_agent_message":"ok"}"#);
