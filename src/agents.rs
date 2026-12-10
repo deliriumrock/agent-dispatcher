@@ -205,9 +205,13 @@ const TURN_END_QUIET_SEC: i64 = 5;
 /// How the current turn of Codex session `session` ended, when Codex ended it with no
 /// hook: with an error, such as a spent usage limit. Only a session that still works or
 /// waits, knows its turn (`Session::turn_id`) and has said nothing for
-/// `TURN_END_QUIET_SEC` is looked at, in its rollout (`Session::transcript`).
+/// `TURN_END_QUIET_SEC` is looked at, in its rollout (`Session::transcript`). A session
+/// that waits for a child agent after the end of its own turn (`Session::turn_over`) is
+/// not: the hook has ended that turn already, and the child's request closes by the
+/// child's own turn (`close_asks`).
 fn own_turn_end(session: &Session, now: i64) -> Option<observe::TurnEnd> {
     if !matches!(session.status, Status::Working | Status::Waiting)
+        || session.turn_over
         || session.turn_id.is_empty()
         || now - session.updated < TURN_END_QUIET_SEC
     {
@@ -264,9 +268,11 @@ fn end_turn(
             kind,
             resets_at,
         } => {
+            // A limit restored by now is spent again, until a time Codex did not count.
+            let resets_at = resets_at.filter(|at| *at > now);
             payload.insert(
                 "error".to_string(),
-                failure_text(message, kind, *resets_at).into(),
+                failure_text(message, kind, resets_at).into(),
             );
             Action::Fail
         }
@@ -1226,9 +1232,12 @@ mod tests {
         let resets = now + 3_600;
         let line =
             |payload: String| format!(r#"{{"type":"event_msg","payload":{payload}}}"#) + "\n";
-        let spent = line(format!(
-            r#"{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":100.0,"resets_at":{resets}}}}}}}"#
-        ));
+        let spent_until = |at: i64| {
+            line(format!(
+                r#"{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":100.0,"resets_at":{at}}}}}}}"#
+            ))
+        };
+        let spent = spent_until(resets);
         let complete = |turn: &str, error: &str| {
             line(format!(
                 r#"{{"type":"task_complete","turn_id":"{turn}","last_agent_message":null,"error":{error}}}"#
@@ -1261,6 +1270,13 @@ mod tests {
                 start("t5") + &complete("t5", r#""stream disconnected""#),
                 60,
             ),
+            // The limit was counted as spent until a time that has passed.
+            (
+                "stale",
+                "t7",
+                start("t7") + &spent_until(now - 3_600) + &complete("t7", limit),
+                60,
+            ),
         ];
         for (id, turn, log, quiet) in &cases {
             let rollout = scratch.write(&format!("codex/rollout-{id}.jsonl"), log);
@@ -1277,11 +1293,49 @@ mod tests {
             };
             assert!(store::write_session(&store.session_file("codex", id), &session).is_ok());
         }
+        // The session ended its turn with the hook while a child agent asked: it waits
+        // for the child, and the end of its own turn in the rollout is not news.
+        let over = Session {
+            agent: "codex".to_string(),
+            session_id: "over".to_string(),
+            status: Status::Waiting,
+            turn_over: true,
+            asks: [("child-1".to_string(), "permission".to_string())].into(),
+            turn_id: "t6".to_string(),
+            turn_started: Some(now - 600),
+            done_at: Some(now - 60),
+            started: now - 900,
+            updated: now - 60,
+            rev: 4,
+            transcript: Some(
+                scratch
+                    .write(
+                        "codex/rollout-over.jsonl",
+                        &(start("t6") + &complete("t6", "null")),
+                    )
+                    .display()
+                    .to_string(),
+            ),
+            ..Session::default()
+        };
+        assert!(store::write_session(&store.session_file("codex", "over"), &over).is_ok());
         sweep_at(&store, &settings, now, &scratch.0.join("codex"));
         let state = |id: &str| {
             let session = store::read_session(&store.session_file("codex", id)).unwrap_or_default();
             (session.status, session.detail)
         };
+        let waits = store::read_session(&store.session_file("codex", "over")).unwrap_or_default();
+        assert_eq!(
+            (waits.status, waits.rev, waits.done_at, waits.updated),
+            (Status::Waiting, 4, Some(now - 60), now - 60)
+        );
+        assert_eq!(
+            state("stale"),
+            (
+                Status::Error,
+                failure_text("", "usage_limit_exceeded", None)
+            )
+        );
         let until = crate::text::local_time(resets, "%d.%m %H:%M");
         let (status, detail) = state("limit");
         assert_eq!(status, Status::Error);

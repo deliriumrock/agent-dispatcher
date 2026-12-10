@@ -33,6 +33,30 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
             resets_at: Some(1796888967),
         })
     );
+    // The limit was restored since it was spent: until when it was spent is past news. A
+    // count of another limit with its windows does not restore this one.
+    let count = |limit: &str, used: f64, at: i64| {
+        line(&format!(
+            r#"{{"type":"token_count","rate_limits":{{"limit_id":"{limit}","primary":{{"used_percent":{used},"resets_at":{at}}},"secondary":null}}}}"#
+        ))
+    };
+    let failed_at = |turn: &str| {
+        line(&format!(
+            r#"{{"type":"task_complete","turn_id":"{turn}","error":{{"message":"limit","codex_error_info":"usage_limit_exceeded"}}}}"#
+        ))
+    };
+    let restored = count("codex", 100.0, 1796800000) + &count("codex", 10.0, 1796900000);
+    let ended = |log: &str, turn: &str| match turn_end_in(log.as_bytes(), false, turn) {
+        Some(TurnEnd::Failed { resets_at, .. }) => resets_at,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ended(&(restored + &failed_at("t6")), "t6"), None);
+    let premium = count("codex", 100.0, 1796800000) + &count("premium", 5.0, 1796900000);
+    assert_eq!(ended(&(premium + &failed_at("t7")), "t7"), Some(1796800000));
+    // A count of the same limit that shows none of its windows tells nothing about it.
+    let blank = line(r#"{"type":"token_count","rate_limits":{"limit_id":"codex","primary":null}}"#);
+    let silent = count("codex", 100.0, 1796800000) + &blank + &failed_at("t8");
+    assert_eq!(ended(&silent, "t8"), Some(1796800000));
     // Another turn ended, or none.
     assert_eq!(turn_end_in(log.as_bytes(), false, "t2"), None);
     let completed = line(r#"{"type":"task_complete","turn_id":"t3","last_agent_message":"ok"}"#);

@@ -173,9 +173,6 @@ pub fn step(
         s.branch = ctx.branch.clone();
     }
     s.place = ctx.place.clone();
-    if !ctx.transcript.is_empty() {
-        s.transcript = Some(ctx.transcript.clone());
-    }
     // An event of agy whose hook did not find its agy drops the recorded one: an agy that
     // has exited since must not close the session this event shows to be alive.
     if ctx.process.is_some() || ctx.agent == antigravity::AGENT {
@@ -214,9 +211,14 @@ pub fn step(
     // The thread behind the event: the `agent_id` of a child agent, or empty for the
     // session itself.
     let thread = text_of(payload, &["agent_id"]);
-    // The turn the session's own agent is in: Codex names it in every hook of its own
-    // thread, and a prompt without one starts a turn whose name is not known.
+    // The rollout and the turn of the session's own agent: Codex names both in every hook
+    // of its own thread, while a hook of a child agent names the child's rollout and turn.
+    // The sweep reads that rollout for the end of that turn, so the two stay a pair. A
+    // prompt without a turn starts one whose name is not known.
     if thread.is_empty() {
+        if !ctx.transcript.is_empty() {
+            s.transcript = Some(ctx.transcript.clone());
+        }
         let turn = text_of(payload, &["turn_id"]);
         if !turn.is_empty() {
             s.turn_id = turn;
@@ -1204,21 +1206,26 @@ mod tests {
 
     #[test]
     fn the_own_turn_of_a_codex_session_is_kept() {
+        let in_rollout = |now: i64, rollout: &str| Context {
+            transcript: rollout.to_string(),
+            ..codex(now)
+        };
         let prompt = apply(
             None,
             "UserPromptSubmit",
             json!({"prompt": "x", "turn_id": "t1"}),
-            &codex(1000),
+            &in_rollout(1000, "/r/parent.jsonl"),
         );
         assert_eq!(prompt.state.turn_id, "t1");
-        // A child agent is in a turn of its own thread.
+        // A child agent is in a turn of its own thread, written to a rollout of its own.
         let child = apply(
             Some(&prompt.state),
             "PostToolUse",
             json!({"agent_id": "child-1", "turn_id": "c9"}),
-            &codex(1010),
+            &in_rollout(1010, "/r/child.jsonl"),
         );
         assert_eq!(child.state.turn_id, "t1");
+        assert_eq!(child.state.transcript.as_deref(), Some("/r/parent.jsonl"));
         let own = apply(
             Some(&child.state),
             "PostToolUse",

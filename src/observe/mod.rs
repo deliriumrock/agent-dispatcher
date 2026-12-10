@@ -640,7 +640,9 @@ fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
     if cut {
         lines.next();
     }
-    let mut resets_at = None;
+    // Until when each usage limit (`limit_id`) is spent, by its latest count that shows
+    // its windows: a later count that shows it restored puts an earlier spent one aside.
+    let mut limits: HashMap<String, Option<i64>> = HashMap::new();
     for line in lines {
         let line = String::from_utf8_lossy(line);
         if !["rate_limits", "task_complete", "turn_aborted"]
@@ -660,8 +662,11 @@ fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
         };
         let kind = payload.get("type").and_then(Value::as_str);
         if kind == Some("token_count") {
-            if let Some(at) = payload.get("rate_limits").and_then(spent_until) {
-                resets_at = Some(at);
+            if let Some(rates) = payload.get("rate_limits")
+                && let Some(spent) = spent_until(rates)
+            {
+                let limit = rates.get("limit_id").and_then(Value::as_str);
+                limits.insert(limit.unwrap_or_default().to_string(), spent);
             }
             continue;
         }
@@ -690,7 +695,7 @@ fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
                 return Some(TurnEnd::Failed {
                     message,
                     kind,
-                    resets_at,
+                    resets_at: limits.values().flatten().max().copied(),
                 });
             }
             _ => {}
@@ -699,12 +704,20 @@ fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
     None
 }
 
-/// When the usage limits in `limits` (`rate_limits` of a count of tokens) that are spent
-/// are restored: the latest of them, or `None` when none is spent.
-fn spent_until(limits: &Value) -> Option<i64> {
-    ["primary", "secondary"]
+/// What usage limit `limits` (`rate_limits` of a count of tokens) shows: `None` when it
+/// shows none of its windows, as a count of another limit may; otherwise when its spent
+/// windows are restored, the latest of them, or `Some(None)` when none is spent.
+fn spent_until(limits: &Value) -> Option<Option<i64>> {
+    let windows: Vec<&Value> = ["primary", "secondary"]
         .iter()
         .filter_map(|window| limits.get(window))
+        .filter(|window| window.is_object())
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let spent = windows
+        .into_iter()
         .filter(|window| {
             window
                 .get("used_percent")
@@ -712,7 +725,8 @@ fn spent_until(limits: &Value) -> Option<i64> {
                 .is_some_and(|used| used >= 100.0)
         })
         .filter_map(|window| window.get("resets_at").and_then(Value::as_i64))
-        .max()
+        .max();
+    Some(spent)
 }
 
 /// The turn that a line of a Codex rollout ends: `turn_id` of `task_complete` or

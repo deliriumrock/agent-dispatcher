@@ -601,6 +601,8 @@ ce() { # ce <DISP_NOW> <event> <JSON fields>: an event of session CE
 }
 ce 22500 UserPromptSubmit '"prompt":"Сделай ревью","turn_id":"u-1"'
 ce 22510 PostToolUse '"tool_name":"exec_command","turn_id":"u-1"'
+# A tool of a child agent names the child's rollout: the session keeps its own.
+DISP_NOW=22512 ev codex "{\"session_id\":\"$CE\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$CODEX_HOME/sessions/2026/11/22/rollout-2026-11-22T11-01-00-ce-child.jsonl\",\"hook_event_name\":\"PostToolUse\",\"agent_id\":\"ce-child\",\"agent_type\":\"default\",\"tool_name\":\"exec_command\",\"turn_id\":\"c-1\"}" "${Z[@]}"
 printf '%s\n' '{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":100.0,"resets_at":1796888967}}}}' >>"$CER"
 DISP_NOW=22520 "$DISP" ls >/dev/null
 check "ход Codex идёт, журнал о конце молчит: работает" "working/u-1" "$(field "codex-$CE" '"\(.status)/\(.turn_id)"')"
