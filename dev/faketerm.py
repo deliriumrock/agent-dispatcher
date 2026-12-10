@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Поддельный терминал для zellij: клиент в псевдотерминале, который отвечает на запросы
-как терминал с Kitty graphics protocol и пишет в файл всё, что zellij ему присылает.
+"""A fake terminal for zellij: a client in a pseudo-terminal that answers queries like a
+terminal with the Kitty graphics protocol and writes to a file everything zellij sends it.
 
-Так видно без настоящего экрана, какие картинки и куда zellij передаёт наружу.
-Использование: faketerm.py <сессия> <колонок> <строк> <секунд> <файл-журнал>
-Клиент отключается раньше, если рядом с журналом появляется файл <журнал>.stop.
+This shows, without a real screen, which images zellij passes out and where.
+Usage: faketerm.py <session> <columns> <rows> <seconds> <log-file>
+The client disconnects earlier if a file <log>.stop appears next to the log.
 """
 import fcntl
 import os
@@ -69,13 +69,14 @@ def main() -> int:
                     item.split(b"=", 1) for item in match.group(1).split(b",") if b"=" in item
                 )
                 quiet = keys.get(b"q", b"0")
-                # Ответ положен на запрос и на последний кусок передачи, если его не заглушили.
+                # A reply is due to a query and to the last chunk of a transfer, unless it
+                # was silenced.
                 final = keys.get(b"m", b"0") == b"0"
                 if quiet == b"0" and final and (b"i" in keys or keys.get(b"a") == b"q"):
                     os.write(fd, b"\x1b_Gi=%s;OK\x1b\\" % keys.get(b"i", b"0"))
             pending = pending[consumed:]
-    # Клиент zellij на SIGTERM отвечает не всегда: закрываем терминал и, если он
-    # за секунду не вышел, убиваем.
+    # The zellij client does not always respond to SIGTERM: close the terminal and, if the
+    # client has not exited within a second, kill it.
     os.close(fd)
     os.kill(pid, 15)
     for _ in range(10):

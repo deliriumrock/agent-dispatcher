@@ -1,11 +1,12 @@
-//! Меню значка из модели `Tray`.
+//! The icon menu from the `Tray` model.
 
 use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 
 use crate::model::{Action, Tray};
 use disp::{t, tr};
 
-/// Строит меню: сводка, группы сессий с подменю, внизу — панель и выход.
+/// Builds the menu: the summary, the session groups with submenus, and at the bottom the
+/// panel and the exit.
 pub fn build(tray: &Tray) -> Result<Menu, String> {
     build_menu(tray).map_err(|err| {
         tr!("menu not built: {err}", "меню не построено: {err}", "меню не побудовано: {err}")
@@ -52,18 +53,18 @@ fn build_menu(tray: &Tray) -> tray_icon::menu::Result<Menu> {
     Ok(menu)
 }
 
-/// Неактивная строка со сведениями.
+/// An inactive line with information.
 fn note(text: &str) -> MenuItem {
     MenuItem::new(literal(text), false, None)
 }
 
-/// Кнопка с действием.
+/// A button with an action.
 fn button(label: &str, action: &Action) -> MenuItem {
     MenuItem::with_id(action.id(), literal(label), true, None)
 }
 
-/// Текст пункта как есть: `&` в меню отмечает клавишу быстрого выбора, а `&&` —
-/// это сам знак.
+/// The item text as it is: in a menu `&` marks the accelerator key, and `&&` is the sign
+/// itself.
 fn literal(text: &str) -> String {
     text.replace('&', "&&")
 }

@@ -1,7 +1,7 @@
-//! Хранилище: файлы сессий, блокировка и журнал смен статуса.
+//! The store: session files, the lock and the journal of status changes.
 //!
-//! Запись атомарная (временный файл и переименование), поэтому читать файлы можно
-//! в любой момент. Блокировка общая с bash-версией: тот же файл и тот же `flock`.
+//! Writes are atomic (a temporary file and a rename), so the files can be read at any
+//! moment. The lock is shared with the bash version: the same file and the same `flock`.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
@@ -17,49 +17,49 @@ use crate::config::Paths;
 use crate::error::Result;
 use crate::model::Session;
 
-/// Сколько ждать блокировку, прежде чем работать без неё.
+/// How long to wait for the lock before working without it.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
-/// Запись журнала: смена статуса сессии.
+/// A journal entry: a status change of a session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JournalEvent {
-    /// Время события.
+    /// The time of the event.
     #[serde(default)]
     pub ts: i64,
-    /// Агент.
+    /// The agent.
     #[serde(default)]
     pub agent: String,
-    /// Полный идентификатор сессии.
+    /// The full session id.
     #[serde(default)]
     pub sid: String,
-    /// Подпись задачи.
+    /// The task label.
     #[serde(default)]
     pub task: String,
-    /// Где шла сессия.
+    /// Where the session ran.
     #[serde(default, rename = "where")]
     pub place: String,
-    /// Прежний статус; `new` для только что появившейся сессии.
+    /// The previous status; `new` for a session that has just appeared.
     #[serde(default)]
     pub from: String,
-    /// Новый статус; `ended` при закрытии сессии.
+    /// The new status; `ended` when the session closes.
     #[serde(default)]
     pub to: String,
 }
 
-/// Доступ к файлам состояния.
+/// Access to the state files.
 #[derive(Clone, Debug)]
 pub struct Store {
-    /// Пути к файлам диспетчера.
+    /// The paths to the dispatcher's files.
     pub paths: Paths,
 }
 
 impl Store {
-    /// Хранилище по заданным путям.
+    /// A store at the given paths.
     pub fn new(paths: Paths) -> Self {
         Store { paths }
     }
 
-    /// Создаёт каталоги состояния, закрытые от других пользователей.
+    /// Creates the state directories, closed to other users.
     pub fn ensure_dirs(&self) -> Result<()> {
         DirBuilder::new()
             .recursive(true)
@@ -68,12 +68,12 @@ impl Store {
         Ok(())
     }
 
-    /// Файл сессии агента.
+    /// The session file of an agent.
     pub fn session_file(&self, agent: &str, sid: &str) -> PathBuf {
         self.paths.sessions.join(format!("{agent}-{sid}.json"))
     }
 
-    /// Все файлы сессий по алфавиту.
+    /// All session files in alphabetical order.
     pub fn files(&self) -> Vec<PathBuf> {
         let Ok(entries) = fs::read_dir(&self.paths.sessions) else {
             return Vec::new();
@@ -86,7 +86,7 @@ impl Store {
         files
     }
 
-    /// Все читаемые сессии вместе с путями к их файлам. Битые файлы пропускаются.
+    /// All readable sessions with the paths to their files. Broken files are skipped.
     pub fn all(&self) -> Vec<(PathBuf, Session)> {
         self.files()
             .into_iter()
@@ -94,9 +94,9 @@ impl Store {
             .collect()
     }
 
-    /// Берёт общую блокировку состояния. Если за три секунды не удалось, возвращает
-    /// файл без блокировки: событие лучше обработать без неё, чем потерять.
-    /// Блокировка снимается, когда возвращённый файл закрывается.
+    /// Takes the shared lock of the state. If that fails within three seconds, returns the
+    /// file without the lock: an event is better handled without it than lost.
+    /// The lock is released when the returned file is closed.
     pub fn lock(&self) -> Option<File> {
         let file = open_lock(&self.paths.lock())?;
         let _ = acquire(&file, LOCK_WAIT);
@@ -115,9 +115,9 @@ impl Store {
         acquire(&file, wait).then_some(file)
     }
 
-    /// Замок значка в трее: его держит запущенный `disp-tray`, чтобы второй не появился.
-    /// `Ok(None)` — замок уже держит другой процесс. Замок снимается, когда возвращённый
-    /// файл закрывается, в том числе при падении процесса.
+    /// The lock of the tray icon: a running `disp-tray` holds it so that a second one does
+    /// not appear. `Ok(None)`: another process already holds the lock. The lock is released
+    /// when the returned file is closed, including when the process crashes.
     pub fn tray_lock(&self) -> Result<Option<File>> {
         self.ensure_dirs()?;
         let file = OpenOptions::new()
@@ -133,7 +133,7 @@ impl Store {
         }
     }
 
-    /// Дописывает запись в журнал смен статуса.
+    /// Appends an entry to the journal of status changes.
     pub fn append_event(&self, event: &JournalEvent) -> Result<()> {
         let mut line = serde_json::to_string(event)?;
         line.push('\n');
@@ -147,11 +147,12 @@ impl Store {
     }
 }
 
-/// Отпечаток каталога сессий: имена файлов, время изменения и размер.
+/// A fingerprint of the sessions directory: file names, modification times and sizes.
 pub type Signature = Vec<(OsString, Option<SystemTime>, u64)>;
 
-/// Отпечаток каталога сессий. Файлы сессий заменяются целиком, поэтому любое событие
-/// агента меняет время изменения файла: по отпечатку видно, пора ли перечитывать.
+/// The fingerprint of the sessions directory. Session files are replaced as a whole, so any
+/// event of an agent changes the modification time of a file: the fingerprint shows whether
+/// it is time to read them again.
 pub fn dir_signature(dir: &Path) -> Signature {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -168,19 +169,19 @@ pub fn dir_signature(dir: &Path) -> Signature {
     files
 }
 
-/// Время изменения и размер файла; `None`, если файла нет.
+/// The modification time and size of a file; `None` if there is no file.
 pub fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = fs::metadata(path).ok()?;
     Some((meta.modified().ok()?, meta.len()))
 }
 
-/// Читает файл сессии. `None`, если файла нет или это не запись сессии.
+/// Reads a session file. `None` if there is no file or it is not a session record.
 pub fn read_session(path: &Path) -> Option<Session> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Атомарно записывает файл сессии с правами 600.
+/// Writes a session file atomically with mode 600.
 pub fn write_session(path: &Path, session: &Session) -> Result<()> {
     let mut line = serde_json::to_string(session)?;
     line.push('\n');

@@ -1,17 +1,18 @@
-//! Агенты, которых запускает сессия: субагенты Claude Code и дочерние агенты Codex.
+//! The agents a session starts: Claude Code subagents and Codex child agents.
 //!
-//! Claude Code кладёт рядом с транскриптом сессии каталог `<сессия>/subagents/`. В нём на
-//! каждого агента `agent-<id>.meta.json` (тип, описание, фоновый ли, а по окончании —
-//! `"finished": true`) и транскрипт агента `agent-<id>.jsonl`. Codex пишет журнал
-//! дочернего агента как журнал отдельной сессии со ссылкой на родительскую
-//! (`observe::codex_children`).
+//! Claude Code puts the directory `<session>/subagents/` next to the session transcript. It
+//! holds, for each agent, `agent-<id>.meta.json` (the type, the description, whether it runs
+//! in the background, and `"finished": true` once it ends) and the agent transcript
+//! `agent-<id>.jsonl`. Codex writes the rollout of a child agent as the rollout of a separate
+//! session with a link to the parent one (`observe::codex_children`).
 //!
-//! Сверка (`observe::sync`) раз в несколько секунд обновляет у открытых сессий список
-//! агентов: те, что работали в текущем ходе, и те, что ещё работают. Хук на конце хода
-//! Claude Code смотрит, не ждёт ли тот своих фоновых агентов (`waiting_for`) или других
-//! фоновых задач (`Session::held`): тогда ход не окончен. Когда они закончат, Claude Code
-//! сам продолжит ход; если же он молчит, а его транскрипт кончается концом ответа, ход
-//! завершает сверка (`finish`).
+//! Every few seconds the sweep (`observe::sync`) updates the list of agents of the open
+//! sessions: those that worked in the current turn and those still working. The hook at
+//! the end of a Claude Code turn checks whether the turn waits for its background agents
+//! (`waiting_for`) or other background tasks (`Session::held`): then the turn is not over.
+//! When they finish, Claude Code goes on with the turn by itself; if it stays silent
+//! instead, and its transcript ends with the end of an answer, the sweep ends the turn
+//! (`finish`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -33,19 +34,19 @@ use crate::procs;
 use crate::store::{self, Store};
 use crate::tr;
 
-/// Сколько законченных агентов одной сессии помнить: у ревью кода их бывает несколько
-/// десятков. Работающие помнятся все.
+/// How many finished agents of one session to remember: a code review can have a few dozen
+/// of them. All working ones are remembered.
 const KEEP: usize = 20;
-/// Сколько секунд после конца последнего фонового агента ждать, что Claude Code сам
-/// продолжит ход, прежде чем завершить его сверкой.
+/// How many seconds after the end of the last background agent to wait for Claude Code to
+/// go on with the turn by itself, before the sweep ends the turn.
 const GRACE_SEC: i64 = 60;
-/// Сколько байт с конца транскрипта агента просматривать в поисках его последней записи.
+/// How many bytes from the end of an agent transcript to look through for its last record.
 const LOG_TAIL: u64 = 64 * 1024;
-/// То же для транскрипта самой сессии: после конца ответа Claude Code дописывает в него
-/// служебные записи на десятки килобайт.
+/// The same for the transcript of the session itself: after the end of an answer Claude Code
+/// appends service records of tens of kilobytes to it.
 const TRANSCRIPT_TAIL: u64 = 512 * 1024;
 
-/// Обновляет списки агентов у открытых сессий на этой машине.
+/// Updates the lists of agents of the open sessions on this machine.
 pub fn sweep(store: &Store) {
     let settings = Settings::load(&store.paths.conf_file);
     sweep_at(store, &settings, config::now(), &codex_home());
@@ -137,10 +138,10 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
             continue;
         }
         let _lock = store.lock();
-        // Под блокировкой перечитываем: сессию мог только что обновить хук.
+        // Reread under the lock: a hook may have just updated the session.
         if let Some(mut fresh) = store::read_session(&file).filter(tracked) {
             fresh.agents = agents;
-            // Не удалось записать — попробуем на следующей сверке.
+            // Could not write: try again on the next sweep.
             let _ = store::write_session(&file, &fresh);
         }
     }
@@ -319,26 +320,27 @@ fn failure_text(message: &str, kind: &str, until: Option<&str>) -> String {
     }
 }
 
-/// Агент, каким его видно по файлам, и ставит ли ему Claude Code отметку об окончании.
+/// An agent as its files show it, and whether Claude Code puts an end mark on it.
 #[derive(Clone, Debug)]
 struct Found {
     agent: SubAgent,
     marked: bool,
 }
 
-/// Ход ждал фоновой работы, она кончилась, а Claude Code уже `GRACE_SEC` молчит и сам
-/// ход не продолжил.
+/// The turn waited for background work, the work has ended, and Claude Code has been silent
+/// for `GRACE_SEC` already without going on with the turn by itself.
 ///
-/// Что кончились агенты, видно по их файлам. Другие фоновые задачи (`Session::held`) —
-/// команды, мониторы, воркфлоу — отметок не оставляют: пока Claude Code не продолжил ход,
-/// они считаются идущими. Ход, который ждёт их дольше порога молчания `stale`, ждёт того,
-/// что само не кончится, — например, запущенного в фоне сервера: он окончен.
+/// That the agents have ended is seen from their files. Other background tasks
+/// (`Session::held`), such as commands, monitors and workflows, leave no marks: until Claude
+/// Code goes on with the turn, they count as running. A turn that waits for them longer than
+/// the silence threshold `stale` waits for something that will not end by itself, such as a
+/// server started in the background: the turn is over.
 ///
-/// Хуков, по которым видно, что Claude Code продолжил ход, может не быть долго: о начале
-/// своего инструмента он не сообщает, а о конце сообщит, только когда, например, тесты
-/// доработают. Поэтому молчание проверяется и по транскрипту сессии: он не менялся
-/// `GRACE_SEC`, и последняя запись разговора в нём — конец ответа, а не вызов
-/// инструмента или начатый ответ.
+/// For a long time there may be no hook that shows Claude Code went on with the turn: it
+/// does not report the start of its tool, and reports the end only when, for example, the
+/// tests finish. So the silence is also checked by the session transcript: it has not
+/// changed for `GRACE_SEC`, and its last conversation record is the end of an answer, not a
+/// tool call or a started answer.
 fn held_too_long(session: &Session, found: &[Found], now: i64, stale: i64) -> bool {
     let Some(awaiting) = session.awaiting else {
         return false;
@@ -839,7 +841,8 @@ fn finish(
         notify_min_sec: settings.int("DISP_NOTIFY_MIN_SEC", 120),
         ..Context::default()
     };
-    // Задачи, которых ход так и не дождался, ещё идут: уведомление скажет, сколько их.
+    // The tasks the turn never waited out are still running: the notification says how
+    // many there are.
     let mut payload = serde_json::Map::new();
     if old.held > 0 {
         payload.insert("background_tasks".to_string(), old.held.into());
@@ -863,27 +866,29 @@ fn finish(
 }
 
 impl Found {
-    /// Держит ли агент ход родителя: фоновый, работает, и Claude Code ставит ему отметку
-    /// об окончании. Остальным (агентам воркфлоу, старым версиям) отметку не ставят, и
-    /// их «работает» — только догадка по свежести журнала: ход по ней не держим.
+    /// Whether the agent holds the turn of its parent: it runs in the background, it is
+    /// working, and Claude Code puts an end mark on it. The others (workflow agents, old
+    /// versions) get no mark, and their "working" is only a guess from how fresh the log
+    /// is: the turn is not held by it.
     fn holds(&self) -> bool {
         self.marked && self.agent.background && self.agent.running
     }
 }
 
-/// Сессия, за агентами которой следим: открытая и не в контейнере.
+/// A session whose agents are tracked: open and not in a container.
 fn tracked(session: &Session) -> bool {
     !session.ended && !session.accepted && session.container.is_none()
 }
 
-/// Начало текущего хода сессии, а без него — начало самой сессии.
+/// The start of the current turn of the session, or without one, the start of the session
+/// itself.
 fn turn_start(session: &Session) -> i64 {
     session.turn_started.unwrap_or(session.started)
 }
 
-/// Агенты для показа: работающие и те, что работали с начала хода `turn`, по времени
-/// запуска. Работающие остаются все: по ним видно, что работа идёт. Законченных — не
-/// больше, чем помещается до `KEEP`, раньше уходят старые.
+/// The agents to show: the working ones and those that worked since the start of turn
+/// `turn`, by start time. All working ones stay: they show that work is going on. No more
+/// finished ones stay than fit up to `KEEP`; the older ones go first.
 fn keep(mut found: Vec<SubAgent>, turn: i64) -> Vec<SubAgent> {
     found.retain(|agent| agent.running || agent.updated >= turn);
     found.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.id.cmp(&b.id)));
@@ -900,9 +905,9 @@ fn keep(mut found: Vec<SubAgent>, turn: i64) -> Vec<SubAgent> {
     found
 }
 
-/// Сколько фоновых агентов Claude Code держат ход сессии с транскриптом `transcript`
-/// (см. `Found::holds`). Пока они работают, ход не окончен: когда они закончат, Claude
-/// Code продолжит его сам.
+/// How many background Claude Code agents hold the turn of the session with transcript
+/// `transcript` (see `Found::holds`). While they work, the turn is not over: when they
+/// finish, Claude Code goes on with it by itself.
 pub fn waiting_for(transcript: &str, now: i64, stale: i64) -> usize {
     if transcript.is_empty() {
         return 0;
@@ -913,7 +918,7 @@ pub fn waiting_for(transcript: &str, now: i64, stale: i64) -> usize {
         .count()
 }
 
-/// Субагенты сессии Claude Code с транскриптом `transcript`.
+/// The subagents of the Claude Code session with transcript `transcript`.
 pub fn claude(transcript: &Path, now: i64, stale: i64) -> Vec<SubAgent> {
     claude_found(transcript, now, stale)
         .into_iter()
@@ -921,10 +926,10 @@ pub fn claude(transcript: &Path, now: i64, stale: i64) -> Vec<SubAgent> {
         .collect()
 }
 
-/// Субагенты сессии Claude Code. Агент без отметки об окончании считается работающим,
-/// пока его последняя запись — не конец ответа и транскрипт менялся не дольше `stale`
-/// секунд назад: так агенты, которым отметку не ставят, и упавший Claude Code не
-/// оставляют вечно работающих агентов.
+/// The subagents of a Claude Code session. An agent without an end mark counts as working
+/// while its last record is not the end of an answer and its transcript changed no more
+/// than `stale` seconds ago: this way neither the agents that get no mark nor a crashed
+/// Claude Code leave agents working forever.
 fn claude_found(transcript: &Path, now: i64, stale: i64) -> Vec<Found> {
     let dir = transcript.with_extension("").join("subagents");
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -944,7 +949,7 @@ fn claude_found(transcript: &Path, now: i64, stale: i64) -> Vec<Found> {
         .collect()
 }
 
-/// Субагент Claude Code по его файлам в каталоге `dir`.
+/// A Claude Code subagent by its files in the directory `dir`.
 fn claude_agent(dir: &Path, id: String, now: i64, stale: i64) -> Option<Found> {
     let meta_path = dir.join(format!("agent-{id}.meta.json"));
     let meta: Value = serde_json::from_slice(&fs::read(&meta_path).ok()?).ok()?;
@@ -976,14 +981,14 @@ fn claude_agent(dir: &Path, id: String, now: i64, stale: i64) -> Option<Found> {
         id,
         transcript: None,
     };
-    // Отметку об окончании Claude Code ставит агентам, запущенным инструментом Agent:
-    // у них в meta.json есть `toolUseId`.
+    // Claude Code puts the end mark on agents started by the Agent tool: their meta.json
+    // has `toolUseId`.
     let marked = meta.get("toolUseId").is_some_and(Value::is_string);
     Some(Found { agent, marked })
 }
 
-/// Закончен ли ответ: последняя запись разговора в последних `tail` байтах транскрипта
-/// `log` — ответ модели с `stop_reason: end_turn`, после которого ничего не пришло.
+/// Whether the answer is finished: the last conversation record in the last `tail` bytes of
+/// transcript `log` is a model answer with `stop_reason: end_turn`, with nothing after it.
 fn answered(log: &Path, tail: u64) -> bool {
     let (lines, _) = observe::tail_lines(log, tail);
     for line in lines.iter().rev() {
@@ -1004,19 +1009,19 @@ fn answered(log: &Path, tail: u64) -> bool {
     false
 }
 
-/// Каталог Codex: `$CODEX_HOME` или `~/.codex`.
+/// The Codex directory: `$CODEX_HOME` or `~/.codex`.
 fn codex_home() -> PathBuf {
     env_nonempty("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env_nonempty("HOME").unwrap_or_default()).join(".codex"))
 }
 
-/// Время изменения файла, unix-секунды.
+/// The modification time of a file, unix seconds.
 pub(crate) fn modified(path: &Path) -> Option<i64> {
     unix(fs::metadata(path).ok()?.modified().ok()?)
 }
 
-/// Время создания файла, unix-секунды, если файловая система его хранит.
+/// The creation time of a file, unix seconds, if the file system stores it.
 pub(crate) fn created(path: &Path) -> Option<i64> {
     unix(fs::metadata(path).ok()?.created().ok()?)
 }
@@ -1030,7 +1035,7 @@ mod tests {
     use super::*;
     use crate::config::Paths;
 
-    /// Каталог с файлами во временном каталоге системы.
+    /// A directory with files in the system temporary directory.
     struct Scratch(PathBuf);
 
     impl Scratch {
@@ -1051,7 +1056,7 @@ mod tests {
             path
         }
 
-        /// Хранилище в этом каталоге; уведомления не отправляются.
+        /// A store in this directory; notifications are not sent.
         fn store(&self) -> (Store, Settings) {
             let conf = self.write("env", "DISP_DESKTOP=0\n");
             let state_dir = self.0.join("state");
@@ -1074,8 +1079,8 @@ mod tests {
     const ANSWER: &str = r#"{"type":"assistant","message":{"stop_reason":"end_turn"}}"#;
     const TOOL: &str = r#"{"type":"assistant","message":{"stop_reason":"tool_use"}}"#;
 
-    /// Транскрипт сессии `s1`, которая закончила ответ, и её субагенты: `(id, meta.json,
-    /// последняя запись журнала)`.
+    /// The transcript of session `s1`, which has finished its answer, and its subagents:
+    /// `(id, meta.json, last transcript record)`.
     fn claude_session(scratch: &Scratch, agents: &[(&str, &str, &str)]) -> PathBuf {
         let transcript = scratch.write(
             "proj/s1.jsonl",
@@ -1092,8 +1097,9 @@ mod tests {
         transcript
     }
 
-    /// Фоновый агент инструмента Agent работает; обычный закончил; агент воркфлоу без
-    /// отметок работает, а такой же, уже ответивший, — нет.
+    /// A background agent of the Agent tool is working; an ordinary one has finished; a
+    /// workflow agent without marks is working, and the same kind that has already answered
+    /// is not.
     const MIXED: [(&str, &str, &str); 4] = [
         (
             "a1",
@@ -1145,10 +1151,10 @@ mod tests {
                 ("a4", "general-purpose", "/code-review 62", true, false),
             ]
         );
-        // Ход держит только агент, которому Claude Code поставит отметку об окончании.
+        // Only an agent that Claude Code will put an end mark on holds the turn.
         let path = transcript.to_string_lossy();
         assert_eq!(waiting_for(&path, now, 1800), 1);
-        // Давно молчащий агент уже не работает.
+        // An agent silent for long is no longer working.
         assert_eq!(waiting_for(&path, now + 3600, 1800), 0);
         assert_eq!(waiting_for("", now, 1800), 0);
         assert!(claude(&scratch.0.join("proj/none.jsonl"), now, 1800).is_empty());
@@ -1172,7 +1178,7 @@ mod tests {
         let ids: Vec<String> = keep(found, 200).into_iter().map(|a| a.id).collect();
         assert_eq!(ids, ["long", "early", "late"]);
 
-        // Работающий агент среди двадцати законченных, запущенных в ту же секунду.
+        // A working agent among twenty finished ones, started in the same second.
         let mut crowd: Vec<SubAgent> = (1..=20)
             .map(|n| agent(&format!("{n:03}-done"), false, 100, 150))
             .collect();
@@ -1182,7 +1188,7 @@ mod tests {
         assert!(kept.iter().any(|a| a.id == "000-running"));
         assert_eq!(kept.iter().filter(|a| !a.running).count(), KEEP - 1);
 
-        // Работающих больше лимита — остаются все.
+        // More working agents than the limit: all of them stay.
         let many: Vec<SubAgent> = (0..30)
             .map(|n| agent(&format!("{n:02}"), true, n, n))
             .collect();
@@ -1648,7 +1654,7 @@ mod tests {
         let status = |file: &Path| store::read_session(file).map(|s| s.status);
         assert_eq!(status(&file), Some(Status::Working));
 
-        // Агент закончил только что: Claude Code ещё может продолжить ход сам.
+        // The agent has just finished: Claude Code may still go on with the turn by itself.
         let finished = r#"{"agentType":"general-purpose","requestShape":"background","toolUseId":"toolu_1","finished":true}"#;
         claude_session(&scratch, &[("a1", finished, ANSWER)]);
         let just = modified(&transcript).unwrap_or(0) + 5;
@@ -1657,7 +1663,7 @@ mod tests {
         assert_eq!(status(&file), Some(Status::Working));
     }
 
-    /// Ставит файлу `path` время изменения `secs`, unix-секунды.
+    /// Sets the modification time of file `path` to `secs`, unix seconds.
     fn stamp(path: &Path, secs: i64) {
         let time = UNIX_EPOCH + std::time::Duration::from_secs(secs.unsigned_abs());
         let file = fs::File::options().write(true).open(path);
@@ -1675,8 +1681,8 @@ mod tests {
         let status =
             |file: &Path| store::read_session(file).map(|s| (s.status, s.awaiting.is_some()));
 
-        // Агент закончил, Claude Code продолжил ход и запустил долгую команду: хуков нет,
-        // пока она не доработает.
+        // The agent has finished, Claude Code went on with the turn and started a long
+        // command: there are no hooks until it finishes.
         scratch.write(
             "proj/s1.jsonl",
             &format!("{{\"type\":\"user\"}}\n{ANSWER}\n{TOOL}\n"),
@@ -1687,7 +1693,8 @@ mod tests {
         sweep_at(&store, &settings, now, &scratch.0.join("codex"));
         assert_eq!(status(&file), Some((Status::Working, true)));
 
-        // Пишет ответ: последняя запись — конец ответа, но транскрипт только что менялся.
+        // Writing the answer: the last record is the end of an answer, but the transcript
+        // has just changed.
         scratch.write(
             "proj/s1.jsonl",
             &format!("{{\"type\":\"user\"}}\n{TOOL}\n{ANSWER}\n"),
@@ -1696,7 +1703,8 @@ mod tests {
         sweep_at(&store, &settings, now, &scratch.0.join("codex"));
         assert_eq!(status(&file), Some((Status::Working, true)));
 
-        // Ответ закончен, Stop не пришёл, Claude Code молчит: ход завершает сверка.
+        // The answer is finished, Stop did not come, Claude Code is silent: the sweep ends
+        // the turn.
         let later = now - 5 + GRACE_SEC;
         sweep_at(&store, &settings, later, &scratch.0.join("codex"));
         assert_eq!(status(&file), Some((Status::Done, false)));
@@ -1714,10 +1722,11 @@ mod tests {
         assert!(store::write_session(&file, &seen).is_ok());
         let status = |file: &Path| store::read_session(file).map(|s| s.status);
 
-        // Сверка решила, что Claude Code молчит.
+        // The sweep decided that Claude Code is silent.
         let found = claude_found(&transcript, now, 1800);
         assert!(held_too_long(&seen, &found, now, 1800));
-        // Пока она ждала блокировку, он продолжил ход своей командой: хука нет.
+        // While it waited for the lock, Claude Code went on with the turn with its command:
+        // there is no hook.
         scratch.write(
             "proj/s1.jsonl",
             &format!("{{\"type\":\"user\"}}\n{ANSWER}\n{TOOL}\n"),
@@ -1727,7 +1736,7 @@ mod tests {
         assert!(!finish(&store, &settings, &file, &seen, now, still));
         assert_eq!(status(&file), Some(Status::Working));
 
-        // Команда доработала, ответ закончен, и Claude Code снова молчит.
+        // The command has finished, the answer is finished, and Claude Code is silent again.
         scratch.write(
             "proj/s1.jsonl",
             &format!("{{\"type\":\"user\"}}\n{TOOL}\n{ANSWER}\n"),
@@ -1744,7 +1753,8 @@ mod tests {
         let transcript = claude_session(&scratch, &[]);
         let base = modified(&transcript).unwrap_or(0);
         let file = store.session_file("claude", "s1");
-        // Ход ждёт фоновую команду: Claude Code молчит, транскрипт кончается концом ответа.
+        // The turn waits for a background command: Claude Code is silent, the transcript
+        // ends with the end of an answer.
         let mut session = held_session(&transcript, base);
         session.awaiting = Some(base);
         session.updated = base;
@@ -1765,8 +1775,9 @@ mod tests {
             "команда может идти и дольше"
         );
 
-        // Порог молчания прошёл, а Claude Code ход так и не продолжил: в фоне, видимо,
-        // сервер. Ход окончен, в уведомлении — сколько задач осталось в фоне.
+        // The silence threshold has passed, and Claude Code never went on with the turn:
+        // probably a server is in the background. The turn is over, and the notification
+        // says how many tasks were left in the background.
         let later = base + 30 * 60;
         sweep_at(&store, &settings, later, &scratch.0.join("codex"));
         let done = read(&file);

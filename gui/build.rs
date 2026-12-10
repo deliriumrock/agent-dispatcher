@@ -1,4 +1,4 @@
-//! Компилирует описание окна `ui/app.slint` в код Rust.
+//! Compiles the window description `ui/app.slint` into Rust code.
 
 fn main() {
     let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());

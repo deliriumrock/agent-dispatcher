@@ -1,33 +1,33 @@
-//! Язык интерфейса: английский, русский, украинский.
+//! The interface language: English, Russian, Ukrainian.
 //!
-//! Язык — `DISP_LANG` (`en`, `ru`, `uk`) в окружении или в файле настроек, иначе язык
-//! системы (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`), иначе английский. Строки
-//! переводятся на месте макросами `tr!` и `t!`: все три языка стоят рядом, и забыть
-//! один из них не даст компилятор.
+//! The language is `DISP_LANG` (`en`, `ru`, `uk`) in the environment or in the settings file,
+//! otherwise the system language (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`), otherwise
+//! English. Strings are translated in place by the macros `tr!` and `t!`: all three languages
+//! stand side by side, and the compiler does not let you forget one of them.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::config::{Paths, Settings, env_nonempty};
 
-/// Язык интерфейса.
+/// The interface language.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Lang {
-    /// Английский: для всех, чей язык не русский и не украинский.
+    /// English: for everyone whose language is neither Russian nor Ukrainian.
     #[default]
     En,
-    /// Русский.
+    /// Russian.
     Ru,
-    /// Украинский.
+    /// Ukrainian.
     Uk,
 }
 
 impl Lang {
-    /// Все языки по порядку.
+    /// All languages in order.
     pub const ALL: [Lang; 3] = [Lang::En, Lang::Ru, Lang::Uk];
 
-    /// Язык по коду: `en`, `ru`, `uk` (и `ua`), с регионом и кодировкой или без
-    /// (`ru_RU.UTF-8`, `uk-UA`). `None` — язык не из трёх.
+    /// The language by its code: `en`, `ru`, `uk` (and `ua`), with or without a region and
+    /// an encoding (`ru_RU.UTF-8`, `uk-UA`). `None`: a language not among the three.
     pub fn parse(code: &str) -> Option<Lang> {
         let base = code
             .trim()
@@ -43,7 +43,7 @@ impl Lang {
         }
     }
 
-    /// Код языка: `en`, `ru`, `uk`.
+    /// The language code: `en`, `ru`, `uk`.
     pub fn code(self) -> &'static str {
         match self {
             Lang::En => "en",
@@ -65,15 +65,15 @@ impl Lang {
     }
 }
 
-/// Язык программы; 0 — ещё не определён.
+/// The language of the program; 0: not found yet.
 static GLOBAL: AtomicU8 = AtomicU8::new(0);
 
 thread_local! {
-    /// Язык текущего потока, если он задан `scoped`.
+    /// The language of the current thread, if `scoped` set it.
     static LOCAL: Cell<Option<Lang>> = const { Cell::new(None) };
 }
 
-/// Язык интерфейса. Определяется один раз на процесс (см. `detect`).
+/// The interface language. Found once per process (see `detect`).
 pub fn lang() -> Lang {
     if let Some(lang) = LOCAL.with(Cell::get) {
         return lang;
@@ -86,18 +86,18 @@ pub fn lang() -> Lang {
     lang
 }
 
-/// Задаёт язык всей программы вместо найденного по настройкам.
+/// Sets the language of the whole program instead of the one found from the settings.
 pub fn set(lang: Lang) {
     GLOBAL.store(lang.index(), Ordering::Relaxed);
 }
 
-/// Задаёт язык только текущему потоку, пока жив возвращённый страж: так тесты
-/// проверяют разные языки, не мешая друг другу.
+/// Sets the language only for the current thread, while the returned guard lives: this way
+/// tests check different languages without getting in each other's way.
 pub fn scoped(lang: Lang) -> Scoped {
     Scoped(LOCAL.with(|local| local.replace(Some(lang))))
 }
 
-/// Страж `scoped`: возвращает потоку прежний язык.
+/// The guard of `scoped`: gives the thread back its previous language.
 #[must_use = "язык действует, пока жив страж"]
 pub struct Scoped(Option<Lang>);
 
@@ -107,8 +107,8 @@ impl Drop for Scoped {
     }
 }
 
-/// Язык по настройкам: `DISP_LANG`, затем язык системы, затем английский. В модульных
-/// тестах этого крейта — русский: на нём написаны их ожидания.
+/// The language from the settings: `DISP_LANG`, then the system language, then English. In
+/// the unit tests of this crate it is Russian: their expectations are written in it.
 fn detect() -> Lang {
     if cfg!(test) {
         return Lang::Ru;
@@ -117,7 +117,7 @@ fn detect() -> Lang {
     let system = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(env_nonempty)
-        // `LANGUAGE` — список через двоеточие, в порядке предпочтения.
+        // `LANGUAGE` is a colon-separated list, in order of preference.
         .flat_map(|value| {
             value
                 .split(':')
@@ -133,8 +133,8 @@ fn detect() -> Lang {
         .unwrap_or_default()
 }
 
-/// Строка на языке интерфейса: `tr!("English", "Русский", "Українська")`. Аргументы
-/// форматирования — как у `format!`, общие для трёх строк:
+/// A string in the interface language: `tr!("English", "Русский", "Українська")`. The format
+/// arguments are as in `format!`, shared by the three strings:
 /// `tr!("{n} waiting", "ждут: {n}", "чекають: {n}")`.
 #[macro_export]
 macro_rules! tr {
@@ -154,7 +154,7 @@ macro_rules! tr {
     };
 }
 
-/// Неизменная строка на языке интерфейса, `&'static str`: `t!("Done", "Готово", "Готово")`.
+/// A fixed string in the interface language, `&'static str`: `t!("Done", "Готово", "Готово")`.
 #[macro_export]
 macro_rules! t {
     ($en:literal, $ru:literal, $uk:literal $(,)?) => {
@@ -195,7 +195,7 @@ mod tests {
             }
             assert_eq!(count(1), "1 waiting");
         }
-        // Вне стража — язык программы; в тестах ядра это русский.
+        // Outside the guard, the language of the program applies; in the core tests it is Russian.
         assert_eq!(count(4), "ждут: 4");
     }
 }

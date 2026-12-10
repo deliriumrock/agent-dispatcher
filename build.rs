@@ -1,8 +1,8 @@
-//! Сборочный сценарий: версия для показа людям.
+//! Build script: the version shown to people.
 //!
-//! Третья цифра версии в `Cargo.toml` — номер сборки. Semver не допускает ведущих
-//! нулей, поэтому в манифесте стоит `0.8.1`, а программа показывает `0.8.001`:
-//! так номера одной ветки выравниваются и сравниваются на глаз.
+//! The third number of the version in `Cargo.toml` is the build number. Semver allows no
+//! leading zeros, so the manifest has `0.8.1`, and the program shows `0.8.001`: this way
+//! the numbers of one branch line up and compare at a glance.
 
 use std::env::{self, VarError};
 

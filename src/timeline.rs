@@ -1,7 +1,7 @@
-//! Лента времени: чем была занята сессия в последние часы.
+//! Timeline: what a session was busy with in the last hours.
 //!
-//! Строится по журналу смен статуса. Здесь только расчёт: отрезки, окно времени
-//! и деления шкалы. Рисует ленту панель — пикселями или символами.
+//! It is built from the journal of status changes. Only the calculation is here: segments, the
+//! time window and the scale ticks. The panel draws the timeline, in pixels or in characters.
 
 use std::collections::HashMap;
 
@@ -10,49 +10,51 @@ use crate::model::{Status, View};
 use crate::store::JournalEvent;
 use crate::text;
 
-/// Чем занята сессия на отрезке ленты. Порядок вариантов — порядок важности:
-/// если в одно деление ленты попало несколько отрезков, показывается самый важный.
+/// What the session is busy with on a timeline segment. The order of the variants is the order
+/// of importance: when several segments fall into one slot of the timeline, the most important
+/// one is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
-    /// Сессия открыта, заданий нет.
+    /// The session is open, with no tasks.
     Idle,
-    /// Ход закончен, результат не принят.
+    /// The turn is over, the result is not accepted.
     Done,
-    /// Числится работающей, но молчит.
+    /// Listed as working, but silent.
     Quiet,
-    /// Идёт ход.
+    /// A turn is running.
     Working,
-    /// Ход оборвался: ошибка или сессию закрыли посреди работы.
+    /// The turn broke off: an error, or the session was closed in the middle of work.
     Error,
-    /// Агент ждёт человека.
+    /// The agent waits for a person.
     Waiting,
 }
 
-/// Отрезок ленты: с какого по какое время сессия была в одном состоянии.
+/// A timeline segment: from what time to what time the session was in one state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Segment {
-    /// Начало, unix-секунды.
+    /// Start, unix seconds.
     pub from: i64,
-    /// Конец, unix-секунды.
+    /// End, unix seconds.
     pub to: i64,
-    /// Состояние на отрезке.
+    /// The state on the segment.
     pub phase: Phase,
 }
 
-/// Окно времени, которое показывает лента.
+/// The time window that the timeline shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Window {
-    /// Левый край, unix-секунды.
+    /// Left edge, unix seconds.
     pub start: i64,
-    /// Длина окна в секундах.
+    /// Window length in seconds.
     pub span: i64,
 }
 
 impl Window {
-    /// Окно длиной `span`, в которое попадает момент `now`, для ленты из `slots` делений.
+    /// The window of length `span` that contains the moment `now`, for a timeline of `slots`
+    /// slots.
     ///
-    /// Правый край округлён до целого деления: все отрезки сдвигаются одновременно,
-    /// раз в деление, и картинку не приходится перерисовывать каждую секунду.
+    /// The right edge is rounded to a whole slot: all segments shift at the same time, once per
+    /// slot, and the picture does not have to be redrawn every second.
     pub fn ending_at(now: i64, span: i64, slots: usize) -> Window {
         let span = span.max(1);
         let step = (span / slots.max(1) as i64).max(1);
@@ -63,19 +65,19 @@ impl Window {
         }
     }
 
-    /// Правый край окна.
+    /// The right edge of the window.
     pub fn end(&self) -> i64 {
         self.start + self.span
     }
 
-    /// Номер деления ленты из `slots` делений, в которое попадает момент `ts`.
-    /// Для моментов вне окна номер выходит за границы ленты.
+    /// The index of the slot that the moment `ts` falls into, on a timeline of `slots` slots.
+    /// For moments outside the window the index falls outside the timeline.
     pub fn slot(&self, ts: i64, slots: usize) -> i64 {
         ((ts - self.start) * slots as i64).div_euclid(self.span)
     }
 
-    /// Шаг делений шкалы в секундах: от пяти минут для получасового окна
-    /// до четырёх часов для суточного.
+    /// The step of the scale ticks in seconds: from five minutes for a half-hour window
+    /// to four hours for a day-long one.
     pub fn tick_step(&self) -> i64 {
         const STEPS: [(i64, i64); 5] = [
             (1_800, 300),
@@ -90,13 +92,13 @@ impl Window {
             .map_or(14_400, |(_, step)| *step)
     }
 
-    /// Моменты делений шкалы внутри окна. Деления стоят на круглом местном времени;
-    /// `utc_offset` — смещение местного времени от UTC в секундах.
+    /// The moments of the scale ticks inside the window. The ticks stand on round local time;
+    /// `utc_offset` is the offset of local time from UTC in seconds.
     pub fn ticks(&self, utc_offset: i64) -> Vec<i64> {
         self.marks(self.tick_step(), utc_offset)
     }
 
-    /// Моменты внутри окна, кратные `step` секундам по местному времени.
+    /// The moments inside the window that are multiples of `step` seconds in local time.
     pub fn marks(&self, step: i64, utc_offset: i64) -> Vec<i64> {
         let step = step.max(1);
         let first = (self.start + utc_offset).div_euclid(step) * step + step - utc_offset;
@@ -106,13 +108,13 @@ impl Window {
             .collect()
     }
 
-    /// Шаг подписей шкалы для ленты из `cells` знакомест: наименьший круглый шаг,
-    /// при котором подписи вида `17:00` не слипаются и попадают на деления.
+    /// The step of the scale labels for a timeline of `cells` character cells: the smallest round
+    /// step at which labels like `17:00` do not run together and fall on ticks.
     pub fn label_step(&self, cells: usize) -> i64 {
         const STEPS: [i64; 9] = [
             300, 600, 1_800, 3_600, 7_200, 10_800, 14_400, 21_600, 43_200,
         ];
-        // Подписи нужно семь знакомест: пять цифр с двоеточием и промежуток.
+        // A label needs seven cells: five digits with the colon, and a gap.
         let needed = 7 * self.span / cells.max(1) as i64;
         let tick = self.tick_step();
         STEPS
@@ -123,15 +125,16 @@ impl Window {
     }
 }
 
-/// Смены статуса всех сессий из журнала, разложенные по сессиям.
+/// The status changes of all sessions from the journal, grouped by session.
 #[derive(Clone, Debug, Default)]
 pub struct History {
-    /// Ключ — агент и id сессии, значение — моменты смен и новые статусы по порядку.
+    /// The key is the agent and the session id; the value is the change moments and the new
+    /// statuses, in order.
     changes: HashMap<String, Vec<(i64, String)>>,
 }
 
 impl History {
-    /// Раскладывает записи журнала по сессиям.
+    /// Groups the journal entries by session.
     pub fn from_events(events: &[JournalEvent]) -> Self {
         let mut changes: HashMap<String, Vec<(i64, String)>> = HashMap::new();
         for event in events {
@@ -143,8 +146,8 @@ impl History {
         History { changes }
     }
 
-    /// Отрезки ленты для строки доски, от старых к новым. Лента заканчивается
-    /// в момент `now`, а у принятой сессии — в момент приёмки.
+    /// The timeline segments for a board row, from old to new. The timeline ends at the moment
+    /// `now`, and for an accepted session at the moment of acceptance.
     pub fn lane(&self, row: &Row, now: i64) -> Vec<Segment> {
         let s = &row.session;
         let points = match self.changes.get(&row.key()) {
@@ -169,8 +172,8 @@ impl History {
                 });
             }
         }
-        // Молчание в журнал не попадает: о нём известно только по времени последнего события.
-        // Сессия, у которой нашлась идущая команда, не молчит, а работает.
+        // Silence does not get into the journal: it is known only from the time of the last
+        // event. A session that has a running command is not silent but working.
         if matches!(row.view, View::Quiet | View::Stuck)
             && let Some(last) = lane.last_mut()
             && last.phase == Phase::Working
@@ -189,8 +192,8 @@ impl History {
     }
 }
 
-/// Точки смены состояния по журналу: момент и состояние, наступившее с этого момента.
-/// `None` — сессии уже нет и ждать от неё нечего.
+/// The points of state change from the journal: the moment and the state that begins at that
+/// moment. `None`: the session is gone and there is nothing to wait for from it.
 fn journal_points(changes: &[(i64, String)]) -> Vec<(i64, Option<Phase>)> {
     let mut current = None;
     changes
@@ -202,8 +205,8 @@ fn journal_points(changes: &[(i64, String)]) -> Vec<(i64, Option<Phase>)> {
                 "waiting" => Some(Phase::Waiting),
                 "done" => Some(Phase::Done),
                 "error" => Some(Phase::Error),
-                // Закрытие посреди работы — обрыв; законченный и не принятый ход
-                // продолжает ждать приёмки.
+                // Closing in the middle of work is a break; a finished turn that is not
+                // accepted keeps waiting for acceptance.
                 "ended" => match current {
                     Some(Phase::Working | Phase::Waiting | Phase::Quiet) => Some(Phase::Error),
                     Some(Phase::Idle) | None => None,
@@ -216,7 +219,8 @@ fn journal_points(changes: &[(i64, String)]) -> Vec<(i64, Option<Phase>)> {
         .collect()
 }
 
-/// Точки смены состояния для сессии, которой нет в журнале: по временам из её файла.
+/// The points of state change for a session that is not in the journal: from the times in its
+/// file.
 fn session_points(row: &Row) -> Vec<(i64, Option<Phase>)> {
     let s = &row.session;
     let mut points = vec![(s.started, Some(Phase::Idle))];
@@ -237,7 +241,7 @@ fn session_points(row: &Row) -> Vec<(i64, Option<Phase>)> {
     points
 }
 
-/// Длина окна ленты словами: `30м`, `3ч`, `24ч`.
+/// The length of the timeline window in words: `30m`, `3h`, `24h`.
 pub fn span_label(span: i64) -> String {
     if span < 3_600 {
         text::minutes(span / 60)
@@ -246,13 +250,13 @@ pub fn span_label(span: i64) -> String {
     }
 }
 
-/// Самое важное состояние в каждом из `slots` делений ленты. Так лента рисуется
-/// символами: одно деление — одно знакоместо.
+/// The most important state in each of the `slots` slots of the timeline. This is how the
+/// timeline is drawn in characters: one slot is one character cell.
 pub fn slots(lane: &[Segment], window: Window, slots: usize) -> Vec<Option<Phase>> {
     let mut out = vec![None; slots];
     for segment in lane {
         let first = window.slot(segment.from, slots).max(0);
-        // Отрезок занимает деление, в котором заканчивается, только если зашёл в него.
+        // A segment takes the slot it ends in only if it has entered it.
         let last = window.slot(segment.to - 1, slots).min(slots as i64 - 1);
         for slot in first..=last {
             let cell = &mut out[slot as usize];
@@ -388,7 +392,8 @@ mod tests {
 
     #[test]
     fn window_moves_in_whole_slots() {
-        // Час на 60 делений: деление — минута, край окна — на границе минуты после `now`.
+        // An hour in 60 slots: a slot is a minute, the window edge is on the minute boundary
+        // after `now`.
         let window = Window::ending_at(10_030, 3_600, 60);
         assert_eq!(window.end(), 10_080);
         assert_eq!(Window::ending_at(10_079, 3_600, 60), window);
@@ -400,7 +405,7 @@ mod tests {
 
     #[test]
     fn ticks_stand_on_round_local_time() {
-        // Окно три часа, местное время UTC+2: деления каждые полчаса местного времени.
+        // A three-hour window, local time UTC+2: ticks every half hour of local time.
         let window = Window {
             start: 1_794_664_000,
             span: 10_800,
@@ -417,7 +422,7 @@ mod tests {
             .tick_step(),
             14_400
         );
-        // На 33 знакоместа три часа подписываются по часам, на 120 — по получасам.
+        // On 33 cells three hours are labelled by the hour, on 120 by the half hour.
         assert_eq!(window.label_step(33), 3_600);
         assert_eq!(window.label_step(120), 1_800);
         assert_eq!(window.marks(3_600, 7_200).len(), 3);
@@ -452,7 +457,8 @@ mod tests {
                 None
             ]
         );
-        // Отрезок до начала окна и после его конца обрезается по краям ленты.
+        // A segment before the start of the window and after its end is cut at the edges of
+        // the timeline.
         let wide = [segment(-50, 500, Phase::Idle)];
         assert_eq!(slots(&wide, window, 4), [Some(Phase::Idle); 4]);
         assert_eq!(

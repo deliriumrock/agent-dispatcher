@@ -1,6 +1,6 @@
-//! Подписи панелей zellij: что хук и команды просят у zellij.
+//! zellij pane labels: what the hook and the commands ask zellij for.
 //!
-//! Настоящий zellij заменён скриптом, который записывает свои аргументы в файл.
+//! The real zellij is replaced by a script that writes its arguments to a file.
 
 use std::fs;
 use std::io::Write;
@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Отдельный каталог со своим состоянием диспетчера и поддельным zellij.
+/// A separate directory with its own dispatcher state and a fake zellij.
 struct Sandbox {
     dir: PathBuf,
 }
@@ -21,7 +21,7 @@ impl Sandbox {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).expect("каталог песочницы");
         let zellij = dir.join("bin/zellij");
-        // list-panes отвечает двумя панелями: одна с подписью диспетчера, другая без.
+        // list-panes answers with two panes: one with a dispatcher label, the other without.
         let script = format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n  *list-panes*) printf '%s' \
              '[{{\"id\":3,\"is_plugin\":false,\"title\":\"#3 Старая подпись\"}},\
@@ -34,13 +34,14 @@ impl Sandbox {
         Sandbox { dir }
     }
 
-    /// Команда disp в песочнице: своё состояние, свой zellij, панель номер 4 сессии `dev`.
+    /// The disp command in the sandbox: its own state, its own zellij, pane number 4 of
+    /// session `dev`.
     fn disp(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disp"));
         let path = std::env::var("PATH").unwrap_or_default();
         command
             .args(args)
-            // Ожидания тестов написаны по-русски.
+            // The test expectations are written in Russian.
             .env("DISP_LANG", "ru")
             .env("PATH", format!("{}:{path}", self.dir.join("bin").display()))
             .env("DISP_STATE_DIR", self.dir.join("state"))
@@ -57,7 +58,7 @@ impl Sandbox {
         command
     }
 
-    /// Отправляет хуку событие агента.
+    /// Sends an agent event to the hook.
     fn event(&self, agent: &str, json: &str, labels: bool) {
         let mut command = self.disp(&["hook", agent]);
         if labels {
@@ -77,8 +78,8 @@ impl Sandbox {
         assert!(child.wait().expect("хук завершился").success());
     }
 
-    /// Что просили у zellij; подпись ставится отдельным процессом, поэтому ждём,
-    /// пока в журнале появится `lines` строк.
+    /// What zellij was asked for; the label is set by a separate process, so wait until
+    /// the log has `lines` lines.
     fn zellij_calls(&self, lines: usize) -> Vec<String> {
         let log = self.dir.join("zellij.log");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -119,13 +120,13 @@ fn hook_labels_the_pane_at_turn_boundaries_only() {
         sandbox.zellij_calls(1),
         ["--session dev action rename-pane -p terminal_4 #4 Почини импорт цен"]
     );
-    // События инструментов частые: пока название то же, zellij не трогаем.
+    // Tool events are frequent: while the title stays the same, zellij is left alone.
     sandbox.event("claude", tool, true);
     sandbox.event("claude", tool, true);
     thread::sleep(Duration::from_millis(300));
     assert_eq!(sandbox.zellij_calls(1).len(), 1);
 
-    // Закрытие сессии возвращает панели заголовок программы.
+    // Closing the session gives the pane back the program's title.
     sandbox.event("claude", end, true);
     assert_eq!(
         sandbox.zellij_calls(2).last().map(String::as_str),
@@ -153,7 +154,7 @@ fn codex_title_is_read_from_its_index_and_goes_into_the_label() {
     .expect("список сессий Codex");
     let prompt = r#"{"session_id":"c-1","cwd":"/tmp","hook_event_name":"UserPromptSubmit","prompt":"запусти"}"#;
     sandbox.event("codex", prompt, true);
-    // Название взято из списка Codex: заголовок панели zellij не запрашивался.
+    // The title is taken from the Codex list: the zellij pane title was not requested.
     assert_eq!(
         sandbox.zellij_calls(1),
         ["--session dev action rename-pane -p terminal_4 #4 Запустить систему за 21 сентября"]
@@ -163,8 +164,8 @@ fn codex_title_is_read_from_its_index_and_goes_into_the_label() {
 #[test]
 fn label_takes_a_missing_title_from_the_pane() {
     let sandbox = Sandbox::new("untitled");
-    // Сессия замечена без промпта: названия у диспетчера нет. Она идёт в панели 5,
-    // у которой в поддельном zellij заголовок «PR #38 code review».
+    // The session was noticed without a prompt: the dispatcher has no title for it. It runs
+    // in pane 5, whose title in the fake zellij is "PR #38 code review".
     let stop = r#"{"session_id":"s-4","cwd":"/tmp","hook_event_name":"Stop"}"#;
     let mut hook = sandbox.disp(&["hook", "claude"]);
     hook.env("ZELLIJ_PANE_ID", "5")
@@ -192,7 +193,7 @@ fn label_takes_a_missing_title_from_the_pane() {
             "--session dev action rename-pane -p terminal_5 #5 PR #38 code review"
         ]
     );
-    // Название сохранено и в самой сессии: оно появится в таблице.
+    // The title is saved in the session itself too: it will show up in the table.
     let shown = sandbox
         .disp(&["show", "site-31"])
         .output()
@@ -214,7 +215,7 @@ fn label_and_unlabel_commands() {
         ["--session dev action rename-pane -p terminal_4 #4 Сверстай страницу"]
     );
 
-    // Переименование строки сразу меняет подпись, если подписи включены.
+    // Renaming a row changes the label at once if labels are on.
     let status = sandbox
         .disp(&["name", "site-31", "Лендинг"])
         .env("DISP_PANE_LABEL", "1")
@@ -226,7 +227,7 @@ fn label_and_unlabel_commands() {
         Some("--session dev action rename-pane -p terminal_4 #4 Лендинг")
     );
 
-    // unlabel снимает только подписи диспетчера: панель «PR #38 …» не трогает.
+    // unlabel removes only dispatcher labels: it leaves the "PR #38 …" pane alone.
     let output = sandbox.disp(&["unlabel"]).output().expect("disp unlabel");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -249,7 +250,7 @@ fn yes_presses_enter_only_for_a_waiting_agent() {
     let ask = r#"{"session_id":"s-9","cwd":"/tmp","hook_event_name":"PermissionRequest","tool_name":"Bash"}"#;
     sandbox.event("claude", prompt, false);
 
-    // Агент работает и ничего не спрашивает: Enter не уходит.
+    // The agent is working and asks nothing: no Enter is sent.
     let output = sandbox
         .disp(&["yes", "site-31"])
         .output()
@@ -258,7 +259,7 @@ fn yes_presses_enter_only_for_a_waiting_agent() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("агент сейчас ничего не спрашивает"));
     assert!(sandbox.zellij_calls(0).is_empty());
 
-    // Агент спросил разрешение: Enter нажимается в его панели.
+    // The agent asked for a permission: Enter is pressed in its pane.
     sandbox.event("claude", ask, false);
     let output = sandbox
         .disp(&["yes", "site-31"])
@@ -271,7 +272,7 @@ fn yes_presses_enter_only_for_a_waiting_agent() {
     );
     assert_eq!(sandbox.zellij_calls(1), ["action write -p terminal_4 13"]);
 
-    // Запрос без id и чужой запрос.
+    // A request without an id and a request for an unknown session.
     assert_eq!(
         sandbox.disp(&["yes"]).status().ok().and_then(|s| s.code()),
         Some(2)

@@ -1,15 +1,15 @@
-//! Сессии Claude Code, ушедшие в фон.
+//! Claude Code sessions sent to the background.
 //!
-//! Когда сессию отправляют в фон, Claude Code продолжает разговор в новой фоновой сессии,
-//! а прежняя не присылает ни Stop, ни SessionEnd. В её транскрипт только дописывается
-//! последней записью `continued-in` (см. `detect::claude_continued_in`). Процесс прежней
-//! сессии при этом жив и показывает уже фоновую, так что иначе она висела бы в списке
-//! работающей, а потом «зависшей».
+//! When a session is sent to the background, Claude Code continues the conversation in a new
+//! background session, and the old one sends neither Stop nor SessionEnd. Its transcript only
+//! gets `continued-in` appended as the last entry (see `detect::claude_continued_in`). The
+//! process of the old session stays alive and now shows the background one, so otherwise the
+//! old session would hang in the list as working, and later as "stuck".
 //!
-//! В какой момент появится эта запись относительно событий новой сессии, не определено,
-//! поэтому её ищут не хуки, а те, кто показывает список: при каждой сверке
-//! (`observe::sync`) просматриваются концы транскриптов открытых сессий Claude Code.
-//! Транскрипт, который с прошлого просмотра не менялся, второй раз не читается.
+//! When this entry appears relative to the events of the new session is not defined, so it
+//! is looked for not by the hooks but by those that show the list: every sweep
+//! (`observe::sync`) looks through the ends of the transcripts of open Claude Code sessions.
+//! A transcript that has not changed since the last look is not read a second time.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,12 +21,12 @@ use crate::detect;
 use crate::model::Session;
 use crate::store::{self, Store};
 
-/// Транскрипты, в которых при прошлом просмотре передачи не было: их время изменения
-/// и размер тогда.
+/// Transcripts that showed no handover at the last look: their modification time and size
+/// at that time.
 static UNCHANGED: Mutex<Option<HashMap<PathBuf, (SystemTime, u64)>>> = Mutex::new(None);
 
-/// Закрывает открытые сессии Claude Code, разговор которых продолжен в другой сессии,
-/// и убирает их из списка: та же работа видна в строке новой.
+/// Closes the open Claude Code sessions whose conversation continues in another session,
+/// and removes them from the list: the same work shows in the row of the new one.
 pub fn sweep(store: &Store) {
     sweep_at(store, config::now());
 }
@@ -40,11 +40,12 @@ fn sweep_at(store: &Store, now: i64) {
     }
 }
 
-/// Закрывает сессию из файла `file`, в которой сверка увидела передачу разговора, если
-/// это всё ещё так. Пока сверка ждала блокировку, хук мог записать новый ход сессии, а
-/// Claude Code — дописать его в транскрипт: тогда сессия продолжается, и закрывать её
-/// нельзя. Поэтому под блокировкой запись сессии сверяется с той, что видела сверка, а
-/// конец транскрипта читается заново. Возвращает, закрыта ли сессия.
+/// Closes the session from the file `file` in which the sweep saw the conversation handed
+/// over, if that is still so. While the sweep waited for the lock, the hook may have written
+/// a new turn of the session, and Claude Code may have appended it to the transcript: then
+/// the session goes on and must not be closed. So under the lock the session record is
+/// compared with the one the sweep saw, and the end of the transcript is read again. Returns
+/// whether the session was closed.
 fn close(store: &Store, file: &Path, seen: &Session, now: i64) -> bool {
     let _lock = store.lock();
     let Some(fresh) = store::read_session(file) else {
@@ -53,11 +54,11 @@ fn close(store: &Store, file: &Path, seen: &Session, now: i64) -> bool {
     let unchanged = fresh.updated == seen.updated && fresh.status == seen.status;
     let still = watched(&fresh)
         .is_some_and(|transcript| detect::claude_continued_in(Path::new(transcript)).is_some());
-    // Не удалось записать — попробуем на следующей сверке.
+    // If the write fails, the next sweep tries again.
     unchanged && still && store::write_session(file, &hand_over(fresh, now)).is_ok()
 }
 
-/// Транскрипт открытой сессии Claude Code на этой машине, если хук его сообщил.
+/// The transcript of an open Claude Code session on this machine, if the hook reported it.
 fn watched(session: &Session) -> Option<&str> {
     if session.agent != "claude" || session.ended || session.accepted || session.container.is_some()
     {
@@ -69,7 +70,7 @@ fn watched(session: &Session) -> Option<&str> {
         .filter(|path| !path.is_empty())
 }
 
-/// Кончается ли транскрипт передачей разговора в другую сессию.
+/// Whether the transcript ends with the conversation handed over to another session.
 fn handed_over(transcript: &Path) -> bool {
     let stamp = store::file_stamp(transcript);
     let Ok(mut unchanged) = UNCHANGED.lock() else {
@@ -91,7 +92,8 @@ fn handed_over(transcript: &Path) -> bool {
     found
 }
 
-/// Прежняя сессия, разговор которой продолжен в другой: закрыта и убрана из списка.
+/// The old session, whose conversation continues in another one: closed and removed from
+/// the list.
 fn hand_over(mut session: Session, now: i64) -> Session {
     session.ended = true;
     session.end_reason = Some("continued".to_string());
@@ -109,7 +111,7 @@ mod tests {
     use crate::config::Paths;
     use crate::model::Status;
 
-    /// Хранилище и транскрипты во временном каталоге.
+    /// A store and transcripts in a temporary directory.
     struct Scratch(PathBuf);
 
     impl Scratch {
@@ -132,7 +134,7 @@ mod tests {
             store
         }
 
-        /// Сессия Claude Code с транскриптом `<sid>.jsonl` из строк `lines`.
+        /// A Claude Code session with the transcript `<sid>.jsonl` made of the lines `lines`.
         fn session(&self, store: &Store, sid: &str, lines: &[&str]) -> Session {
             let transcript = self.0.join(format!("{sid}.jsonl"));
             assert!(fs::write(&transcript, lines.join("\n") + "\n").is_ok());
@@ -173,7 +175,7 @@ mod tests {
         let scratch = Scratch::new("late");
         let store = scratch.store();
         scratch.session(&store, "old", &[USER]);
-        // Новая сессия успела прислать событие раньше, чем появилась запись о передаче.
+        // The new session sent an event before the handover entry appeared.
         scratch.session(&store, "new", &[USER]);
         sweep_at(&store, 100);
         assert!(!read(&store, "old").ended);
@@ -194,18 +196,18 @@ mod tests {
         let file = store.session_file("claude", "old");
         let seen = scratch.session(&store, "old", &[USER, MARKER]);
 
-        // Пока сверка ждала блокировку, хук записал новый ход.
+        // While the sweep waited for the lock, the hook wrote a new turn.
         let mut resumed = seen.clone();
         resumed.updated += 1;
         assert!(store::write_session(&file, &resumed).is_ok());
         assert!(!close(&store, &file, &seen, 100));
-        // Claude Code дописал ход в транскрипт, а хук ещё не успел.
+        // Claude Code appended a turn to the transcript, and the hook has not yet.
         assert!(store::write_session(&file, &seen).is_ok());
         scratch.append("old", USER);
         assert!(!close(&store, &file, &seen, 100));
         assert!(!read(&store, "old").ended);
 
-        // Ничего не изменилось — сессия закрывается.
+        // Nothing has changed: the session closes.
         scratch.append("old", MARKER);
         assert!(close(&store, &file, &seen, 100));
         assert!(read(&store, "old").accepted);
@@ -230,7 +232,7 @@ mod tests {
         codex.agent = "codex".to_string();
         write(&codex);
         let _ = fs::remove_file(store.session_file("claude", "codex"));
-        // После передачи разговор в прежней сессии пошёл дальше: она снова в работе.
+        // After the handover the conversation went on in the old session: it is working again.
         scratch.session(&store, "back", &[USER, MARKER, USER]);
 
         sweep_at(&store, 300);
