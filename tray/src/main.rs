@@ -180,9 +180,9 @@ fn usage() -> String {
                              (this is how disp starts it); errors of the running icon go
                              to tray.log in the state directory
 
-The icon is a tile with the number of sessions, coloured by precedence: yellow — waiting
-for you; blue — working; green — nothing is working, finished ones are left; grey —
-idle. An empty grey frame — no open sessions.
+The icon is a tile with the number of sessions, coloured by precedence: red — a turn
+failed or its agent closed; yellow — waiting for you; blue — working; green — nothing
+is working, finished ones are left; grey — idle. An empty grey frame — no open sessions.
 The menu follows the table order: waiting for you, working, idle, done.
 On Linux the icon is shown by a shell that supports StatusNotifierItem; GNOME needs
 the AppIndicator extension for it.
@@ -197,9 +197,10 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
                              его запускает disp); ошибки работающего значка — в
                              tray.log в каталоге состояния
 
-Значок — плашка с числом сессий, цвет по старшинству: жёлтый — ждут тебя;
-синий — работают; зелёный — не работает ничего, остались готовые; серый —
-простаивают. Пустая серая рамка — открытых сессий нет.
+Значок — плашка с числом сессий, цвет по старшинству: красный — ход оборвался
+сбоем или агент закрыт; жёлтый — ждут тебя; синий — работают; зелёный — не
+работает ничего, остались готовые; серый — простаивают. Пустая серая рамка —
+открытых сессий нет.
 Меню в том же порядке, что таблица: ждут тебя, работают, простой, готово.
 На Linux значок показывает оболочка с поддержкой StatusNotifierItem; в GNOME для этого
 нужно расширение AppIndicator.
@@ -214,9 +215,10 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
                              його запускає disp); помилки робочого значка — у
                              tray.log у каталозі стану
 
-Значок — плашка з кількістю сесій, колір за старшинством: жовтий — чекають на тебе;
-синій — працюють; зелений — нічого не працює, лишилися готові; сірий —
-простоюють. Порожня сіра рамка — відкритих сесій немає.
+Значок — плашка з кількістю сесій, колір за старшинством: червоний — хід обірвався
+збоєм або агента закрито; жовтий — чекають на тебе; синій — працюють; зелений —
+нічого не працює, лишилися готові; сірий — простоюють. Порожня сіра рамка —
+відкритих сесій немає.
 Меню в тому ж порядку, що й таблиця: чекають на тебе, працюють, простій, готово.
 У Linux значок показує оболонка з підтримкою StatusNotifierItem; у GNOME для цього
 потрібне розширення AppIndicator.

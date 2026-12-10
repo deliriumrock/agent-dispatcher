@@ -17,7 +17,7 @@ default-members = ["."]
 [workspace.package]
 # The third number is the build number, shown with three digits: 0.8.1 is "0.8.001".
 # `make bump` raises it before every build that goes into use.
-version = "0.8.37"
+version = "0.8.38"
 # Apache 2.0 with the Commons Clause condition: this combination has no SPDX identifier,
 # so a file is given instead of the `license` field.
 license-file = "LICENSE"
