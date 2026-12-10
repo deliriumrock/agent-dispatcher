@@ -8,6 +8,159 @@ use std::os::unix::fs::PermissionsExt;
 
 const ID: &str = "8c0233b8edde2a38477728c1396f581a8ccca3ccb7f2240111003ba04a7a3475";
 
+#[test]
+fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
+    let line = |payload: &str| format!(r#"{{"type":"event_msg","payload":{payload}}}"#) + "\n";
+    let spent = line(concat!(
+        r#"{"type":"token_count","rate_limits":{"limit_id":"codex","#,
+        r#""primary":{"used_percent":100.0,"resets_at":1796888967},"#,
+        r#""secondary":{"used_percent":20.0,"resets_at":1796999999}}}"#
+    ));
+    // A later count of another limit shows nothing spent: the spent one still holds.
+    let other = line(
+        r#"{"type":"token_count","rate_limits":{"limit_id":"premium","primary":null,"secondary":null}}"#,
+    );
+    let failed = line(concat!(
+        r#"{"type":"task_complete","turn_id":"t1","last_agent_message":null,"#,
+        r#""error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}"#
+    ));
+    let log = spent + &other + &failed;
+    assert_eq!(
+        turn_end_in(log.as_bytes(), false, "t1"),
+        Some(TurnEnd::Failed {
+            message: "You've hit your usage limit.".to_string(),
+            kind: "usage_limit_exceeded".to_string(),
+            reset: Some(Reset::At(1796888967)),
+        })
+    );
+    // The limit was restored since it was spent: until when it was spent is past news. A
+    // count of another limit with its windows does not restore this one.
+    let count = |limit: &str, used: f64, at: i64| {
+        line(&format!(
+            r#"{{"type":"token_count","rate_limits":{{"limit_id":"{limit}","primary":{{"used_percent":{used},"resets_at":{at}}},"secondary":null}}}}"#
+        ))
+    };
+    let failed_at = |turn: &str| {
+        line(&format!(
+            r#"{{"type":"task_complete","turn_id":"{turn}","error":{{"message":"limit","codex_error_info":"usage_limit_exceeded"}}}}"#
+        ))
+    };
+    let restored = count("codex", 100.0, 1796800000) + &count("codex", 10.0, 1796900000);
+    let ended = |log: &str, turn: &str| match turn_end_in(log.as_bytes(), false, turn) {
+        Some(TurnEnd::Failed { reset, .. }) => reset,
+        other => panic!("{other:?}"),
+    };
+    let at = |time: i64| Some(Reset::At(time));
+    assert_eq!(ended(&(restored + &failed_at("t6")), "t6"), None);
+    let premium = count("codex", 100.0, 1796800000) + &count("premium", 5.0, 1796900000);
+    assert_eq!(ended(&(premium + &failed_at("t7")), "t7"), at(1796800000));
+    // A count of the same limit that shows none of its windows tells nothing about it.
+    let blank = line(r#"{"type":"token_count","rate_limits":{"limit_id":"codex","primary":null}}"#);
+    let silent = count("codex", 100.0, 1796800000) + &blank + &failed_at("t8");
+    assert_eq!(ended(&silent, "t8"), at(1796800000));
+    // Two limits are spent until different times. Without a time in the failure, the
+    // time is that of the limit the failure names; a failure that names none keeps the
+    // words of its time, which are in the local time of Codex, or has no time when it
+    // says none.
+    let named = |id: &str, name: &str, at: i64| {
+        line(&format!(
+            r#"{{"type":"token_count","rate_limits":{{"limit_id":"{id}","limit_name":"{name}","primary":{{"used_percent":100.0,"resets_at":{at}}}}}}}"#
+        ))
+    };
+    let both =
+        named("code_review", "Code Review", 1797591600) + &named("premium", "Premium", 1797508800);
+    let failure = |turn: &str, message: &str| {
+        line(&format!(
+            r#"{{"type":"task_complete","turn_id":"{turn}","error":{{"message":"{message}","codex_error_info":"usage_limit_exceeded"}}}}"#
+        ))
+    };
+    let premium =
+        "You’ve hit your usage limit for Premium. Switch to another model now, or try again later.";
+    let log_named = both.clone() + &failure("t9", premium);
+    assert_eq!(ended(&log_named, "t9"), at(1797508800));
+    let log_blind = both.clone() + &failure("t10", "You’ve hit your usage limit. Try again later.");
+    assert_eq!(ended(&log_blind, "t10"), None);
+    let dated = "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 9:49 AM.";
+    let log_dated = both.clone() + &failure("t11", dated);
+    let said = |words: &str| Some(Reset::Said(words.to_string()));
+    assert_eq!(ended(&log_dated, "t11"), said("Dec 10th, 2026 9:49 AM"));
+    let today = "You’ve hit your usage limit. Try again at 11:05 PM.";
+    assert_eq!(
+        ended(&(both.clone() + &failure("t12", today)), "t12"),
+        said("11:05 PM")
+    );
+    // A limit that was restored by the time of the failure is not behind it: the one
+    // still spent is.
+    let written = |turn: &str, time: &str, message: &str| {
+        format!(
+            r#"{{"timestamp":"{time}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"{turn}","error":{{"message":"{message}","codex_error_info":"usage_limit_exceeded"}}}}}}"#
+        ) + "\n"
+    };
+    // Premium was spent until 2026-12-17 12:00 UTC, Code Review until 2026-12-18 11:00 UTC.
+    let later = "You’ve hit your usage limit. Try again later.";
+    let next_day = written("t14", "2026-12-18T08:00:00.000Z", later);
+    assert_eq!(ended(&(both.clone() + &next_day), "t14"), at(1797591600));
+    let same_day = written("t15", "2026-12-17T08:00:00.000Z", later);
+    assert_eq!(ended(&(both.clone() + &same_day), "t15"), None);
+    // The time the failure gives is its own and comes first: the counts of the limit
+    // before it may show another reset. It is a time of the clock of Codex without its
+    // offset, so it stays in its words even when the reset of the counts reads the same:
+    // in another time zone, or when the clocks go back, the same words are another moment.
+    let premium_at = |time: &str| {
+        format!(
+            "You’ve hit your usage limit for Premium. Switch to another model now, or try again at {time}."
+        )
+    };
+    let on_day = |turn: &str, time: &str| {
+        both.clone() + &written(turn, "2026-12-17T08:00:00.000Z", &premium_at(time))
+    };
+    assert_eq!(ended(&on_day("t13", "1:30 PM"), "t13"), said("1:30 PM"));
+    assert_eq!(ended(&on_day("t16", "12:00 PM"), "t16"), said("12:00 PM"));
+    assert_eq!(
+        ended(&on_day("t17", "Dec 17th, 2026 12:00 PM"), "t17"),
+        said("Dec 17th, 2026 12:00 PM")
+    );
+    // The failure of 2026-12-09 in Kyiv, as Codex wrote it: the only limit spent is
+    // restored at 09:49 EET the next day, which the words say in the time of Codex.
+    let real = count("codex", 100.0, 1796888967)
+        + &other
+        + &written("t20", "2026-12-09T16:27:44.316Z", dated);
+    assert_eq!(ended(&real, "t20"), said("Dec 10th, 2026 9:49 AM"));
+    // Another turn ended, or none.
+    assert_eq!(turn_end_in(log.as_bytes(), false, "t2"), None);
+    let completed = line(r#"{"type":"task_complete","turn_id":"t3","last_agent_message":"ok"}"#);
+    assert_eq!(
+        turn_end_in(completed.as_bytes(), false, "t3"),
+        Some(TurnEnd::Completed)
+    );
+    let aborted = line(r#"{"type":"turn_aborted","turn_id":"t4","reason":"interrupted"}"#);
+    assert_eq!(
+        turn_end_in(aborted.as_bytes(), false, "t4"),
+        Some(TurnEnd::Aborted)
+    );
+    let stream = line(r#"{"type":"task_complete","turn_id":"t5","error":"stream disconnected"}"#);
+    assert_eq!(
+        turn_end_in(stream.as_bytes(), false, "t5"),
+        Some(TurnEnd::Failed {
+            message: "stream disconnected".to_string(),
+            kind: String::new(),
+            reset: None,
+        })
+    );
+    // An end still being written, a line cut at the start of the tail, and an end quoted
+    // in the output of a tool are not taken.
+    assert_eq!(
+        turn_end_in(completed.trim_end().as_bytes(), false, "t3"),
+        None
+    );
+    assert_eq!(turn_end_in(completed.as_bytes(), true, "t3"), None);
+    let quoted = format!(
+        r#"{{"type":"response_item","payload":{{"type":"function_call_output","output":{}}}}}"#,
+        serde_json::Value::String(completed.trim_end().to_string())
+    ) + "\n";
+    assert_eq!(turn_end_in(quoted.as_bytes(), false, "t3"), None);
+}
+
 /// Временный каталог, удаляется в `Drop`.
 struct Dir(PathBuf);
 

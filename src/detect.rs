@@ -70,7 +70,7 @@ pub fn place() -> String {
 }
 
 /// Место по переменным окружения, которые отдаёт `var`.
-fn place_from(var: &dyn Fn(&str) -> Option<String>) -> String {
+pub(crate) fn place_from(var: &dyn Fn(&str) -> Option<String>) -> String {
     if var("ZELLIJ").is_some() || var("ZELLIJ_SESSION_NAME").is_some() {
         let session = var("ZELLIJ_SESSION_NAME").unwrap_or_else(|| "?".to_string());
         let pane = var("ZELLIJ_PANE_ID").unwrap_or_else(|| "?".to_string());

@@ -314,6 +314,11 @@ pub struct Session {
     /// aborted (`crate::agents`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub ask_turns: IndexMap<String, String>,
+    /// The turn the session's own agent is in, as its hooks name it (`turn_id`, Codex).
+    /// Codex runs no hook when a turn ends with an error, such as a spent usage limit:
+    /// the sweep ends this turn once the rollout shows it ended (`crate::agents`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub turn_id: String,
     /// Контейнер, в котором идёт сессия (начало его идентификатора), если её ведёт
     /// наблюдатель (`crate::observe`), а не хуки.
     #[serde(default, skip_serializing_if = "Option::is_none")]

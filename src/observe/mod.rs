@@ -31,6 +31,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::DateTime;
 use serde_json::{Map, Value};
 
 use crate::config::{self, Settings};
@@ -574,6 +575,252 @@ fn scan_ended(reader: &mut impl BufRead, ended: &mut HashSet<String>) -> u64 {
         }
     }
     whole
+}
+
+/// How much of the end of a Codex rollout is read for the end of the session's own turn.
+const TURN_TAIL: u64 = 1024 * 1024;
+
+/// How a turn of a Codex thread ended, as its rollout shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TurnEnd {
+    /// `task_complete` without an error.
+    Completed,
+    /// `task_complete` with an error: its message and its kind (`codex_error_info`, such
+    /// as `usage_limit_exceeded`), and when a spent usage limit is restored, if that is
+    /// known.
+    Failed {
+        message: String,
+        kind: String,
+        reset: Option<Reset>,
+    },
+    /// `turn_aborted`.
+    Aborted,
+}
+
+/// When the usage limit behind a failed turn of Codex is restored ([`failure_reset`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reset {
+    /// At this moment (unix seconds), by the counts of tokens of that limit
+    /// ([`limit_spent_until`]).
+    At(i64),
+    /// As the message of the failure says it ([`retry_words`]): in the local time of
+    /// Codex, whose time zone is not known here, so the words stay as they are.
+    Said(String),
+}
+
+/// How turn `turn` ended by the end of rollout `rollout`; `None` while it goes on, or
+/// when the rollout cannot be read.
+///
+/// Codex runs no hook when a turn ends with an error, such as a spent usage limit: it
+/// only writes `task_complete` with `error` to the rollout. The end of the current turn
+/// is the last thing a thread writes, apart from counters, so only the last
+/// `TURN_TAIL` bytes are read: a line cut at their start is skipped, and a line without
+/// its end yet is left for the next time. The answer is kept while the rollout keeps
+/// its size.
+pub(crate) fn codex_turn_end(rollout: &Path, turn: &str) -> Option<TurnEnd> {
+    type Seen = HashMap<(PathBuf, String), (u64, Option<TurnEnd>)>;
+    static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut file = File::open(rollout).ok()?;
+    let len = file.metadata().ok()?.len();
+    let key = (rollout.to_path_buf(), turn.to_string());
+    if let Ok(seen) = SEEN.lock()
+        && let Some((size, end)) = seen.get(&key)
+        && *size == len
+    {
+        return end.clone();
+    }
+    let from = len.saturating_sub(TURN_TAIL);
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut tail = Vec::new();
+    file.take(len - from).read_to_end(&mut tail).ok()?;
+    let end = turn_end_in(&tail, from > 0, turn);
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.retain(|(path, _), _| path != rollout);
+        seen.insert(key, (len, end.clone()));
+    }
+    end
+}
+
+/// [`codex_turn_end`] over `tail`, the end of a rollout; `cut` when it does not start at
+/// the start of the rollout, so its first line is only a part of one.
+fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
+    let whole = tail
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let mut lines = tail[..whole].split(|&byte| byte == b'\n');
+    if cut {
+        lines.next();
+    }
+    // Each usage limit (`limit_id`) as its latest count that shows its windows shows it:
+    // a later count that shows it restored puts an earlier spent one aside.
+    let mut limits: HashMap<String, Limit> = HashMap::new();
+    for line in lines {
+        let line = String::from_utf8_lossy(line);
+        if !["rate_limits", "task_complete", "turn_aborted"]
+            .iter()
+            .any(|mark| line.contains(mark))
+        {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if record.get("type").and_then(Value::as_str) != Some("event_msg") {
+            continue;
+        }
+        let Some(payload) = record.get("payload") else {
+            continue;
+        };
+        let kind = payload.get("type").and_then(Value::as_str);
+        if kind == Some("token_count") {
+            if let Some(rates) = payload.get("rate_limits")
+                && let Some(spent) = spent_until(rates)
+            {
+                let text = |key: &str| {
+                    let value = rates.get(key).and_then(Value::as_str);
+                    value.unwrap_or_default().trim().to_string()
+                };
+                let limit = Limit {
+                    name: text("limit_name"),
+                    until: spent,
+                };
+                limits.insert(text("limit_id"), limit);
+            }
+            continue;
+        }
+        if payload.get("turn_id").and_then(Value::as_str) != Some(turn) {
+            continue;
+        }
+        match kind {
+            Some("turn_aborted") => return Some(TurnEnd::Aborted),
+            Some("task_complete") => {
+                let Some(error) = payload.get("error").filter(|error| !error.is_null()) else {
+                    return Some(TurnEnd::Completed);
+                };
+                let message = match error {
+                    Value::String(text) => text.clone(),
+                    _ => error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                };
+                let kind = match error.get("codex_error_info") {
+                    Some(Value::String(kind)) => kind.clone(),
+                    Some(Value::Object(kinds)) => kinds.keys().next().cloned().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let failed_at = record
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                    .map(|time| time.timestamp());
+                let reset = failure_reset(&limits, &message, failed_at);
+                return Some(TurnEnd::Failed {
+                    message,
+                    kind,
+                    reset,
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// When the usage limit behind failure `message`, written at `failed_at` (unix seconds,
+/// if known), is restored. The time the message gives ([`retry_words`]) is the
+/// failure's own: Codex takes it from the answer that refused the turn, and the counts
+/// of tokens before it (`limits`) may show another reset for the same limit. That time
+/// is a time of the clock in the local time of Codex, without its offset, so it names
+/// no moment here: the same words mean another moment in another time zone, and two
+/// moments in one when the clocks go back. The words are kept as they are, even when a
+/// reset of the counts reads the same; the time of the counts ([`limit_spent_until`])
+/// is taken only when the message gives none.
+fn failure_reset(
+    limits: &HashMap<String, Limit>,
+    message: &str,
+    failed_at: Option<i64>,
+) -> Option<Reset> {
+    match retry_words(message) {
+        Some(words) => Some(Reset::Said(words)),
+        None => limit_spent_until(limits, message, failed_at).map(Reset::At),
+    }
+}
+
+/// What the counts of tokens of a rollout last showed about one usage limit: its name
+/// (`limit_name`), by which a failure names it, and until when it is spent, if it is.
+struct Limit {
+    name: String,
+    until: Option<i64>,
+}
+
+/// When failure `message` says to try again, in its own words. Codex writes the time
+/// it knows into the message of a spent usage limit, in its local time: "… try again
+/// at Dec 10th, 2026 9:49 AM.", or only "9:49 AM" on the day of the failure.
+fn retry_words(message: &str) -> Option<String> {
+    const MARK: &str = "try again at ";
+    // The lower case of ASCII letters keeps the byte offsets of the message.
+    let at = message.to_ascii_lowercase().rfind(MARK)? + MARK.len();
+    let words = message[at..].trim().trim_end_matches('.').trim_end();
+    (!words.is_empty()).then(|| words.to_string())
+}
+
+/// Until when the usage limit behind failure `message` is spent, by the counts of
+/// tokens before it (`limits`), when it is clear which limit that is: the one the
+/// message names ("You've hit your usage limit for <name>. …"), or, when it names
+/// none, the only one still spent when the failure was written (`failed_at`, unix
+/// seconds, if known). Several limits may be spent at once, each until its own time.
+fn limit_spent_until(
+    limits: &HashMap<String, Limit>,
+    message: &str,
+    failed_at: Option<i64>,
+) -> Option<i64> {
+    const MARK: &str = "usage limit for ";
+    let spent = |limit: &Limit| {
+        limit
+            .until
+            .filter(|until| failed_at.is_none_or(|at| *until > at))
+    };
+    if let Some(at) = message.find(MARK) {
+        let rest = &message[at + MARK.len()..];
+        let name = rest.split_once(". ").map_or(rest, |(name, _)| name).trim();
+        return limits
+            .iter()
+            .find(|(id, limit)| {
+                id.eq_ignore_ascii_case(name) || limit.name.eq_ignore_ascii_case(name)
+            })
+            .and_then(|(_, limit)| spent(limit));
+    }
+    let mut spent = limits.values().filter_map(spent);
+    let only = spent.next();
+    if spent.next().is_some() { None } else { only }
+}
+
+/// What usage limit `limits` (`rate_limits` of a count of tokens) shows: `None` when it
+/// shows none of its windows, as a count of another limit may; otherwise when its spent
+/// windows are restored, the latest of them, or `Some(None)` when none is spent.
+fn spent_until(limits: &Value) -> Option<Option<i64>> {
+    let windows: Vec<&Value> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|window| limits.get(window))
+        .filter(|window| window.is_object())
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let spent = windows
+        .into_iter()
+        .filter(|window| {
+            window
+                .get("used_percent")
+                .and_then(Value::as_f64)
+                .is_some_and(|used| used >= 100.0)
+        })
+        .filter_map(|window| window.get("resets_at").and_then(Value::as_i64))
+        .max();
+    Some(spent)
 }
 
 /// The turn that a line of a Codex rollout ends: `turn_id` of `task_complete` or

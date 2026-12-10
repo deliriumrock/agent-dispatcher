@@ -20,6 +20,10 @@ struct Paint {
 fn paint(level: Level) -> Paint {
     const WHITE: [u8; 3] = [255, 255, 255];
     match level {
+        Level::Alarm => Paint {
+            fill: [211, 47, 47],
+            ink: WHITE,
+        },
         Level::Attention => Paint {
             fill: [245, 166, 35],
             ink: [32, 32, 32],
@@ -207,6 +211,7 @@ mod tests {
     #[test]
     fn every_level_with_a_count_is_a_tile_and_without_is_a_frame() {
         let fills = [
+            (Level::Alarm, [211, 47, 47]),
             (Level::Attention, [245, 166, 35]),
             (Level::Busy, [33, 118, 199]),
             (Level::Done, [30, 135, 60]),

@@ -318,10 +318,21 @@ impl Procs {
             .map(|proc| self.command(proc))
     }
 
-    /// Жив ли Codex этой сессии: процесс его окна (не общий фоновый процесс и не сервер
-    /// расширения VS Code) с тем же рабочим каталогом. Окно ищется только у сессий в
-    /// zellij: у прочих его может и не быть, и отсутствие ничего не значит.
+    /// Whether the Codex of this session is alive: a process of its window, not the shared
+    /// background process and not the server of the VS Code extension, in the directory
+    /// the session works in or in the one Codex was started in (`Session::root`). The
+    /// window keeps the directory it was started in, while the hooks name the one the
+    /// agent works in, such as a fresh clone for a review: either one will do. Several
+    /// panes may run Codex in one directory, so the window of a session in zellij must
+    /// also be in its pane, by the environment of the window. Only in zellij does no
+    /// window mean that Codex is closed: a session elsewhere may have no window at all.
     fn codex_window(&self, session: &Session) -> Activity {
+        let dirs: Vec<&Path> = std::iter::once(session.cwd.as_str())
+            .chain(session.root.as_deref())
+            .filter(|dir| !dir.is_empty())
+            .map(Path::new)
+            .collect();
+        let zellij = session.place.starts_with("zellij:");
         let window = self.list.iter().any(|proc| {
             let args = self.cmdline(proc.pid);
             detect::is_codex(&args)
@@ -330,8 +341,8 @@ impl Procs {
                     .any(|arg| arg == "app-server" || arg == "exec-server")
                 && fs::read_link(self.dir(proc.pid).join("cwd"))
                     .ok()
-                    .as_deref()
-                    == Some(Path::new(&session.cwd))
+                    .is_some_and(|cwd| dirs.contains(&cwd.as_path()))
+                && (!zellij || self.place_of(proc.pid) == session.place)
         });
         if window {
             Activity::Stuck
@@ -340,6 +351,12 @@ impl Procs {
         } else {
             Activity::Unknown
         }
+    }
+
+    /// Where process `pid` runs, by its environment: the place a hook in it would record.
+    fn place_of(&self, pid: u32) -> String {
+        let env = self.environ(pid);
+        detect::place_from(&|key: &str| env.get(key).filter(|value| !value.is_empty()).cloned())
     }
 
     /// Команда для показа: текст и время запуска.
@@ -704,7 +721,8 @@ mod tests {
         let tui = "/home/u/node_modules/@openai/codex-linux-x64/vendor/bin/codex";
         let daemon = "/home/u/.codex/packages/app-server-daemon/bin/codex";
         proc.add(10, 1, &[daemon, "app-server"], "/other", &[]);
-        proc.add(20, 1, &[tui, "resume"], "/w", &[]);
+        let dev3 = ["ZELLIJ=0", "ZELLIJ_SESSION_NAME=dev", "ZELLIJ_PANE_ID=3"];
+        proc.add(20, 1, &[tui, "resume"], "/w", &dev3);
         proc.add(30, 1, &["/vscode/codex", "app-server"], "/vs", &[]);
         let procs = Procs::scan_in(&proc.root, 100);
         assert_eq!(
@@ -714,6 +732,18 @@ mod tests {
         // Окна в этом каталоге нет: в zellij это значит, что Codex закрыт.
         assert_eq!(
             procs.activity(&session("codex", "t2", "/other", "zellij:dev#3")),
+            Activity::Gone
+        );
+        // The agent works in a clone of its own, the window stays where Codex started.
+        let mut review = session("codex", "t4", "/tmp/review", "zellij:dev#3");
+        review.root = Some("/w".to_string());
+        assert_eq!(procs.activity(&review), Activity::Stuck);
+        // A window in the same directory, but in another pane, is not this session's.
+        let mut beside = session("codex", "t5", "/tmp/review-2", "zellij:dev#7");
+        beside.root = Some("/w".to_string());
+        assert_eq!(procs.activity(&beside), Activity::Gone);
+        assert_eq!(
+            procs.activity(&session("codex", "t6", "/w", "zellij:dev#7")),
             Activity::Gone
         );
         // Сервер расширения VS Code — не окно, и судить по нему нельзя.
