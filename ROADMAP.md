@@ -1,137 +1,143 @@
-# Дорожная карта disp
+# disp roadmap
 
-Куда развивать диспетчер дальше: сервис, кнопки в Telegram, приложения для iOS
-и Android. Состояние на 2026-11-16, сборка 0.8.009.
+> Translated on 2026-12-10 from the Russian original, which is kept unchanged in
+> [ROADMAP.ru.md](ROADMAP.ru.md) for reference and is not updated. Maintain this file.
 
-## Что есть сейчас
+Where to take the dispatcher next: a service, buttons in Telegram, apps for iOS
+and Android. State as of 2026-11-16, build 0.8.009.
 
-- Хуки Claude Code, Codex и Gemini пишут по файлу на сессию в
-  `~/.local/state/disp/`. Все читатели работают с этими файлами напрямую,
-  на той же машине.
-- `disp watch` — основная панель в терминале: список, лента времени, подписи
-  панелей zellij, действия «принять» (`a`), «убрать» (`x`), «перейти» (`g`).
-- `disp yes <id>` — ответ агенту «да» из командной строки: Enter в его панели
-  zellij.
-- Уведомления: рабочий стол (`notify-send` на Linux, `osascript` на macOS) и
-  Telegram — только в одну сторону, без кнопок.
-- `disp gui`: графическая оболочка на Slint (пакет `gui/`), в панели
-  терминала через term-everything или отдельным окном.
-- `disp tray`: значок в трее на Linux и macOS (пакет `tray/`), с 0.8.006;
-  с 0.8.007 `disp watch` и `disp gui` показывают его сами.
+## What there is now
 
-## Главное ограничение
+- The Claude Code, Codex and Gemini hooks write one file per session to
+  `~/.local/state/disp/`. All readers work with these files directly, on the
+  same machine.
+- `disp watch` is the main panel in the terminal: the list, the timeline, zellij
+  pane labels, the actions "accept" (`a`), "remove" (`x`), "go to" (`g`).
+- `disp yes <id>` answers the agent "yes" from the command line: Enter in its
+  zellij pane.
+- Notifications: the desktop (`notify-send` on Linux, `osascript` on macOS) and
+  Telegram, one way only, with no buttons.
+- `disp gui`: a Slint graphical shell (the `gui/` package), in a terminal pane
+  through term-everything or as a separate window.
+- `disp tray`: a tray icon on Linux and macOS (the `tray/` package), since
+  0.8.006; since 0.8.007 `disp watch` and `disp gui` show it themselves.
 
-Трей живёт на той же машине и может читать файлы, как `disp watch`. Телефону
-файлы недоступны: ему нужны сервис, который отдаёт состояние и принимает
-действия, и путь до этого сервиса из сети. Поэтому мобильные приложения
-начинаются не с приложения, а с сервиса.
+## The main limitation
 
-Действие «принять» с телефона — это удалённое управление агентом, который
-выполняет команды на твоей машине. Требования к нему не обсуждаются:
+The tray lives on the same machine and can read the files, as `disp watch`
+does. A phone has no access to the files: it needs a service that serves the
+state and takes actions, and a path to that service over the network. So the
+mobile apps start not with an app but with a service.
 
-- сервис слушает только локальный адрес или частную сеть (Tailscale), не
-  интернет;
-- на каждый запрос нужен токен;
-- перед «да» видно, на что именно соглашаешься: инструмент и команду;
-- каждое действие пишется в журнал `events.jsonl` с отметкой, откуда оно
-  пришло.
+The "accept" action from a phone is remote control of an agent that runs
+commands on your machine. Its requirements are not up for discussion:
 
-## Этапы
+- the service listens only on a local address or a private network (Tailscale),
+  not on the internet;
+- every request needs a token;
+- before "yes" you see what exactly you agree to: the tool and the command;
+- every action is written to the `events.jsonl` log with a mark of where it
+  came from.
 
-### 1. Значок в трее (Linux и macOS) — сделано в 0.8.006
+## Stages
 
-Видно, кто ждёт, даже когда терминал свёрнут.
+### 1. Tray icon (Linux and macOS) — done in 0.8.006
 
-- Значок — плашка со скруглёнными углами и числом сессий, цвет по старшинству
-  таблицы: ждут тебя (жёлтый), работают (синий), остались только готовые
-  (зелёный), только простаивают (серый); открытых сессий нет — пустая серая
-  рамка.
-- Меню: группы «Ждут тебя», «Работают», «Простой», «Готово» — в порядке
-  таблицы; у каждой сессии подменю
-  со статусом, местом и кнопками «Ответить «да»», «Перейти к панели»,
-  «Убрать из списка»; внизу — «Открыть панель» (`disp-gui` окном) и
-  «Убрать значок». Двойной щелчок по значку в GNOME открывает панель.
-- Технически: крейт `tray-icon`. На Linux — бэкенд `ksni`, протокол
-  StatusNotifierItem по D-Bus, без GTK; на macOS — строка меню AppKit,
-  цикл событий ведёт `tao`. Данные — те же файлы и та же библиотека `disp`.
-- Проверено на Ubuntu 26.04 (GNOME 50, расширение AppIndicator): меню и
-  нажатия через D-Bus, смена цвета, ответ «да» в панели zellij. На macOS
-  код только собирается (`cargo check --target aarch64-apple-darwin`);
-  запуск на настоящем Mac ещё впереди.
+You see who is waiting even when the terminal is minimized.
 
-Осталось:
+- The icon is a tile with rounded corners and the session count, coloured by
+  the precedence of the table: waiting for you (yellow), working (blue), only
+  done ones are left (green), only idle ones (grey); no open sessions — an
+  empty grey frame.
+- The menu: the groups "Waiting for you", "Working", "Idle", "Done", in the
+  order of the table; each session has a submenu with its status, its place
+  and the buttons "Answer "yes"", "Go to the pane", "Remove from the list"; at
+  the bottom, "Open the panel" (`disp-gui` as a window) and "Remove the icon".
+  In GNOME a double click on the icon opens the panel.
+- Technically: the `tray-icon` crate. On Linux, the `ksni` backend, the
+  StatusNotifierItem protocol over D-Bus, no GTK; on macOS, the AppKit menu bar,
+  with the event loop run by `tao`. The data: the same files and the same `disp`
+  library.
+- Tested on Ubuntu 26.04 (GNOME 50, the AppIndicator extension): the menu and
+  clicks over D-Bus, colour changes, answering "yes" in a zellij pane. On macOS
+  the code only builds (`cargo check --target aarch64-apple-darwin`); a run on
+  a real Mac is still ahead.
 
-- «Перейти к панели» переводит фокус zellij, но не поднимает окно
-  терминала: на Wayland это запрещено чужим программам. На macOS окно можно
-  поднять через `open -a <терминал>` — нужна настройка с именем терминала.
-- Кнопки прямо в уведомлениях рабочего стола: `notify-send` умеет действия
-  (`--action`), и «Да» можно нажать, не открывая ничего.
+Left to do:
 
-### 2. Сервис `disp serve`
+- "Go to the pane" moves the zellij focus but does not raise the terminal
+  window: on Wayland other programs are not allowed to do that. On macOS the
+  window can be raised with `open -a <terminal>`, which needs a setting with
+  the terminal name.
+- Buttons right in desktop notifications: `notify-send` supports actions
+  (`--action`), and "Yes" can be pressed without opening anything.
 
-Основа для всего удалённого.
+### 2. The `disp serve` service
 
-- Один долгоживущий процесс: следит за каталогом сессий и отдаёт состояние
-  (`GET /sessions`, поток изменений по SSE), принимает действия
+The base for everything remote.
+
+- One long-running process: it watches the sessions directory and serves the
+  state (`GET /sessions`, a stream of changes over SSE), and takes actions
   (`POST /sessions/<id>/yes`, `/ok`, `/name`).
-- Внутри — та же библиотека, что у `disp watch`: правила, сортировка,
-  проверка «агент ещё ждёт» перед нажатием Enter.
-- Запуск как пользовательский сервис systemd.
-- Токен — в `~/.config/disp/env`, как токен Telegram.
+- Inside, the same library as in `disp watch`: the rules, the sorting, the
+  "the agent is still waiting" check before pressing Enter.
+- Runs as a systemd user service.
+- The token is in `~/.config/disp/env`, like the Telegram token.
 
-### 3. Кнопки в Telegram
+### 3. Buttons in Telegram
 
-Самый быстрый путь на телефон: работает на iOS и Android сразу, без магазинов
-приложений.
+The fastest way to the phone: it works on iOS and Android at once, with no app
+stores.
 
-- К уведомлению «✋ ждёт тебя» добавляются кнопки «Да», «Убрать»,
-  «Подробнее».
-- Ответы бота принимает `disp serve` (опрос `getUpdates`, без внешнего адреса).
-- Принимаются только нажатия из настроенного чата `DISP_TG_CHAT`.
+- The "✋ waiting for you" notification gets the buttons "Yes", "Remove",
+  "Details".
+- `disp serve` takes the bot's answers (polling `getUpdates`, with no external
+  address).
+- Only presses from the configured chat `DISP_TG_CHAT` are accepted.
 
-Ограничение: текст уведомления сейчас нарочно без промптов и кода. Чтобы
-решать «да» осознанно, нужно показывать команду — значит, она уйдёт в
-Telegram. Это решение за тобой.
+Limitation: the notification text now leaves out prompts and code on purpose.
+To decide on "yes" knowingly, you need to see the command, which means it goes
+to Telegram. That decision is yours.
 
-### 4. Приложение для телефона: сначала веб-приложение (PWA)
+### 4. A phone app: a web app (PWA) first
 
-Одно приложение на iOS и Android, без магазинов и без аккаунта разработчика
-Apple.
+One app on iOS and Android, with no app stores and no Apple developer account.
 
-- `disp serve` отдаёт ещё и страницу: список, ленты, кнопки. На телефоне она
-  ставится на главный экран как приложение.
-- Push-уведомления: Web Push работает на Android и на iOS с 16.4 для
-  приложений, добавленных на главный экран.
-- Доступ — через Tailscale: телефон и машина в одной частной сети, наружу
-  ничего не открыто.
+- `disp serve` also serves a page: the list, the timelines, the buttons. On the
+  phone it is added to the home screen as an app.
+- Push notifications: Web Push works on Android, and on iOS since 16.4 for apps
+  added to the home screen.
+- Access is through Tailscale: the phone and the machine are in one private
+  network, and nothing is open to the outside.
 
-### 5. Нативные приложения iOS и Android — если PWA не хватит
+### 5. Native iOS and Android apps — if a PWA is not enough
 
-Нужны, только если понадобится то, чего веб не умеет: действия прямо на
-экране блокировки, виджеты, Live Activities в iOS, надёжная доставка push.
+They are needed only if something comes up that the web cannot do: actions
+right on the lock screen, widgets, Live Activities on iOS, reliable push
+delivery.
 
-- Варианты:
-  - **Tauri 2 + Svelte:** одна кодовая база для трея на десктопе, Android и
-    iOS; бэкенд на Rust может встроить библиотеку `disp` напрямую.
-  - **Нативно (Kotlin/Compose и Swift/SwiftUI):** лучшее качество на каждой
-    платформе, но две кодовые базы.
-- Для iOS: аккаунт Apple Developer (99 $ в год) — для TestFlight и push через
-  APNs; без него приложение живёт на телефоне 7 дней.
-- Push в нативных приложениях идёт через APNs и FCM — нужен сервер с ключами
-  или ретранслятор вроде ntfy.
+- Options:
+  - **Tauri 2 + Svelte:** one code base for the desktop tray, Android and
+    iOS; the Rust backend can embed the `disp` library directly.
+  - **Native (Kotlin/Compose and Swift/SwiftUI):** the best quality on each
+    platform, but two code bases.
+- For iOS: an Apple Developer account ($99 a year), for TestFlight and push
+  through APNs; without it the app lives on the phone for 7 days.
+- Push in native apps goes through APNs and FCM, which needs a server with the
+  keys or a relay such as ntfy.
 
-## Порядок и развилки
+## Order and open choices
 
-Рекомендуемый порядок: **трей (сделан) → `disp serve` → кнопки в Telegram →
-PWA**, а нативные приложения — только по итогам PWA.
+Recommended order: **tray (done) → `disp serve` → buttons in Telegram →
+PWA**, and native apps only after the results of the PWA.
 
-Решено: macOS нужен; трей на `tray-icon` работает на обеих системах.
+Decided: macOS is needed; the tray on `tray-icon` works on both systems.
 
-Решить до следующих этапов:
+To decide before the next stages:
 
-1. Откуда заходить с телефона: только из дома или отовсюду. Отовсюду — значит
-   Tailscale или аналог.
-2. Какие действия разрешить удалённо: только «убрать» или и «да». «Да» —
-   удалённое выполнение команд, см. требования выше.
-3. Что делать с оболочкой на Slint (`gui/`), если выбор падёт на Tauri:
-   держать обе не имеет смысла.
+1. Where to connect from with the phone: only from home, or from anywhere. From
+   anywhere means Tailscale or something similar.
+2. Which actions to allow remotely: only "remove", or "yes" too. "Yes" is
+   remote execution of commands; see the requirements above.
+3. What to do with the Slint shell (`gui/`) if the choice falls on Tauri:
+   keeping both makes no sense.

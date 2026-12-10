@@ -9,8 +9,8 @@ publish = false
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 disp = { path = ".." }
-# Только программный рендерер: окно должно рисоваться без видеокарты, иначе его
-# не покажет term-everything в панели терминала.
+# Only the software renderer: the window must draw without a graphics card, or
+# term-everything will not show it in a terminal pane.
 slint = { version = "1.18", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
 
 [build-dependencies]

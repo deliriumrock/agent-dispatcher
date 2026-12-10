@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Разбирает журнал поддельного терминала: какие картинки zellij передал и где разместил.
+"""Parses the log of the fake terminal: which images zellij sent and where it placed them.
 
-Печатает события графического протокола и собирает итоговый «экран» (только картинки)
-в PNG. Использование: shots.py <журнал> <png> [смещение-в-байтах] [колонок строк]
+Prints the graphics protocol events and puts the final "screen" (images only) together
+into a PNG. Usage: shots.py <log> <png> [offset-in-bytes] [columns rows]
 """
 import base64
 import re
@@ -15,7 +15,7 @@ TOKEN = re.compile(rb"\x1b\[(\d+);(\d+)H|\x1b\[H|\x1b_G([^;\x1b]*)(?:;([^\x1b]*)
 
 
 def png(path: str, width: int, height: int, rgba: bytearray) -> None:
-    """Пишет RGBA-буфер в PNG без сторонних библиотек."""
+    """Writes an RGBA buffer to a PNG without third-party libraries."""
     def chunk(kind: bytes, body: bytes) -> bytes:
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
@@ -118,7 +118,8 @@ def main() -> int:
                 for channel, value in enumerate((r, g, b)):
                     canvas[to + channel] = (value * a + canvas[to + channel] * (255 - a)) // 255
     if len(sys.argv) > 7:
-        # Вырезать прямоугольник x,y,w,h и увеличить в целое число раз: так видны детали.
+        # Cut out the rectangle x,y,w,h and enlarge it a whole number of times: this shows
+        # the details.
         cx, cy, cw, ch = (int(part) for part in sys.argv[6].split(","))
         scale = int(sys.argv[7])
         zoomed = bytearray()

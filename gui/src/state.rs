@@ -1,7 +1,7 @@
-//! Состояние оболочки: строки, выбор, сортировка — и действия над сессиями.
+//! State of the shell: rows, selection, sorting, and the actions on sessions.
 //!
-//! Окна здесь нет: состояние превращается в данные для окна функцией [`State::view`],
-//! а клавиши и щелчки приходят как [`Pressed`] и имена команд.
+//! There is no window here: [`State::view`] turns the state into data for the window,
+//! and keys and clicks come in as [`Pressed`] and command names.
 
 use std::time::SystemTime;
 
@@ -20,39 +20,39 @@ use slint::{ModelRc, SharedString, VecModel};
 
 use crate::{DetailField, Hint, Pressed, Segment, SessionRow, Tick};
 
-/// Какой длины бывает окно ленты времени, в секундах: от получаса до суток.
+/// The lengths the timeline window can have, in seconds: from half an hour to a day.
 const SPANS: [i64; 6] = [1_800, 3_600, 10_800, 21_600, 43_200, 86_400];
-/// Окно ленты при запуске: три часа.
+/// The timeline window at start: three hours.
 const SPAN_DEFAULT: i64 = 10_800;
-/// Сколько секунд сообщение о результате действия остаётся в нижней полосе.
+/// How many seconds a message about the result of an action stays in the bottom bar.
 const NOTICE_SEC: i64 = 5;
-/// Сколько последних записей журнала идёт в ленты времени.
+/// How many of the last journal records go into the timelines.
 const HISTORY_LINES: usize = 20_000;
-/// На сколько делений разбито окно ленты: раз в деление она сдвигается.
+/// How many slots the timeline window is split into: the timeline moves once per slot.
 const LANE_SLOTS: usize = 600;
-/// На сколько строк сдвигают выбор клавиши PageUp и PageDown.
+/// How many rows PageUp and PageDown move the selection by.
 const PAGE: usize = 8;
-/// Ширина окна, с которой видны ленты времени.
+/// The window width from which the timelines are shown.
 const LANE_FROM_WIDTH: f32 = 620.0;
-/// Высота строки сессии в списке, логические пиксели; совпадает с разметкой окна.
+/// Height of a session row in the list, in logical pixels; matches the window markup.
 const ROW_HEIGHT: f32 = 52.0;
-/// Высота строки агента под сессией, логические пиксели.
+/// Height of an agent line under a session, in logical pixels.
 const AGENT_LINE: f32 = 18.0;
 
-/// Что нужно сделать с самим окном после действия.
+/// What to do with the window itself after an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Ничего, только показать новое состояние.
+    /// Nothing, only show the new state.
     None,
-    /// Прокрутить список к выбранной строке.
+    /// Scroll the list to the selected row.
     Reveal,
-    /// Передать ввод строке названия.
+    /// Pass input to the name field.
     StartRename,
-    /// Закрыть окно.
+    /// Close the window.
     Quit,
 }
 
-/// Сообщение в нижней полосе.
+/// A message in the bottom bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Notice {
     text: String,
@@ -60,47 +60,47 @@ struct Notice {
     until: i64,
 }
 
-/// Данные для окна.
+/// Data for the window.
 pub struct ViewData {
-    /// Ширина ленты времени в логических пикселях; ноль — лент нет.
+    /// Width of the timeline in logical pixels; zero means no timelines.
     pub lane_width: f32,
-    /// Строки списка.
+    /// Rows of the list.
     pub rows: ModelRc<SessionRow>,
-    /// Подписи шкалы над лентами.
+    /// Labels of the scale above the timelines.
     pub ticks: ModelRc<Tick>,
-    /// Подробности выбранной сессии; пусто, если они закрыты.
+    /// Details of the selected session; empty if they are closed.
     pub details: ModelRc<DetailField>,
-    /// Подсказки по клавишам.
+    /// Key hints.
     pub hints: ModelRc<Hint>,
-    /// Счётчики: ждут человека, готово, работают, молчат.
+    /// Counters: waiting for a human, done, working, quiet.
     pub counts: [i32; 4],
-    /// Время.
+    /// The time.
     pub clock: SharedString,
-    /// Сортировка словами.
+    /// The sorting in words.
     pub sort: SharedString,
-    /// Длина окна ленты словами.
+    /// Length of the timeline window in words.
     pub span: SharedString,
-    /// Показаны ли принятые сессии.
+    /// Whether accepted sessions are shown.
     pub show_all: bool,
-    /// Открыты ли подробности.
+    /// Whether the details are open.
     pub details_open: bool,
-    /// Номер выбранной строки.
+    /// Index of the selected row.
     pub selected: i32,
-    /// Вид выбранной строки: по нему окно берёт цвет.
+    /// Kind of the selected row: the window takes its colour from it.
     pub selected_kind: i32,
-    /// Заголовок подробностей.
+    /// Title of the details.
     pub selected_title: SharedString,
-    /// Сообщение о последнем действии.
+    /// Message about the last action.
     pub notice: SharedString,
-    /// Сообщение об ошибке или отказе.
+    /// The message is about an error or a refusal.
     pub notice_error: bool,
-    /// Вопрос о приёмке работающей сессии; пусто, если вопроса нет.
+    /// Question about accepting a working session; empty if there is no question.
     pub question: SharedString,
-    /// Идёт ли ввод названия.
+    /// Whether a name is being entered.
     pub renaming: bool,
 }
 
-/// Состояние оболочки.
+/// State of the shell.
 pub struct State {
     paths: Paths,
     rows: Vec<Row>,
@@ -120,12 +120,12 @@ pub struct State {
 }
 
 impl State {
-    /// Состояние по файлам диспетчера. Заодно исправляет записи прежних версий.
+    /// The state from the dispatcher files. Also repairs records of earlier versions.
     pub fn new() -> Self {
         board::repair_roots(&Board::load());
         let paths = Paths::from_env();
-        // Агенты в контейнерах: фоновый поток записывает перемены у них в файлы сессий,
-        // а окно видит их, как события хуков, не дожидаясь `docker exec`.
+        // Agents in containers: a background thread writes their changes to the session
+        // files, and the window sees them like hook events, without waiting for `docker exec`.
         observe::watch(Store::new(paths.clone()));
         State::empty(paths)
     }
@@ -150,12 +150,12 @@ impl State {
         }
     }
 
-    /// Перечитывает сессии и журнал.
+    /// Rereads the sessions and the journal.
     pub fn reload(&mut self) {
         let board = Board::load();
         let rows = board.visible(self.show_all);
         self.set_rows(rows, board.now);
-        // Журнал для лент перечитывается, только когда он изменился.
+        // The journal for the timelines is reread only when it has changed.
         let journal = store::file_stamp(&self.paths.events());
         if self.history_seen != Some(journal) {
             self.history = History::from_events(&board::journal(&self.paths, HISTORY_LINES));
@@ -164,8 +164,8 @@ impl State {
         self.seen = Some(self.stamp(config::now()));
     }
 
-    /// Перечитывает сессии, если изменился их каталог, истекло сообщение или пришло время
-    /// обновить возрасты. Возвращает, было ли что перечитывать.
+    /// Rereads the sessions if their directory changed, the message expired or it is time
+    /// to update the ages. Returns whether there was anything to reread.
     pub fn refresh(&mut self) -> bool {
         let now = config::now();
         let expired = self
@@ -179,10 +179,10 @@ impl State {
         true
     }
 
-    /// Отпечаток того, что видно в окне: файлы сессий и время с точностью, с какой
-    /// оно показано. В панели терминала каждая перерисовка — целый кадр, поэтому
-    /// без подробностей окно обновляется раз в минуту, а с ними — раз в секунду:
-    /// там видно, сколько секунд назад было событие.
+    /// A fingerprint of what the window shows: the session files and the time at the
+    /// precision it is shown with. In a terminal pane every redraw is a whole frame, so
+    /// without details the window is updated once a minute, and with them once a second:
+    /// they show how many seconds ago the event was.
     fn stamp(&self, now: i64) -> (Signature, i64) {
         let step = if self.details { 1 } else { 60 };
         (
@@ -191,8 +191,8 @@ impl State {
         )
     }
 
-    /// Заменяет строки свежими. Выбор остаётся на той же сессии; если её больше нет
-    /// в списке, он остаётся на том же месте.
+    /// Replaces the rows with fresh ones. The selection stays on the same session; if it
+    /// is no longer in the list, the selection stays at the same position.
     fn set_rows(&mut self, mut rows: Vec<Row>, now: i64) {
         board::sort_rows(&mut rows, self.sort);
         self.rows = rows;
@@ -211,7 +211,7 @@ impl State {
         }
     }
 
-    /// Ставит выбор на строку `index` (или на последнюю, если строк меньше).
+    /// Selects row `index` (or the last one if there are fewer rows).
     pub fn select(&mut self, index: usize) {
         self.selected = index.min(self.rows.len().saturating_sub(1));
         self.selected_key = self.selected_row().map(Row::key);
@@ -221,8 +221,8 @@ impl State {
         self.rows.get(self.selected)
     }
 
-    /// Показывает сообщение в нижней полосе. Срок отсчитывается от текущего времени:
-    /// строки в простое перечитываются раз в минуту, и их время может отставать.
+    /// Shows a message in the bottom bar. Its lifetime counts from the current time: while
+    /// idle, the rows are reread once a minute, and their time may lag behind.
     fn notify(&mut self, text: impl Into<String>, error: bool) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -231,7 +231,7 @@ impl State {
         });
     }
 
-    /// Обрабатывает клавишу.
+    /// Handles a key.
     pub fn key(&mut self, key: Pressed) -> Outcome {
         if self.confirm {
             self.confirm = false;
@@ -288,15 +288,15 @@ impl State {
         Outcome::Reveal
     }
 
-    /// Выполняет команду над выбранной строкой: `approve` (принять — ответить агенту «да»),
-    /// `remove` (убрать из списка), `focus` (перейти) или `rename` (назвать).
-    /// Так же называются кнопки в подробностях.
+    /// Runs a command on the selected row: `approve` (answer "yes" to the agent),
+    /// `remove` (remove from the list), `focus` (go to) or `rename` (name it).
+    /// The buttons in the details have the same names.
     pub fn command(&mut self, name: &str) -> Outcome {
         let Some(row) = self.selected_row() else {
             return Outcome::None;
         };
         match name {
-            // Enter уходит в панель агента: решаем по только что перечитанной записи.
+            // Enter goes to the agent's pane: decide by the record that was just reread.
             "approve" if row.view != View::Wait => {
                 self.notify(
                     t!(
@@ -308,7 +308,7 @@ impl State {
                 );
             }
             "approve" => self.approve(),
-            // Убранную строку клавиша возвращает, про работающую сначала спрашивает.
+            // The key brings a removed row back, and asks first about a working one.
             "remove" if row.session.accepted => self.unaccept(),
             "remove" if row.is_active() => self.confirm = true,
             "remove" => self.accept(false),
@@ -325,7 +325,7 @@ impl State {
         Outcome::None
     }
 
-    /// Заканчивает ввод названия: непустое записывается выбранной строке.
+    /// Finishes entering a name: a non-empty one is saved to the selected row.
     pub fn rename(&mut self, title: &str) {
         self.renaming = false;
         let title = title.trim();
@@ -360,7 +360,7 @@ impl State {
                 let summary = row.summary();
                 self.notify(tr!("removed: {summary}", "убрано: {summary}", "прибрано: {summary}"), false);
             }
-            // Пока мы смотрели на экран, сессия снова заработала: спрашиваем.
+            // While we were looking at the screen, the session started working again: ask.
             Ok(Accepted::StillActive) => self.confirm = true,
             Err(err) => self.notify(tr!("not saved: {err}", "не записано: {err}", "не записано: {err}"), true),
         }
@@ -368,7 +368,7 @@ impl State {
         self.reload();
     }
 
-    /// Отвечает агенту выбранной сессии вариантом по умолчанию.
+    /// Answers the agent of the selected session with the default option.
     fn approve(&mut self) {
         // The question the row showed: Enter must answer that one, not another that a
         // sweep elsewhere found meanwhile. `panes::approve` reads the record again under
@@ -406,7 +406,7 @@ impl State {
         self.reload();
     }
 
-    /// Выбранная строка, заново прочитанная с диска под блокировкой хранилища.
+    /// The selected row, read again from disk under the store lock.
     fn fresh(&mut self) -> Option<(Board, Option<std::fs::File>, Row)> {
         let path = self.selected_row()?.path.clone();
         let board = Board::load();
@@ -426,7 +426,7 @@ impl State {
         }
     }
 
-    /// Пересортировывает строки по текущему полю. Выбор остаётся на той же сессии.
+    /// Sorts the rows again by the current field. The selection stays on the same session.
     fn resort(&mut self) {
         let rows = std::mem::take(&mut self.rows);
         self.set_rows(rows, self.now);
@@ -434,7 +434,8 @@ impl State {
         self.notify(tr!("sort: {sort}", "сортировка: {sort}", "сортування: {sort}"), false);
     }
 
-    /// Меняет длину окна ленты на `steps` ступеней: меньше нуля — ближе, больше — дальше.
+    /// Changes the length of the timeline window by `steps` steps: below zero is closer,
+    /// above zero is farther.
     fn zoom(&mut self, steps: isize) {
         let at = SPANS
             .iter()
@@ -443,10 +444,10 @@ impl State {
         self.span = SPANS[at.saturating_add_signed(steps).min(SPANS.len() - 1)];
     }
 
-    /// Данные для окна шириной `width` логических пикселей.
+    /// Data for a window `width` logical pixels wide.
     pub fn view(&self, width: f32) -> ViewData {
         let window = Window::ending_at(self.now, self.span, LANE_SLOTS);
-        // Строки идут одна под другой; у строки с агентами высота больше.
+        // Rows go one under another; a row with agents is taller.
         let mut top = 0.0;
         let rows: Vec<SessionRow> = self
             .rows
@@ -534,7 +535,7 @@ impl State {
         }
     }
 
-    /// Строка списка для окна.
+    /// A list row for the window.
     fn session_row(&self, row: &Row, window: Window) -> SessionRow {
         let s = &row.session;
         let subtasks = row.subtasks();
@@ -543,7 +544,7 @@ impl State {
             .into_iter()
             .map(SharedString::from)
             .collect();
-        // Важное рисуется последним и перекрывает остальное.
+        // The important parts are drawn last and cover the rest.
         let mut lane = self.history.lane(row, self.now);
         lane.sort_by_key(|segment| segment.phase);
         let span = window.span as f32;
@@ -583,7 +584,7 @@ impl State {
     }
 }
 
-/// Возраст строки с точностью до минуты: окно в простое обновляется раз в минуту.
+/// Age of a row to the minute: while idle, the window is updated once a minute.
 fn coarse_age(seconds: i64) -> String {
     if seconds < 60 {
         tr!("<1m", "<1м", "<1хв")
@@ -596,7 +597,7 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(items))
 }
 
-/// Вид строки числом, как его понимает описание окна: по нему берётся цвет.
+/// Kind of a row as a number, as the window description reads it: the colour is chosen by it.
 fn kind(view: View) -> i32 {
     match view {
         View::Wait => 0,
@@ -611,7 +612,7 @@ fn kind(view: View) -> i32 {
     }
 }
 
-/// Ширина ленты времени: треть окна, а в узком окне лент нет.
+/// Width of the timeline: a third of the window, and a narrow window has no timelines.
 fn lane_width(width: f32) -> f32 {
     if width < LANE_FROM_WIDTH {
         0.0
@@ -620,10 +621,10 @@ fn lane_width(width: f32) -> f32 {
     }
 }
 
-/// Подписи шкалы над лентами: круглое местное время, без наложений друг на друга
-/// и на подпись длины окна у левого края.
+/// Labels of the scale above the timelines: round local times that overlap neither each
+/// other nor the label of the window length at the left edge.
 fn ticks(window: Window, width: f32) -> Vec<Tick> {
-    // Подпись вида `17:00` с промежутком занимает около 56 пикселей.
+    // A label like `17:00` with its gap takes about 56 pixels.
     let labels = (lane_width(width) / 56.0).floor().max(1.0) as usize;
     let offset = i64::from(Local::now().offset().local_minus_utc());
     window
@@ -640,7 +641,7 @@ fn ticks(window: Window, width: f32) -> Vec<Tick> {
         .collect()
 }
 
-/// Подсказки по клавишам: сколько помещается в окно шириной `width`.
+/// Key hints: as many as fit in a window `width` wide.
 fn hints(width: f32) -> Vec<Hint> {
     let hint = |key: &str, text: &str| Hint {
         key: key.into(),
@@ -685,7 +686,7 @@ mod tests {
     use super::*;
 
     fn row(agent: &str, task: &str, status: Status, updated: i64) -> Row {
-        // Ожидания тестов написаны по-русски.
+        // The test expectations are written in Russian.
         disp::i18n::set(disp::i18n::Lang::Ru);
         let session = Session {
             agent: agent.to_string(),
@@ -741,7 +742,7 @@ mod tests {
         assert_eq!(state.selected, 2);
         state.key(Pressed::Home);
         assert_eq!(state.selected, 0);
-        // Сортировка по задаче; выбор остаётся на той же сессии.
+        // Sorting by task; the selection stays on the same session.
         state.key(Pressed::Char('s'));
         state.key(Pressed::Char('s'));
         assert_eq!(tasks(&state), ["done", "wait", "work"]);
@@ -760,7 +761,7 @@ mod tests {
             "0000wait ещё ждёт тебя. Убрать из списка всё равно?  y — да, любая другая клавиша — нет"
                 .replace("0000wait", &state.rows[0].sid)
         );
-        // Любая другая клавиша — отказ.
+        // Any other key is a no.
         state.key(Pressed::Char('n'));
         assert!(!state.confirm);
         assert_eq!(
@@ -769,7 +770,7 @@ mod tests {
         );
         assert_eq!(state.key(Pressed::Char('n')), Outcome::StartRename);
         assert!(state.renaming);
-        // Пустое название — отмена ввода, файлы не трогаются.
+        // An empty name cancels the input; the files are not touched.
         state.rename("   ");
         assert!(!state.renaming);
     }
@@ -777,14 +778,14 @@ mod tests {
     #[test]
     fn answer_is_only_for_a_waiting_agent() {
         let mut state = state();
-        // Вторая строка работает: отвечать нечего, нажатие не уходит.
+        // The second row is working: there is nothing to answer, the key press is not sent.
         state.key(Pressed::Down);
         assert_eq!(state.key(Pressed::Char('a')), Outcome::None);
         assert_eq!(
             state.notice.as_ref().map(|notice| notice.text.as_str()),
             Some("агент сейчас ничего не спрашивает")
         );
-        // Пробел больше ничего не делает.
+        // Space no longer does anything.
         assert_eq!(state.key(Pressed::Char(' ')), Outcome::None);
         assert!(!state.confirm);
     }
@@ -804,7 +805,7 @@ mod tests {
         assert_eq!(rows[1].age.as_str(), "<1м");
         assert_eq!(rows[2].headline.as_str(), "[убрано] Задача done");
         assert!(rows[2].accepted);
-        // Принятая строка в счётчики не входит.
+        // An accepted row is not counted.
         assert_eq!(view.counts, [1, 0, 1, 0]);
         assert_eq!(view.selected_kind, 0);
         let details: Vec<DetailField> = view.details.iter().collect();
@@ -838,7 +839,8 @@ mod tests {
             .map(|row| row.segments.iter().collect())
             .unwrap_or_default();
         assert_eq!(segments.len(), 1);
-        // Отрезок с 100 по 1000 в окне от −800 длиной 1800: от половины до правого края.
+        // A segment from 100 to 1000 in a window from −800 of length 1800: from the middle
+        // to the right edge.
         assert!((segments[0].start - 0.5).abs() < 1e-6);
         assert!((segments[0].width - 0.5).abs() < 1e-6);
         assert_eq!(segments[0].phase, 3);
@@ -847,7 +849,7 @@ mod tests {
     #[test]
     fn idle_window_is_refreshed_once_a_minute() {
         let mut state = state();
-        // Без подробностей время в отпечатке — минуты, с подробностями — секунды.
+        // Without details the time in the fingerprint is in minutes, with details in seconds.
         assert_eq!(state.stamp(119).1, 1);
         assert_eq!(state.stamp(120).1, 2);
         state.details = true;
@@ -859,12 +861,12 @@ mod tests {
     #[test]
     fn notice_lives_from_now_even_when_rows_are_old() {
         let mut state = state();
-        // Строки перечитаны давно: их время на минуту позади.
+        // The rows were reread long ago: their time is a minute behind.
         state.now = config::now() - 60;
         state.notify("эта сессия не в zellij: vscode", true);
         let until = state.notice.as_ref().map_or(0, |notice| notice.until);
         assert!(until >= config::now() + NOTICE_SEC - 1);
-        // Перечитанные строки с тем же отставанием сообщение не стирают.
+        // Rows reread with the same lag do not clear the message.
         let rows = std::mem::take(&mut state.rows);
         state.set_rows(rows, config::now() - 60);
         assert!(state.notice.is_some());

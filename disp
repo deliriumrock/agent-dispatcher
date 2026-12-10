@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# disp — диспетчер сессий AI-агентов (Claude Code, Codex CLI, Gemini CLI).
+# disp — a session dispatcher for AI agents (Claude Code, Codex CLI, Gemini CLI).
 #
-# Хуки агентов вызывают `disp hook <agent>`, скрипт ведёт по одному JSON-файлу
-# на сессию и показывает общую таблицу: что работает, что ждёт тебя,
-# что закончено и ещё не принято.
+# Agent hooks call `disp hook <agent>`; the script keeps one JSON file per
+# session and shows a common table: what is working, what is waiting for you,
+# what is done and not accepted yet.
 #
-# Нужны: bash 4+, jq. Желательны: flock, git, notify-send, curl.
-# Состояние:  ${XDG_STATE_HOME:-~/.local/state}/disp/
-# Настройки:  ${XDG_CONFIG_HOME:-~/.config}/disp/env   (строки KEY=VALUE)
+# Required: bash 4+, jq. Recommended: flock, git, notify-send, curl.
+# State:     ${XDG_STATE_HOME:-~/.local/state}/disp/
+# Settings:  ${XDG_CONFIG_HOME:-~/.config}/disp/env   (KEY=VALUE lines)
 
 set -u
 VERSION="0.1.0"
@@ -17,7 +17,7 @@ CONF_FILE="${DISP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/disp/env}"
 
 now_ts() { printf '%s' "${DISP_NOW:-$(date +%s)}"; }
 
-# Читаем только известные ключи; файл не исполняется как shell.
+# Only known keys are read; the file is not run as shell code.
 load_conf() {
   [ -r "$CONF_FILE" ] || return 0
   local k v
@@ -57,10 +57,10 @@ detect_where() {
   fi
 }
 
-# Краткое название сессии, которое агент придумал сам. Claude Code пишет его в транскрипт
-# (записи ai-title, после /rename — custom-title). У остальных агентов берём заголовок
-# панели zellij: Codex ставит туда «тема | проект».
-agent_title() { # agent_title <agent> <transcript_path> <full|fast> <имя каталога>
+# A short session name that the agent made up itself. Claude Code writes it to the transcript
+# (ai-title records, custom-title after /rename). For the other agents we take the title of
+# the zellij pane: Codex puts "topic | project" there.
+agent_title() { # agent_title <agent> <transcript_path> <full|fast> <directory name>
   local agent="$1" tp="$2" mode="$3" dir="${4:-}" t="" id kind rest
   if [ "$agent" = claude ]; then
     [ -n "$tp" ] && [ -r "$tp" ] || return 0
@@ -78,8 +78,8 @@ agent_title() { # agent_title <agent> <transcript_path> <full|fast> <имя ка
     [ "$id" = "terminal_${ZELLIJ_PANE_ID}" ] && t="$rest" && break
   done < <("${zl[@]}" 2>/dev/null)
   [ -n "$t" ] || return 0
-  # Убираем спиннер в начале и « | проект» в конце; заголовок оболочки (user@host:путь),
-  # имя агента и имя каталога названием задачи не считаем.
+  # Strip the spinner at the start and " | project" at the end; the shell title
+  # (user@host:path), the agent name and the directory name do not count as a task name.
   printf '%s' "$t" | jq -rR --arg agent "$agent" --arg dir "$dir" '
     sub("^[^\\p{L}\\p{N}]+"; "")
     | (if $dir != "" and endswith(" | " + $dir) then .[0:(length - (" | " + $dir | length))] else . end)
@@ -99,7 +99,7 @@ send_note() {
   if [ "${DISP_DESKTOP:-1}" != 0 ] && command -v notify-send >/dev/null 2>&1; then
     (notify-send -a disp -- "$text" "$title" </dev/null >/dev/null 2>&1 &)
   fi
-  # В Telegram уходит только строка статуса: имя задачи, агент, место. Без текста промптов.
+  # Only the status line goes to Telegram: the task name, the agent, the place. No prompt text.
   if [ -n "${DISP_TG_TOKEN:-}" ] && [ -n "${DISP_TG_CHAT:-}" ] && command -v curl >/dev/null 2>&1; then
     (printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$DISP_TG_TOKEN" |
       curl -sS --max-time 8 -o /dev/null -K - \
@@ -108,8 +108,8 @@ send_note() {
   fi
 }
 
-# Переход состояния. stdin: payload хука. Вывод, три строки JSON:
-# новое состояние, уведомление (или null), запись журнала (или null).
+# A state transition. stdin: the hook payload. Output, three JSON lines:
+# the new state, the notification (or null), the log entry (or null).
 read -r -d '' JQ_STEP <<'JQ' || true
 def oneline: tostring | gsub("[\\n\\r\\t]+"; " ") | gsub("^ +| +$"; "");
 def clip($n): if length > $n then .[0:$n - 1] + "…" else . end;
@@ -201,8 +201,8 @@ def dur($d): if $d < 60 then "\($d)с" elif $d < 3600 then "\($d / 60 | floor)м
      | $s + {status: "error", done_at: $now, detail: $d, accepted: false,
              _n: {text: "⛔ \($label) · \($who): \($d) · \($where)", title: $s.title}}
    elif $act == "intr" then
-     # Ход прерван пользователем (Codex: Interrupt). Он сам у клавиатуры, уведомление не нужно,
-     # но строка остаётся в списке до явной приёмки.
+     # The user interrupted the turn (Codex: Interrupt). They are at the keyboard, so no
+     # notification is needed, but the row stays in the list until it is accepted explicitly.
      $s + (if $s.status == "working" or $s.status == "waiting"
            then {status: "done", done_at: $now, detail: "ход прерван", subagents: 0, accepted: false}
            else {} end)
@@ -289,8 +289,8 @@ hook_main() {
   where="$(detect_where)"
   now="$(now_ts)"
 
-  # Название, которое агент дал сессии сам. События инструментов самые частые, поэтому на них
-  # ищем название, только пока оно ещё не найдено и строка не названа вручную.
+  # The name the agent gave the session itself. Tool events are the most frequent, so on them
+  # we look for the name only while it is not found yet and the row has not been named by hand.
   local atitle="" cur=""
   if [ "$act" = tool ]; then
     [ -s "$file" ] && cur="$(<"$file")"
@@ -319,7 +319,7 @@ hook_main() {
       "$JQ_STEP" 2>/dev/null
   }
   out="$(step "$oldsrc")" || out=""
-  # Битый файл состояния или битый payload: начинаем строку заново с пустого payload.
+  # A broken state file or a broken payload: start the row over from an empty payload.
   [ -n "$out" ] || out="$(payload='{}' step /dev/null)" || out=""
   [ -n "$out" ] || {
     echo "$(date '+%F %T') disp: не удалось обработать событие $ev ($agent/$sid)"
@@ -347,14 +347,14 @@ cmd_hook() {
   local agent="${1:-unknown}" ev_arg="${2:-}" payload=""
   (umask 077; mkdir -p "$SESS_DIR") 2>/dev/null
   payload="$(cat 2>/dev/null)" || payload=""
-  # Что бы ни случилось внутри, агенту возвращаем 0 и ничего не печатаем
-  # (Gemini CLI ждёт на stdout JSON, ему отдаём пустой объект).
+  # Whatever happens inside, return 0 to the agent and print nothing
+  # (Gemini CLI expects JSON on stdout, so it gets an empty object).
   (hook_main "$agent" "$ev_arg" "$payload") >>"$STATE_DIR/hook.log" 2>&1
   [ "$agent" = gemini ] && printf '{}\n'
   exit 0
 }
 
-# ---------------------------------------------------------------- вывод -----
+# ---------------------------------------------------------------- output ----
 
 need_jq() {
   command -v jq >/dev/null 2>&1 || {
@@ -496,7 +496,7 @@ cmd_show() {
     --arg q "$1" "$JQ_LIB $JQ_SHOW"
 }
 
-# Список файлов сессий, подходящих под селектор.
+# The list of session files that match the selector.
 match_files() {
   local q="$1" f
   shopt -s nullglob
@@ -512,7 +512,7 @@ match_files() {
   shopt -u nullglob
 }
 
-edit_file() { # edit_file <file> <jq-фильтр> [доп. аргументы jq]
+edit_file() { # edit_file <file> <jq-filter> [extra jq arguments]
   local f="$1" filter="$2"
   shift 2
   local new
@@ -539,7 +539,8 @@ cmd_ok() {
     case "$q" in -f | --force) continue ;; esac
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      # Активную сессию принять нельзя: она исчезла бы из списка, пока ещё работает или ждёт тебя.
+      # An active session cannot be accepted: it would leave the list while it is still working
+      # or waiting for you.
       if [ "$force" = 0 ] && jq -e '(.status == "working" or .status == "waiting") and (.ended != true)' "$f" >/dev/null 2>&1; then
         skipped=$((skipped + 1))
         jq -r '"пропущено (ещё \(if .status == "waiting" then "ждёт тебя" else "работает" end)): \(.task // "?") [\(.agent // "?")] \(.title // "")"' "$f" >&2
@@ -691,8 +692,8 @@ EOF
   esac
 }
 
-# Идемпотентно подключает хуки к настройкам агента: добавляет только недостающие записи,
-# чужие хуки и остальные ключи не трогает, перед записью делает копию <файл>.bak-disp.
+# Connects the hooks to the agent settings idempotently: adds only the missing entries, leaves
+# other hooks and the other keys alone, and makes a <file>.bak-disp copy before writing.
 cmd_install() {
   need_jq
   local agent="${1:-}" file hint

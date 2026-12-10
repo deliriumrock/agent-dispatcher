@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Тесты disp на симулированных событиях хуков. Запуск: ./test.sh [путь к disp]
+# Tests of disp on simulated hook events. Run: ./test.sh [path to disp]
 set -u
 DISP="${1:-$(dirname "$(readlink -f "$0")")/disp}"
 T="$(mktemp -d)"
 export DISP_STATE_DIR="$T/state" DISP_CONFIG="$T/env" DISP_DESKTOP=0 DISP_COLOR=0 COLUMNS=140
-export DISP_PANE_TITLE=0   # настоящий zellij в тестах не опрашиваем; раздел 12 подставляет свой
-export DISP_CONTAINERS=0   # агенты в контейнерах этой машины в тестовый список не попадают
-export DISP_LANG=ru   # ожидания написаны по-русски; другие языки проверяет раздел 5
-export CODEX_HOME="$T/codex"   # дочерних агентов Codex ищем в тестовом каталоге, не в настоящем
+export DISP_PANE_TITLE=0   # the tests do not query the real zellij; section 12 puts in its own
+export DISP_CONTAINERS=0   # agents in containers on this machine do not get into the test list
+export DISP_LANG=ru   # the expectations are written in Russian; section 5 checks other languages
+export CODEX_HOME="$T/codex"   # look for Codex child agents in the test directory, not the real one
 export XDG_STATE_HOME="$T/xdg"
 # The real zellij is never asked, not even for the screen of an agy pane: a stub that
 # fails stands first in PATH. Sections that need zellij put their own stub before it.
@@ -29,10 +29,10 @@ unset CLAUDE_CODE_ENTRYPOINT CODEX_INTERNAL_ORIGINATOR_OVERRIDE
 pass=0 fail=0
 ok() { pass=$((pass + 1)); printf '  ok   %s\n' "$1"; }
 no() { fail=$((fail + 1)); printf '  FAIL %s\n       %s\n' "$1" "${2:-}"; }
-check() { # check <описание> <ожидание> <факт>
+check() { # check <description> <expected> <actual>
   if [ "$2" = "$3" ]; then ok "$1"; else no "$1" "ожидалось [$2], получено [$3]"; fi
 }
-has() { # has <описание> <подстрока> <текст>
+has() { # has <description> <substring> <text>
   case "$3" in *"$2"*) ok "$1" ;; *) no "$1" "нет [$2] в: $3" ;; esac
 }
 hasnt() {
@@ -41,15 +41,15 @@ hasnt() {
 field() { jq -r "$2" "$DISP_STATE_DIR/sessions/$1.json" 2>/dev/null; }
 settle() { sleep 0.3; }
 
-# Рабочие каталоги: два worktree-подобных репозитория.
+# Working directories: two worktree-like repositories.
 mkdir -p "$T/nbx-142" "$T/site-31"
 git -C "$T/nbx-142" init -q -b nbx-142 2>/dev/null
 git -C "$T/site-31" init -q -b main 2>/dev/null
 
-CA="aaaaaaaa-1111-4111-8111-00000000a1b2"   # Claude, задача nbx-142
-CB="019a0000-0000-7000-8000-0000000c0de1"   # Codex,  задача nbx-142 (UUIDv7: общий префикс)
-CC="019a0000-0000-7000-8000-0000000c0de2"   # Codex,  задача site-31
-GD="gemini-session-d4"                       # Gemini, задача site-31
+CA="aaaaaaaa-1111-4111-8111-00000000a1b2"   # Claude, task nbx-142
+CB="019a0000-0000-7000-8000-0000000c0de1"   # Codex,  task nbx-142 (UUIDv7: a common prefix)
+CC="019a0000-0000-7000-8000-0000000c0de2"   # Codex,  task site-31
+GD="gemini-session-d4"                       # Gemini, task site-31
 
 ev() { # ev <agent> <json>  [env...]
   local agent="$1" json="$2"
@@ -109,8 +109,9 @@ ev codex "{\"session_id\":\"$CB\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"U
 ev codex "{\"session_id\":\"$CB\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\"}" "${V[@]}"
 check "Codex: waiting" "waiting" "$(field "codex-$CB" .status)"
 check "Codex: где = vscode" "vscode" "$(field "codex-$CB" .where)"
-# Codex из VS Code: хуки исполняет сервер расширения, окна терминала у сессии нет. Место —
-# vscode, даже если редактор запущен из панели zellij и её переменные достались серверу.
+# Codex from VS Code: the extension server runs the hooks, and the session has no terminal
+# window. The place is vscode, even when the editor was started from a zellij pane and the
+# server inherited its variables.
 EXT="$T/vscode/extensions/openai.chatgpt-9.9.9/bin/codex" VS="$(mktemp -d)"
 printf '%s' "{\"session_id\":\"$CB\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Сделай ревью\"}" |
   env "${Z[@]}" DISP_STATE_DIR="$VS" \
@@ -283,7 +284,7 @@ out="$(printf '{"session_id":"ro","hook_event_name":"SessionStart"}' | DISP_STAT
 check "недоступный каталог состояния: код 0" "0/" "$rc/$out"
 mkdir -p "$T/bin"
 for t in cat mkdir date tr cut basename dirname readlink; do ln -s "$(command -v "$t")" "$T/bin/$t"; done
-# bash-версию запускаем через bash по полному пути, скомпилированную — напрямую
+# the bash version is run through bash by its full path, the compiled one directly
 RUN=("$DISP")
 [ "$(head -c 2 "$DISP")" = '#!' ] && RUN=("$(command -v bash)" "$DISP")
 out="$(printf '{"session_id":"nojq","hook_event_name":"SessionStart"}' | PATH="$T/bin" "${RUN[@]}" hook gemini 2>/dev/null)"; rc=$?
@@ -426,8 +427,8 @@ echo "     hook.log:"; sed 's/^/     | /' "$DISP_STATE_DIR/hook.log" 2>/dev/null
 check "в hook.log нет ошибок самого скрипта" "0" "$(grep -Ec 'unbound variable|syntax error|command not found|compile error' "$DISP_STATE_DIR/hook.log" 2>/dev/null | head -n 1)"
 
 echo "== 14. Молчащая сессия: что с процессом агента"
-# Хук Claude Code получает CLAUDE_PID и CLAUDE_CODE_SESSION_ID и запоминает процесс агента,
-# если номер сессии совпал. Процесс агента здесь изображает обычный sleep.
+# The Claude Code hook gets CLAUDE_PID and CLAUDE_CODE_SESSION_ID and remembers the agent
+# process if the session id matches. A plain sleep plays the agent process here.
 export DISP_NOW=20000
 SP="cccccccc-3333-4333-8333-0000000057c4"
 sleep 300 &
@@ -448,18 +449,19 @@ has "пометка о закрытом агенте" "агент закрыт" 
 check "строку закрытого агента убирают без -f" "true" "$(field "claude-$SP" .accepted)"
 
 echo "== 15. Claude: сессия ушла в фон"
-# Claude Code продолжает разговор в новой фоновой сессии, а в транскрипт прежней дописывает
-# continued-in. Ни Stop, ни SessionEnd прежняя сессия не присылает, а когда появится запись
-# относительно событий новой сессии, не определено: здесь — позже первого из них.
+# Claude Code goes on with the conversation in a new background session and appends
+# continued-in to the transcript of the old one. The old session sends neither Stop nor
+# SessionEnd, and when that record appears relative to the events of the new session is not
+# defined: here it comes after the first of them.
 export DISP_NOW=21000
-CP="dddddddd-4444-4444-8444-0000000b0a11"   # прежняя, в панели
-CN="eeeeeeee-5555-4555-8555-0000000b0a12"   # фоновая, в ней разговор продолжен
-CS="ffffffff-6666-4666-8666-0000000b0a13"   # запасной процесс, так и не получивший работы
+CP="dddddddd-4444-4444-8444-0000000b0a11"   # the old one, in the pane
+CN="eeeeeeee-5555-4555-8555-0000000b0a12"   # the background one, where the conversation goes on
+CS="ffffffff-6666-4666-8666-0000000b0a13"   # a spare process that never got any work
 TR="$T/claude-projects/-w"
 mkdir -p "$TR"
 printf '%s\n' "{\"type\":\"user\",\"cwd\":\"$T/site-31\"}" >"$TR/$CP.jsonl"
 ev claude "{\"session_id\":\"$CP\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CP.jsonl\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Поправь иконку\"}" "${Z[@]}"
-spare() { # spare <json>: хук под запасным процессом Claude Code (claude bg-spare --bg-spare …)
+spare() { # spare <json>: a hook under a Claude Code spare process (claude bg-spare --bg-spare …)
   printf '%s' "$1" | env "${Z[@]}" bash -c '"$0" hook claude; true' "$DISP" --bg-spare "$T/spare.sock"
 }
 spare "{\"session_id\":\"$CS\",\"cwd\":\"$T\",\"hook_event_name\":\"SessionStart\",\"source\":\"startup\"}"
@@ -474,20 +476,20 @@ check "прежняя сессия закрыта и убрана из спис�
 has "фоновая сессия осталась" "0b0a12" "$("$DISP" ls)"
 
 echo "== 16. Агенты, которых запускает сессия"
-# Claude Code: на каждого субагента meta.json рядом с транскриптом. Агентам инструмента
-# Agent (у них есть toolUseId) по окончании ставится "finished".
+# Claude Code: a meta.json for each subagent next to the transcript. Agents of the Agent
+# tool (they have a toolUseId) get "finished" when they end.
 export DISP_NOW=22000
 CA2="abababab-7777-4777-8777-0000000a9e01"
 TA="$TR/$CA2/subagents"
 mkdir -p "$TA"
 printf '%s\n' "{\"type\":\"user\",\"cwd\":\"$T/site-31\"}" >"$TR/$CA2.jsonl"
-stop2() { # stop2 <DISP_NOW>: конец хода сессии CA2
+stop2() { # stop2 <DISP_NOW>: the end of a turn of session CA2
   DISP_NOW="$1" ev claude "{\"session_id\":\"$CA2\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CA2.jsonl\",\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"Готово\"}" "${Z[@]}"
 }
-prompt2() { # prompt2 <DISP_NOW>: новый ход сессии CA2
+prompt2() { # prompt2 <DISP_NOW>: a new turn of session CA2
   DISP_NOW="$1" ev claude "{\"session_id\":\"$CA2\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CA2.jsonl\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Опиши виджеты\"}" "${Z[@]}"
 }
-agent2() { # agent2 <id> <meta.json> <последняя запись журнала>
+agent2() { # agent2 <id> <meta.json> <last transcript record>
   printf '%s' "$2" >"$TA/agent-$1.meta.json"
   printf '%s\n%s\n' '{"type":"user"}' "$3" >"$TA/agent-$1.jsonl"
 }
@@ -510,19 +512,22 @@ stop2 22500
 settle
 check "агенты закончили, ход окончен" "done" "$(field "claude-$CA2" .status)"
 has "уведомление о конце хода — теперь" "закончил ход (8м)" "$(tail -n 1 "$NOTES")"
-# Агенту воркфлоу отметку не ставят: что он работает — только догадка, ход по ней не держим.
+# A workflow agent gets no such mark: that it is working is only a guess, and the turn is not
+# held on a guess.
 prompt2 23000
 agent2 w1 '{"agentType":"general-purpose","name":"/code-review 61","requestShape":"background"}' "$TOOLREC"
 stop2 23300
 check "агент без отметки об окончании ход не держит" "done" "$(field "claude-$CA2" .status)"
-# Ход ждал агента, агент закончил, а Claude Code молчит: ход завершает сверка.
+# The turn waited for an agent, the agent finished, and Claude Code is silent: the sweep ends
+# the turn.
 prompt2 24000
 agent2 a3 '{"agentType":"Explore","description":"Find icons","requestShape":"background","toolUseId":"toolu_3"}' "$TOOLREC"
 printf '%s\n' "$ENDREC" >>"$TR/$CA2.jsonl"
 stop2 24300
 check "второй ход ждёт агента" "working" "$(field "claude-$CA2" .status)"
 agent2 a3 '{"agentType":"Explore","description":"Find icons","requestShape":"background","toolUseId":"toolu_3","finished":true}' "$ENDREC"
-# Claude Code продолжил ход сам и запустил долгую команду: хуков нет, пока она не доработает.
+# Claude Code went on with the turn by itself and started a long command: there are no hooks
+# until the command finishes.
 printf '%s\n' "$TOOLREC" >>"$TR/$CA2.jsonl"
 before="$(wc -l <"$NOTES")"
 DISP_NOW=$(($(date +%s) + 120)) "$DISP" ls >/dev/null
@@ -534,7 +539,7 @@ DISP_NOW=$(($(date +%s) + 120)) "$DISP" ls >/dev/null
 settle
 check "ответ закончен, Claude Code молчит: ход окончен сверкой" "done" "$(field "claude-$CA2" .status)"
 check "и об этом пришло уведомление" "$((before + 1))" "$(wc -l <"$NOTES")"
-# Codex: журнал дочернего агента ссылается на родительскую сессию.
+# Codex: the rollout of a child agent refers to the parent session.
 CX="019a0000-0000-7000-8000-0000000c0de9"
 ev codex "{\"session_id\":\"$CX\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Проверь ошибки\"}" "${Z[@]}"
 mkdir -p "$CODEX_HOME/sessions/2026/11/22"
@@ -590,14 +595,38 @@ turn task_started t-3
 turn turn_aborted t-3
 DISP_NOW=22460 "$DISP" ls >/dev/null
 check "ход нового запроса прерван в журнале после отката: запрос закрыт" "done" "$(field "codex-$CX" .status)"
+# Codex runs no hook when a turn ends with an error, such as a spent usage limit: it only
+# writes the end of the turn, with the error, to the rollout of the session. The sweep
+# ends that turn as failed, with until when the limit is spent.
+CE="019a0000-0000-7000-8000-0000000c0dea"
+CER="$CODEX_HOME/sessions/2026/11/22/rollout-2026-11-22T11-00-00-$CE.jsonl"
+: >"$CER"
+ce() { # ce <DISP_NOW> <event> <JSON fields>: an event of session CE
+  DISP_NOW="$1" ev codex "{\"session_id\":\"$CE\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$CER\",\"hook_event_name\":\"$2\",$3}" "${Z[@]}"
+}
+ce 22500 UserPromptSubmit '"prompt":"Сделай ревью","turn_id":"u-1"'
+ce 22510 PostToolUse '"tool_name":"exec_command","turn_id":"u-1"'
+# A tool of a child agent names the child's rollout: the session keeps its own.
+DISP_NOW=22512 ev codex "{\"session_id\":\"$CE\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$CODEX_HOME/sessions/2026/11/22/rollout-2026-11-22T11-01-00-ce-child.jsonl\",\"hook_event_name\":\"PostToolUse\",\"agent_id\":\"ce-child\",\"agent_type\":\"default\",\"tool_name\":\"exec_command\",\"turn_id\":\"c-1\"}" "${Z[@]}"
+printf '%s\n' '{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":100.0,"resets_at":1796888967}}}}' >>"$CER"
+DISP_NOW=22520 "$DISP" ls >/dev/null
+check "ход Codex идёт, журнал о конце молчит: работает" "working/u-1" "$(field "codex-$CE" '"\(.status)/\(.turn_id)"')"
+before="$(wc -l <"$NOTES")"
+printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete","turn_id":"u-1","last_agent_message":null,"error":{"message":"You have hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}' >>"$CER"
+DISP_NOW=22530 "$DISP" ls >/dev/null
+settle
+check "ход Codex оборвался ошибкой лимита без хука: сбой" "error" "$(field "codex-$CE" .status)"
+has "и видно, до какого времени исчерпан лимит" "лимит исчерпан до " "$(field "codex-$CE" .detail)"
+check "и пришло одно уведомление о сбое" "$((before + 1))" "$(wc -l <"$NOTES")"
+has "уведомление со знаком сбоя" "⛔" "$(tail -n 1 "$NOTES")"
 
 echo "== 17. Claude: ход ждёт фоновую команду"
-# Claude Code перечисляет на конце хода фоновые задачи: когда они кончатся, он сам продолжит
-# ход уведомлением о задаче. Пока ход ждёт, он не окончен.
+# Claude Code lists the background tasks at the end of a turn: when they finish, it goes on
+# with the turn by itself, with a task notification. While the turn waits, it is not over.
 export DISP_NOW=26000
 CB3="abababab-8888-4888-8888-0000000b9f03"
 printf '%s\n' "{\"type\":\"user\",\"cwd\":\"$T/site-31\"}" "$ENDREC" >"$TR/$CB3.jsonl"
-ev3() { # ev3 <DISP_NOW> <событие> <поля JSON>: событие сессии CB3
+ev3() { # ev3 <DISP_NOW> <event> <JSON fields>: an event of session CB3
   DISP_NOW="$1" ev claude "{\"session_id\":\"$CB3\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CB3.jsonl\",\"hook_event_name\":\"$2\",$3}" "${Z[@]}"
 }
 SHELLTASK='{"id":"b2v6","type":"shell","status":"running","description":"Full checks for build 0.1.094","command":"make test"}'
@@ -615,14 +644,16 @@ check "напоминание о простое ожидание не преры
 ev3 26840 UserPromptSubmit '"prompt":"<task-notification> <task-id>b2v6</task-id> <status>completed</status> </task-notification>","origin":"system"'
 check "уведомление о задаче продолжает тот же ход" "26000" "$(field "claude-$CB3" .turn_started)"
 check "и не подменяет запрос человека" "Прогони проверки и закоммить" "$(field "claude-$CB3" .last_prompt)"
-# Фоновых задач было две: о второй уведомление приходит, пока Claude Code ещё отвечает.
+# There were two background tasks: the notification about the second one comes while
+# Claude Code is still answering.
 ev3 26870 UserPromptSubmit '"prompt":"<task-notification> <task-id>b3k9</task-id> <status>completed</status> </task-notification>","origin":"system"'
 check "второе уведомление о задаче — тот же ход" "26000" "$(field "claude-$CB3" .turn_started)"
 ev3 26900 Stop '"last_assistant_message":"Закоммитил","background_tasks":[]'
 settle
 check "ход окончен" "done" "$(field "claude-$CB3" .status)"
 has "уведомление — за весь ход" "закончил ход (15м)" "$(tail -n 1 "$NOTES")"
-# Сервер в фоне не кончится: ход, ждущий дольше порога молчания, окончен сверкой.
+# A server in the background does not end: a turn that waits longer than the silence threshold
+# is ended by the sweep.
 ev3 27000 UserPromptSubmit '"prompt":"Подними сервер"'
 ev3 27300 Stop '"background_tasks":[{"id":"b7","type":"shell","status":"running","command":"npm run dev"}]'
 settle
@@ -958,18 +989,21 @@ EOF
   }
   file_asks docs/review.md
   sweep
+  settle
   notes=$(grep -c '✋' "$NOTES")
   check "agy: вопрос о файле — ждёт" "waiting/Allow creation of this file?" "$(field "agy-$AGW" '"\(.status)/\(.detail)"')"
   file_asks config/release.toml
   sweep yes "$AGW"
   check "agy: те же слова о другом файле — disp yes не отвечает до сверки" "2" "$(enters)"
   sweep
+  settle
   check "agy: другой файл — в строке то же, уведомление новое" "Allow creation of this file?/$((notes + 1))" \
     "$(field "agy-$AGW" .detail)/$(grep -c '✋' "$NOTES")"
   file_asks config/release.toml " " ">"
   sweep yes "$AGW"
   check "agy: курсор не на первом ответе — disp yes не нажимает Enter" "2" "$(enters)"
   sweep
+  settle
   check "agy: курсор передвинут — тот же вопрос, без уведомления" "$((notes + 1))" "$(grep -c '✋' "$NOTES")"
   file_asks config/release.toml
   sweep yes "$AGW"

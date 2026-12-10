@@ -1,9 +1,9 @@
-//! Подписи панелей zellij: номер панели и название сессии в заголовке панели.
+//! zellij pane labels: the pane number and the session title in the pane title.
 //!
-//! Номера панелей в zellij идут в порядке создания, а не по расположению, поэтому
-//! по строке таблицы (`zellij:dev#4`) панель глазами не найти. Подпись ставит этот же
-//! номер на саму панель: `#4 Название сессии`. Имя панели заменяет заголовок, который
-//! ставит программа; после `undo-rename-pane` заголовок программы возвращается.
+//! zellij numbers panes in the order they were created, not by their layout, so a table row
+//! (`zellij:dev#4`) does not help you find the pane by eye. The label puts the same number
+//! on the pane itself: `#4 Session title`. The pane name replaces the title the program
+//! sets; after `undo-rename-pane` the program's title comes back.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,15 +20,15 @@ use crate::store::{self, Store};
 use crate::text::clip;
 use crate::tr;
 
-/// Наибольшая длина названия в подписи: длиннее рамка панели всё равно не покажет.
+/// The longest title in a label: the pane frame would not show a longer one anyway.
 const TITLE_MAX: usize = 60;
 
-/// Включены ли подписи панелей (`DISP_PANE_LABEL=1`).
+/// Whether pane labels are on (`DISP_PANE_LABEL=1`).
 pub fn enabled(settings: &Settings) -> bool {
     settings.get("DISP_PANE_LABEL") == Some("1")
 }
 
-/// Сессия zellij и номер панели из места вида `zellij:сессия#панель`.
+/// The zellij session and the pane number from a place of the form `zellij:session#pane`.
 pub fn target(place: &str) -> Option<(&str, &str)> {
     let (session, pane) = place.strip_prefix("zellij:")?.rsplit_once('#')?;
     let known =
@@ -36,7 +36,8 @@ pub fn target(place: &str) -> Option<(&str, &str)> {
     known.then_some((session, pane))
 }
 
-/// Подпись панели номер `pane` для сессии: номер и название, а без названия — имя задачи.
+/// The label of pane number `pane` for the session: the number and the title, or the task
+/// name when there is no title.
 pub fn label(pane: &str, session: &Session) -> String {
     let title = if session.title.is_empty() {
         session.label()
@@ -46,8 +47,8 @@ pub fn label(pane: &str, session: &Session) -> String {
     format!("#{pane} {title}").trim_end().to_string()
 }
 
-/// Похож ли заголовок панели на подпись диспетчера: решётка, номер и пробел либо конец.
-/// Такой заголовок нельзя принимать за название, которое придумал агент.
+/// Whether a pane title looks like a dispatcher label: a hash, a number, and a space or the
+/// end. Such a title must not be taken for a title the agent made up.
 pub fn is_label(title: &str) -> bool {
     let Some(rest) = title.strip_prefix('#') else {
         return false;
@@ -56,10 +57,11 @@ pub fn is_label(title: &str) -> bool {
     digits > 0 && matches!(rest[digits..].chars().next(), None | Some(' '))
 }
 
-/// Ставит подпись на панель, где идёт сессия. Если сессия не в zellij, ничего не делает.
+/// Puts the label on the pane where the session runs. Does nothing if the session is not in
+/// zellij.
 ///
-/// С `wait` команда zellij выполняется до конца: так подписывают команды и панель.
-/// Без `wait` она запускается и остаётся сама по себе: хук не должен её ждать.
+/// With `wait`, the zellij command runs to its end: commands and the panel label panes this way.
+/// Without `wait`, it is started and left on its own: the hook must not wait for it.
 pub fn apply(session: &Session, wait: bool) {
     let Some((zellij, pane)) = target(&session.place) else {
         return;
@@ -71,7 +73,7 @@ pub fn apply(session: &Session, wait: bool) {
     );
 }
 
-/// Снимает подпись с панели: в заголовок возвращается то, что ставит программа.
+/// Removes the label from the pane: the title goes back to what the program sets.
 pub fn clear(place: &str, wait: bool) {
     let Some((zellij, pane)) = target(place) else {
         return;
@@ -82,8 +84,8 @@ pub fn clear(place: &str, wait: bool) {
     );
 }
 
-/// Заголовки терминальных панелей сессии zellij по номерам панелей. Пусто, если zellij
-/// не ответил.
+/// The titles of the terminal panes of a zellij session by pane number. Empty if zellij did
+/// not answer.
 pub fn titles(zellij: &str) -> HashMap<String, String> {
     let Some(listing) = run_with_timeout(action(zellij).args(["list-panes", "-j"])) else {
         return HashMap::new();
@@ -117,7 +119,7 @@ pub fn screen_until(place: &str, deadline: Instant) -> Result<String, Unanswered
     )
 }
 
-/// Снимает подписи диспетчера со всех панелей сессии zellij. Возвращает, сколько снято.
+/// Removes the dispatcher labels from all panes of a zellij session. Returns how many were removed.
 pub fn clear_all(zellij: &str) -> usize {
     let labelled: Vec<String> = titles(zellij)
         .into_iter()
@@ -130,8 +132,8 @@ pub fn clear_all(zellij: &str) -> usize {
     labelled.len()
 }
 
-/// Команда `zellij action` для сессии zellij, где идёт сессия агента, и номер её панели.
-/// `Err` — с текстом для человека, почему до панели не добраться.
+/// The `zellij action` command for the zellij session where the agent session runs, and the
+/// number of its pane. `Err` holds a text for a person on why the pane cannot be reached.
 fn pane_action(session: &Session) -> Result<(Command, &str, &str), String> {
     if session.ended {
         return Err(tr!(
@@ -155,7 +157,7 @@ fn pane_action(session: &Session) -> Result<(Command, &str, &str), String> {
     let here = env_nonempty("ZELLIJ_SESSION_NAME");
     let mut command = Command::new("zellij");
     if here.as_deref() != Some(zellij) {
-        // Про несуществующую сессию zellij сообщает текстом, а код возврата оставляет нулевым.
+        // zellij reports a missing session as text and leaves the exit code at zero.
         let sessions = run_with_timeout(Command::new("zellij").args(["list-sessions", "-n", "-s"]));
         let exists = sessions.is_some_and(|list| list.lines().any(|name| name.trim() == zellij));
         if !exists {
@@ -171,8 +173,8 @@ fn pane_action(session: &Session) -> Result<(Command, &str, &str), String> {
     Ok((command, zellij, pane))
 }
 
-/// Переводит фокус zellij в панель, где идёт сессия. Возвращает сообщение для человека:
-/// `Ok` — что сделано, `Err` — почему перейти нельзя.
+/// Moves the zellij focus to the pane where the session runs. Returns a message for a
+/// person: `Ok` says what was done, `Err` why the switch is not possible.
 pub fn focus(session: &Session) -> Result<String, String> {
     let (mut command, zellij, pane) = pane_action(session)?;
     command.args(["focus-pane-id", &format!("terminal_{pane}")]);
@@ -265,7 +267,7 @@ pub(crate) fn approve_in(store: &Store, path: &Path, shown: &str) -> Result<Stri
     }
 }
 
-/// Команда `zellij --session <сессия> action`.
+/// The command `zellij --session <session> action`.
 fn action(zellij: &str) -> Command {
     let mut command = Command::new("zellij");
     command.args(["--session", zellij, "action"]);
@@ -309,7 +311,7 @@ mod tests {
             label("4", &session("Графика в Zellij")),
             "#4 Графика в Zellij"
         );
-        // Без названия — задача с веткой, как в таблице.
+        // Without a title, the task with its branch, as in the table.
         assert_eq!(label("35", &session("")), "#35 trading-system@dev");
         assert_eq!(label("7", &Session::default()), "#7");
         let long = label("4", &session(&"я".repeat(200)));

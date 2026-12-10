@@ -1,6 +1,7 @@
-//! Модель данных: запись о сессии агента и то, как она выглядит на доске.
+//! The data model: the record of an agent session and how it looks on the board.
 //!
-//! Формат файла сессии общий с bash-версией: одна строка JSON, времена в unix-секундах.
+//! The session file format is shared with the bash version: one line of JSON, times in unix
+//! seconds.
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -8,20 +9,20 @@ use serde_json::{Map, Value};
 
 use crate::t;
 
-/// Статус сессии, как он хранится в файле.
+/// The status of a session, as it is stored in the file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", from = "String")]
 pub enum Status {
-    /// Сессия открыта, заданий не было.
+    /// The session is open, it has had no tasks.
     #[default]
     Idle,
-    /// Идёт ход.
+    /// A turn is going on.
     Working,
-    /// Агент ждёт разрешения или ответа.
+    /// The agent waits for a permission or an answer.
     Waiting,
-    /// Ход закончен.
+    /// The turn is over.
     Done,
-    /// Ход оборвался ошибкой.
+    /// The turn broke off with an error.
     Error,
 }
 
@@ -38,7 +39,7 @@ impl From<String> for Status {
 }
 
 impl Status {
-    /// Имя статуса в файле сессии и в журнале.
+    /// The name of the status in the session file and in the log.
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Idle => "idle",
@@ -50,34 +51,36 @@ impl Status {
     }
 }
 
-/// Как сессия выглядит на доске. Порядок вариантов — порядок сортировки таблицы
-/// по статусу: сверху то, что требует человека, затем работающие, в конце готовые.
+/// How a session looks on the board. The order of the variants is the order of the table
+/// sorted by status: on top what needs a person, then the working ones, the done ones last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum View {
-    /// Агент ждёт человека.
+    /// The agent waits for a person.
     Wait,
-    /// Ход оборвался ошибкой.
+    /// The turn broke off with an error.
     Err,
-    /// Сессию закрыли посреди работы.
+    /// The session was closed in the middle of work.
     Lost,
-    /// Числится работающей и давно молчит, а по процессам видно: агент жив, но команды
-    /// у него не идут.
+    /// Listed as working and silent for long, and the processes show that the agent is
+    /// alive but runs no commands.
     Stuck,
-    /// Идёт ход.
+    /// A turn is going on.
     Work,
-    /// Агент закончил ответ, но ход не окончен: его фоновая работа (команда, агенты,
-    /// воркфлоу) ещё идёт, и когда она кончится, агент сам продолжит ход.
+    /// The agent finished its answer, but the turn is not over: its background work (a
+    /// command, agents, workflows) still goes on, and when it ends the agent goes on with
+    /// the turn by itself.
     Background,
-    /// Числится работающей и давно молчит, а проверить, что с агентом, нельзя.
+    /// Listed as working and silent for long, and there is no way to check what is up with
+    /// the agent.
     Quiet,
-    /// Заданий не было.
+    /// There have been no tasks.
     Idle,
-    /// Ход закончен, результат не принят.
+    /// The turn is over, the result is not accepted.
     Done,
 }
 
 impl View {
-    /// Короткое имя для `disp ls --json`.
+    /// The short name for `disp ls --json`.
     pub fn key(self) -> &'static str {
         match self {
             View::Wait => "wait",
@@ -92,7 +95,7 @@ impl View {
         }
     }
 
-    /// Подпись в колонке «СТАТУС»: знак и не больше девяти букв.
+    /// The label in the "STATUS" column: a sign and no more than nine letters.
     pub fn label(self) -> &'static str {
         match self {
             View::Wait => t!("! WAITING", "! ЖДЁТ", "! ЧЕКАЄ"),
@@ -107,7 +110,7 @@ impl View {
         }
     }
 
-    /// Код цвета SGR для строки таблицы.
+    /// The SGR color code for a table row.
     pub fn color(self) -> &'static str {
         match self {
             View::Wait => "1;33",
@@ -122,38 +125,38 @@ impl View {
     }
 }
 
-/// Процесс агента: номер и время запуска. Номера процессов переиспользуются, поэтому
-/// процесс считается тем же, только если совпало и время запуска.
+/// The agent process: its number and start time. Process numbers are reused, so a process
+/// counts as the same one only if the start time matches too.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentProcess {
-    /// Номер процесса.
+    /// The process number.
     pub pid: u32,
-    /// Время запуска в тиках с загрузки системы: поле 22 `/proc/<pid>/stat`.
+    /// The start time in ticks since system boot: field 22 of `/proc/<pid>/stat`.
     pub start: u64,
 }
 
-/// Агент, которого запустила сессия: субагент Claude Code или дочерний агент Codex.
-/// Список ведёт сверка (`crate::agents`) по файлам самих агентов.
+/// An agent the session started: a Claude Code subagent or a Codex child agent. The sweep
+/// (`crate::agents`) keeps the list from the files of the agents themselves.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubAgent {
-    /// Идентификатор агента.
+    /// The agent identifier.
     pub id: String,
-    /// Тип агента (`general-purpose`, `Explore`), у Codex — его имя (`Newton`).
+    /// The agent type (`general-purpose`, `Explore`); for Codex, its name (`Newton`).
     #[serde(default)]
     pub kind: String,
-    /// Что ему поручено: описание у Claude Code, имя задачи у Codex.
+    /// What it was asked to do: the description for Claude Code, the task name for Codex.
     #[serde(default)]
     pub what: String,
-    /// Фоновый ли агент: ход родителя его не ждёт.
+    /// Whether the agent runs in the background: the turn of its parent does not wait for it.
     #[serde(default)]
     pub background: bool,
-    /// Работает ли агент сейчас.
+    /// Whether the agent is working now.
     #[serde(default)]
     pub running: bool,
-    /// Когда агент запущен, unix-секунды.
+    /// When the agent was started, unix seconds.
     #[serde(default)]
     pub started: i64,
-    /// Когда агент последний раз что-то записал, unix-секунды.
+    /// When the agent last wrote something, unix seconds.
     #[serde(default)]
     pub updated: i64,
     /// The transcript of the agent, when its own events name it (Antigravity CLI).
@@ -161,116 +164,119 @@ pub struct SubAgent {
     pub transcript: Option<String>,
 }
 
-/// Подзадача сессии (у Claude Code — события TaskCreated и TaskCompleted).
+/// A subtask of the session (for Claude Code, the TaskCreated and TaskCompleted events).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subtask {
-    /// Текст подзадачи.
+    /// The text of the subtask.
     #[serde(default, deserialize_with = "nullable")]
     pub s: String,
-    /// Выполнена ли.
+    /// Whether it is done.
     #[serde(default, deserialize_with = "nullable")]
     pub d: bool,
 }
 
-/// Запись о сессии агента. Неизвестные поля сохраняются как есть.
+/// The record of an agent session. Unknown fields are kept as they are.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Session {
-    /// Какой агент ведёт сессию: `claude`, `codex`, `gemini`.
+    /// Which agent runs the session: `claude`, `codex`, `gemini`.
     #[serde(default, deserialize_with = "nullable")]
     pub agent: String,
-    /// Идентификатор сессии, как его сообщает агент.
+    /// The session identifier, as the agent reports it.
     pub session_id: String,
-    /// Рабочий каталог сессии на момент последнего события: агент ходит по каталогам.
+    /// The working directory of the session at the last event: the agent moves between
+    /// directories.
     #[serde(default, deserialize_with = "nullable")]
     pub cwd: String,
-    /// Каталог, в котором агент был запущен. По нему определяется задача: он не меняется,
-    /// пока идёт сессия.
+    /// The directory the agent was started in. The task is found by it: it does not change
+    /// while the session goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
-    /// Каталог проекта, над которым агент работает сейчас, если он глубже каталога запуска:
-    /// агента запустили в общем каталоге, а пишет он файлы в одном из подкаталогов.
+    /// The directory of the project the agent works on now, if it is deeper than the start
+    /// directory: the agent was started in a shared directory, but writes files in one of
+    /// its subdirectories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
-    /// Имя задачи: каталог проекта, над которым работает агент, или `DISP_TASK`.
+    /// The task name: the directory of the project the agent works on, or `DISP_TASK`.
     #[serde(default, deserialize_with = "nullable")]
     pub task: String,
-    /// Ветка git на момент последнего промпта.
+    /// The git branch at the last prompt.
     #[serde(default, deserialize_with = "nullable")]
     pub branch: String,
-    /// Где идёт сессия: `zellij:сессия#панель`, `vscode`, имя терминала.
+    /// Where the session runs: `zellij:session#pane`, `vscode`, the terminal name.
     #[serde(default, rename = "where", deserialize_with = "nullable")]
     pub place: String,
-    /// Текущий статус.
+    /// The current status.
     #[serde(default, deserialize_with = "nullable")]
     pub status: Status,
-    /// Уточнение к статусу: чего ждёт агент, какая ошибка.
+    /// A detail of the status: what the agent waits for, which error.
     #[serde(default, deserialize_with = "nullable")]
     pub detail: String,
-    /// Краткое название для колонки «ЧТО».
+    /// A short title for the "WHAT" column.
     #[serde(default, deserialize_with = "nullable")]
     pub title: String,
-    /// Откуда название: `agent` — от самого агента, `name` — задано через `disp name`,
-    /// нет поля — из первого промпта.
+    /// Where the title comes from: `agent`, from the agent itself; `name`, set with
+    /// `disp name`; no field, from the first prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tsrc: Option<String>,
-    /// Последний промпт, обрезанный до 300 символов.
+    /// The last prompt, cut to 300 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prompt: Option<String>,
-    /// Последний ответ агента, обрезанный до 300 символов.
+    /// The last answer of the agent, cut to 300 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reply: Option<String>,
-    /// Когда сессия впервые попала в диспетчер.
+    /// When the session first got into the dispatcher.
     #[serde(default, deserialize_with = "nullable")]
     pub started: i64,
-    /// Время последнего события.
+    /// The time of the last event.
     #[serde(default, deserialize_with = "nullable")]
     pub updated: i64,
-    /// Когда начался текущий ход.
+    /// When the current turn started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_started: Option<i64>,
-    /// Когда закончился последний ход.
+    /// When the last turn ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done_at: Option<i64>,
-    /// Закрыта ли сессия.
+    /// Whether the session is closed.
     #[serde(default, deserialize_with = "nullable")]
     pub ended: bool,
-    /// Причина закрытия, как её сообщил агент.
+    /// The reason for closing, as the agent reported it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<String>,
-    /// Принят ли результат человеком.
+    /// Whether a person has accepted the result.
     #[serde(default, deserialize_with = "nullable")]
     pub accepted: bool,
-    /// Когда результат принят.
+    /// When the result was accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_at: Option<i64>,
-    /// Подзадачи по идентификатору, в порядке появления.
+    /// Subtasks by identifier, in the order they appeared.
     #[serde(default, deserialize_with = "nullable")]
     pub subtasks: IndexMap<String, Subtask>,
-    /// Сколько субагентов сейчас работает.
+    /// How many subagents are working now.
     #[serde(default, deserialize_with = "nullable")]
     pub subagents: i64,
-    /// Сколько фоновых задач осталось после остановки хода.
+    /// How many background tasks were left after the turn stopped.
     #[serde(default, deserialize_with = "nullable")]
     pub bg: i64,
-    /// Транскрипт сессии, как его назвал агент (`transcript_path`). По концу транскрипта
-    /// Claude Code видно, что разговор продолжен в другой сессии (`crate::handover`).
+    /// The session transcript, as the agent named it (`transcript_path`). The end of a
+    /// Claude Code transcript shows that the conversation went on in another session
+    /// (`crate::handover`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
-    /// Процесс агента, если хук смог его узнать: по нему видно, жив ли агент, когда
-    /// сессия давно молчит.
+    /// The agent process, if the hook could find it out: it shows whether the agent is
+    /// alive when the session has been silent for long.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<AgentProcess>,
-    /// Когда Claude Code закончил ответ, ожидая своей фоновой работы — агентов или задач
-    /// (`held`): ход ещё не окончен, его продолжит сам Claude Code. Если работа кончилась,
-    /// а он молчит, ход завершает сверка (`crate::agents`).
+    /// When Claude Code finished its answer while waiting for its background work, agents
+    /// or tasks (`held`): the turn is not over yet, Claude Code itself goes on with it. If
+    /// the work has ended and it stays silent, the sweep ends the turn (`crate::agents`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting: Option<i64>,
-    /// Сколько фоновых задач, кроме агентов, — команд, мониторов, воркфлоу — держит ход,
-    /// который ждёт (`awaiting`). Отметок об окончании они не оставляют: что они кончились,
-    /// видно по тому, что Claude Code продолжил ход.
+    /// How many background tasks other than agents (commands, monitors, workflows) hold the
+    /// turn that waits (`awaiting`). They leave no mark when they end: that they have ended
+    /// is seen from Claude Code going on with the turn.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub held: i64,
-    /// Агенты, которых сессия запустила в текущем ходе, и те, что ещё работают.
+    /// The agents the session started in the current turn, and those still working.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<SubAgent>,
     /// Permission requests nobody has answered yet, by the thread that asked: the
@@ -314,11 +320,16 @@ pub struct Session {
     /// aborted (`crate::agents`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub ask_turns: IndexMap<String, String>,
-    /// Контейнер, в котором идёт сессия (начало его идентификатора), если её ведёт
-    /// наблюдатель (`crate::observe`), а не хуки.
+    /// The turn the session's own agent is in, as its hooks name it (`turn_id`, Codex).
+    /// Codex runs no hook when a turn ends with an error, such as a spent usage limit:
+    /// the sweep ends this turn once the rollout shows it ended (`crate::agents`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub turn_id: String,
+    /// The container the session runs in (the start of its identifier), if the observer
+    /// (`crate::observe`) tracks it rather than the hooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
-    /// Поля, которых эта версия не знает.
+    /// Fields this version does not know.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -343,18 +354,18 @@ impl Session {
         }
     }
 
-    /// Короткий идентификатор для таблицы и команд.
+    /// The short identifier for the table and the commands.
     pub fn short_id(&self) -> String {
         short_id(&self.session_id)
     }
 
-    /// Подпись задачи: имя, а для неосновной ветки — `имя@ветка`.
+    /// The task label: the name, and for a branch other than the main one, `name@branch`.
     pub fn label(&self) -> String {
         task_label(&self.task, &self.branch)
     }
 
-    /// Последнее, что известно о работе сессии: её событие или запись её работающего
-    /// агента. Дочерние агенты Codex хуков в сессию не присылают, а работа идёт.
+    /// The last thing known about the work of the session: its event or the record of its
+    /// working agent. Codex child agents send no hooks to the session, yet work goes on.
     pub fn last_activity(&self) -> i64 {
         self.agents
             .iter()
@@ -363,17 +374,17 @@ impl Session {
             .fold(self.updated, i64::max)
     }
 
-    /// Вид на доске в момент `now`; `stale_min` — через сколько минут молчания
-    /// работающая сессия считается молчащей. Что с ней на самом деле, уточняет
-    /// проверка процессов (`crate::procs`).
+    /// The view on the board at the moment `now`; `stale_min` is after how many minutes of
+    /// silence a working session counts as silent. The process check (`crate::procs`) tells
+    /// what is really up with it.
     pub fn view(&self, now: i64, stale_min: i64) -> View {
         match self.status {
             Status::Waiting => View::Wait,
             Status::Error => View::Err,
             Status::Done => View::Done,
             Status::Working if self.ended => View::Lost,
-            // Ход ждёт фоновой работы: молчание тут — не признак беды. Если она не
-            // кончается, ход завершает сверка (`crate::agents`).
+            // The turn waits for background work: silence here is no sign of trouble. If
+            // the work does not end, the sweep ends the turn (`crate::agents`).
             Status::Working if self.awaiting.is_some() => View::Background,
             Status::Working if now - self.last_activity() > stale_min * 60 => View::Quiet,
             Status::Working => View::Work,
@@ -382,8 +393,8 @@ impl Session {
     }
 }
 
-/// Короткий идентификатор: последние шесть букв и цифр идентификатора сессии.
-/// Хвост, а не начало: у UUIDv7 общий префикс времени.
+/// The short identifier: the last six letters and digits of the session identifier.
+/// The tail, not the start: UUIDv7 values share a time prefix.
 pub fn short_id(session_id: &str) -> String {
     let clean: Vec<char> = session_id
         .chars()
@@ -393,7 +404,7 @@ pub fn short_id(session_id: &str) -> String {
     clean[clean.len().saturating_sub(6)..].iter().collect()
 }
 
-/// Подпись задачи: имя, а для неосновной ветки — `имя@ветка`.
+/// The task label: the name, and for a branch other than the main one, `name@branch`.
 pub fn task_label(task: &str, branch: &str) -> String {
     if !branch.is_empty() && branch != task && branch != "main" && branch != "master" {
         format!("{task}@{branch}")
@@ -402,7 +413,7 @@ pub fn task_label(task: &str, branch: &str) -> String {
     }
 }
 
-/// Читает поле, считая `null` значением по умолчанию: файл мог записать другой инструмент.
+/// Reads a field, taking `null` as the default value: another tool may have written the file.
 fn nullable<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -411,7 +422,7 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Ноль не записывается в файл: поле со счётчиком появляется, только когда он не пуст.
+/// Zero is not written to the file: the counter field appears only when it is not empty.
 fn is_zero(value: &i64) -> bool {
     *value == 0
 }
@@ -489,7 +500,7 @@ mod tests {
         };
         assert_eq!(session.view(1000 + 29 * 60, 30), View::Work);
         assert_eq!(session.view(1000 + 31 * 60, 30), View::Quiet);
-        // Ход ждёт фоновой работы: в фоне, сколько бы ни молчал.
+        // The turn waits for background work: in the background, however long it is silent.
         session.awaiting = Some(1000);
         assert_eq!(session.view(1001, 30), View::Background);
         assert_eq!(session.view(1000 + 31 * 60, 30), View::Background);

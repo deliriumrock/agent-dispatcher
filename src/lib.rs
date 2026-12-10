@@ -34,7 +34,7 @@ pub mod text;
 pub mod timeline;
 pub mod tui;
 
-/// Версия программы в виде `0.8.001`: третья цифра — номер сборки, всегда тремя
-/// знаками. Собирается в `build.rs` из версии в `Cargo.toml`; у `disp` и
-/// `disp-gui` она общая.
+/// The version of the program in the form `0.8.001`: the third number is the build number,
+/// always three digits. It is made in `build.rs` from the version in `Cargo.toml`; `disp` and
+/// `disp-gui` share it.
 pub const VERSION: &str = env!("DISP_VERSION");

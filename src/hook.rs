@@ -1,7 +1,8 @@
-//! Приём событий от хуков агентов: `disp hook <агент>`.
+//! Takes in the events of the agents' hooks: `disp hook <agent>`.
 //!
-//! Хук никогда не мешает агенту: код возврата всегда 0, в stdout ничего не пишется
-//! (Gemini CLI ждёт там JSON и получает пустой объект), ошибки уходят в `hook.log`.
+//! The hook never gets in the way of the agent: the exit code is always 0, nothing is
+//! written to stdout (Gemini CLI expects JSON there and gets an empty object), errors go to
+//! `hook.log`.
 //! Antigravity CLI gets nothing at all: it reads `{}` on `PreToolUse` as a refusal.
 
 use std::fs::OpenOptions;
@@ -27,7 +28,7 @@ use crate::store::{self, JournalEvent, Store};
 use crate::text::{clip, dur, oneline, value_text};
 use crate::{t, tr};
 
-/// Типы уведомлений агента, которые означают «жду человека».
+/// The types of agent notifications that mean "waiting for a person".
 const WAITING_NOTICES: [&str; 5] = [
     "permission_prompt",
     "elicitation_dialog",
@@ -35,37 +36,37 @@ const WAITING_NOTICES: [&str; 5] = [
     "agent_needs_input",
     "toolpermission",
 ];
-/// Причины закрытия сессии, которые считаются явным выходом.
+/// The reasons for closing a session that count as an explicit exit.
 const EXPLICIT_EXITS: [&str; 3] = ["prompt_input_exit", "logout", "exit"];
 
-/// Что событие хука означает для состояния сессии.
+/// What a hook event means for the state of the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Сессия открыта.
+    /// The session opened.
     Start,
-    /// Пользователь отправил промпт: начался ход.
+    /// The user sent a prompt: a turn started.
     Prompt,
-    /// Агент выполнил инструмент.
+    /// The agent ran a tool.
     Tool,
-    /// Агент запросил разрешение.
+    /// The agent asked for permission.
     Ask,
-    /// Уведомление агента (ожидание ввода, простой).
+    /// A notification of the agent (waiting for input, idle).
     Notice,
-    /// Создана подзадача.
+    /// A subtask was created.
     TaskNew,
-    /// Подзадача выполнена.
+    /// A subtask was done.
     TaskDone,
-    /// Запущен субагент.
+    /// A subagent started.
     SubagentUp,
-    /// Субагент завершился.
+    /// A subagent finished.
     SubagentDown,
-    /// Ход закончен.
+    /// The turn is over.
     Stop,
-    /// Ход оборвался ошибкой.
+    /// The turn broke off with an error.
     Fail,
-    /// Ход прерван пользователем.
+    /// The user interrupted the turn.
     Interrupt,
-    /// Сессия закрыта.
+    /// The session closed.
     End,
     /// The pane of the session shows a question for it: payload `question`, the detail
     /// to show. No hook reports this; the sweep reads it from the screen of agy, which
@@ -76,7 +77,8 @@ pub enum Action {
 }
 
 impl Action {
-    /// Действие по имени события хука; `None` — событие диспетчеру не интересно.
+    /// The action for the name of a hook event; `None`: the event is of no interest to the
+    /// dispatcher.
     pub fn from_event(name: &str) -> Option<Self> {
         Some(match name {
             "SessionStart" => Action::Start,
@@ -97,56 +99,57 @@ impl Action {
     }
 }
 
-/// Обстоятельства события, которые не лежат в его данных.
+/// The circumstances of an event that are not in its data.
 #[derive(Clone, Debug, Default)]
 pub struct Context {
-    /// Агент.
+    /// The agent.
     pub agent: String,
-    /// Идентификатор сессии.
+    /// The ID of the session.
     pub sid: String,
-    /// Рабочий каталог на момент события.
+    /// The working directory at the time of the event.
     pub cwd: String,
-    /// Каталог, в котором агент был запущен; запоминается в сессии один раз.
+    /// The directory the agent was started in; the session remembers it once.
     pub root: String,
-    /// Каталог проекта, в который агент перешёл на этом событии.
+    /// The project directory the agent moved to on this event.
     pub project: Option<String>,
-    /// Имя задачи; пусто, если на этом событии оно не определялось.
+    /// The name of the task; empty if it was not looked up on this event.
     pub task: String,
-    /// Ветка git; учитывается только при `fresh`.
+    /// The git branch; it counts only with `fresh`.
     pub branch: String,
-    /// Определялись ли задача и ветка на этом событии.
+    /// Whether the task and the branch were looked up on this event.
     pub fresh: bool,
-    /// Где идёт сессия.
+    /// Where the session runs.
     pub place: String,
-    /// Текущее время.
+    /// The current time.
     pub now: i64,
-    /// Минимальная длительность хода, о конце которого стоит уведомлять.
+    /// The shortest turn whose end is worth a notification.
     pub notify_min_sec: i64,
-    /// Принимать ли законченную сессию при явном выходе.
+    /// Whether to accept a finished session on an explicit exit.
     pub auto_ok_on_exit: bool,
-    /// Название, которое агент сам дал сессии.
+    /// The title the agent itself gave the session.
     pub agent_title: Option<String>,
-    /// Процесс агента, если его удалось узнать на этом событии.
+    /// The process of the agent, if it could be found on this event.
     pub process: Option<AgentProcess>,
-    /// Транскрипт сессии из события (`transcript_path`), если агент его назвал.
+    /// The transcript of the session from the event (`transcript_path`), if the agent named it.
     pub transcript: String,
-    /// Сколько фоновых агентов Claude Code ещё работают на конце хода (`agents::waiting_for`).
+    /// How many background agents of Claude Code still work at the end of the turn
+    /// (`agents::waiting_for`).
     pub waiting_agents: usize,
 }
 
-/// Итог обработки события.
+/// The result of handling an event.
 #[derive(Clone, Debug)]
 pub struct Outcome {
-    /// Новое состояние сессии.
+    /// The new state of the session.
     pub state: Session,
-    /// Уведомление, если оно нужно.
+    /// The notification, if one is needed.
     pub note: Option<Note>,
-    /// Запись в журнал, если статус сменился.
+    /// The journal entry, if the status changed.
     pub event: Option<JournalEvent>,
 }
 
-/// Переход состояния: прежняя запись сессии, данные события и действие дают новую запись.
-/// Функция чистая: ничего не читает и не пишет.
+/// The state transition: the previous record of the session, the data of the event and the
+/// action give the new record. The function is pure: it reads and writes nothing.
 pub fn step(
     old: Option<&Session>,
     payload: &Map<String, Value>,
@@ -173,9 +176,6 @@ pub fn step(
         s.branch = ctx.branch.clone();
     }
     s.place = ctx.place.clone();
-    if !ctx.transcript.is_empty() {
-        s.transcript = Some(ctx.transcript.clone());
-    }
     // An event of agy whose hook did not find its agy drops the recorded one: an agy that
     // has exited since must not close the session this event shows to be alive.
     if ctx.process.is_some() || ctx.agent == antigravity::AGENT {
@@ -188,10 +188,10 @@ pub fn step(
     s.ended = false;
     s.rev = s.rev.wrapping_add(1);
 
-    // Ход, который ждал фоновой работы, продолжился или кончился: ждать больше нечего.
-    // Инструменты и субагенты ожидание не прерывают: это работа тех же агентов. Не прерывает
-    // его и напоминание о простое: пока идёт фоновая работа, Claude Code ждёт ввода, но
-    // ход продолжит сам.
+    // A turn that waited for background work went on or ended: there is nothing left to wait
+    // for. Tools and subagents do not end the wait: they are the work of the same agents. Nor
+    // does the idle reminder: while background work goes on, Claude Code waits for input, but
+    // it goes on with the turn by itself.
     let paused = s.awaiting.is_some();
     let idle_notice =
         action == Action::Notice && text_of(payload, &["notification_type"]) == "idle_prompt";
@@ -214,6 +214,21 @@ pub fn step(
     // The thread behind the event: the `agent_id` of a child agent, or empty for the
     // session itself.
     let thread = text_of(payload, &["agent_id"]);
+    // The rollout and the turn of the session's own agent: Codex names both in every hook
+    // of its own thread, while a hook of a child agent names the child's rollout and turn.
+    // The sweep reads that rollout for the end of that turn, so the two stay a pair. A
+    // prompt without a turn starts one whose name is not known.
+    if thread.is_empty() {
+        if !ctx.transcript.is_empty() {
+            s.transcript = Some(ctx.transcript.clone());
+        }
+        let turn = text_of(payload, &["turn_id"]);
+        if !turn.is_empty() {
+            s.turn_id = turn;
+        } else if action == Action::Prompt {
+            s.turn_id.clear();
+        }
+    }
     // The turn ended in failure, by interrupt or with the session: nobody waits for an
     // answer any more.
     if matches!(action, Action::Fail | Action::Interrupt | Action::End) {
@@ -248,8 +263,8 @@ pub fn step(
         Action::Start => {}
         Action::Prompt => {
             let prompt = oneline(&text_of(payload, &["prompt"]));
-            // Запрос не от человека: так Claude Code сам продолжает ход, когда кончилась его
-            // фоновая работа, — приходит уведомление о задаче.
+            // A request that is not from a person: this is how Claude Code goes on with the
+            // turn by itself when its background work has ended, with a task notification.
             let system = text_of(payload, &["origin"]) == "system"
                 || prompt.starts_with("<task-notification>");
             let session_title = text_of(payload, &["session_title"]);
@@ -261,11 +276,12 @@ pub fn step(
             if !system {
                 s.last_prompt = Some(clip(&prompt, 300));
             }
-            // Запрос не от человека посреди хода — ждавшего фоновой работы, уже продолженного
-            // ею или начатого новым запросом человека — ход продолжает, а не начинает заново:
-            // время хода и уведомление о его конце считаются от запроса человека. Фоновых задач
-            // бывает несколько, и о каждой приходит своё уведомление. Без идущего хода и
-            // такой запрос начинает новый.
+            // A request that is not from a person in the middle of a turn (one that waited for
+            // background work, was already continued by it, or was started by a new request of
+            // a person) continues the turn rather than starting it anew: the time of the turn
+            // and the notification of its end count from the request of the person. There can
+            // be several background tasks, and each sends a notification of its own. With no
+            // turn going on, even such a request starts a new one.
             let active = matches!(before, Status::Working | Status::Waiting);
             if !(system && active && s.turn_started.is_some()) {
                 s.turn_started = Some(ctx.now);
@@ -303,7 +319,7 @@ pub fn step(
                 s.status = Status::Working;
                 s.detail.clear();
             }
-            // Сам Claude Code снова работает: ход, ждавший агентов, продолжился.
+            // Claude Code itself works again: the turn that waited for agents went on.
             if own_tool {
                 s.awaiting = None;
             }
@@ -449,8 +465,8 @@ pub fn step(
             let held = held_tasks(payload);
             let holding = ctx.waiting_agents > 0 || !held.is_empty();
             if holding {
-                // Claude Code ждёт своей фоновой работы и, когда она кончится, сам продолжит
-                // ход: он не окончен, и сообщать о конце рано.
+                // Claude Code waits for its background work and goes on with the turn by itself
+                // once it ends: the turn is not over, and it is too early to report its end.
                 s.status = Status::Working;
                 s.awaiting = Some(ctx.now);
                 s.held = i64::try_from(held.len()).unwrap_or(i64::MAX);
@@ -502,8 +518,8 @@ pub fn step(
             s.accepted = false;
         }
         Action::Interrupt => {
-            // Пользователь сам у клавиатуры, уведомление не нужно,
-            // но строка остаётся в списке до явной приёмки.
+            // The user is at the keyboard, so no notification is needed,
+            // but the row stays in the list until it is accepted explicitly.
             if matches!(before, Status::Working | Status::Waiting) {
                 s.status = Status::Done;
                 s.done_at = Some(ctx.now);
@@ -573,7 +589,7 @@ pub fn step(
     }
 }
 
-/// Уведомление «агент ждёт тебя».
+/// The notification "the agent is waiting for you".
 fn waiting_note(label: &str, who: &str, detail: &str, place: &str) -> String {
     tr!(
         "✋ {label} · {who} is waiting for you · {detail} · {place}",
@@ -613,19 +629,21 @@ fn asker_name(s: &Session, thread: &str, payload: &Map<String, Value>) -> String
     clip(&oneline(&name), 30)
 }
 
-/// Первое из полей события, которое задано (не `null` и не `false`).
+/// The first of the fields of the event that is set (not `null` and not `false`).
 fn pick<'a>(payload: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
     keys.iter()
         .filter_map(|key| payload.get(*key))
         .find(|value| !matches!(value, Value::Null | Value::Bool(false)))
 }
 
-/// Фоновые задачи из события конца хода, которые держат ход, — описание каждой.
+/// The background tasks from the event at the end of a turn that hold the turn: the
+/// description of each.
 ///
-/// Claude Code перечисляет в `background_tasks` всю идущую фоновую работу сессии: когда
-/// она кончится, он сам продолжит ход. Агентов среди неё (`type: subagent`) здесь нет:
-/// держат ли они ход, решают их файлы (`crate::agents::waiting_for`). Число вместо списка
-/// и задачи без типа (старый вид поля) ход не держат: что это за задачи, неизвестно.
+/// Claude Code lists in `background_tasks` all the background work of the session that goes
+/// on: when it ends, Claude Code goes on with the turn by itself. The agents among it
+/// (`type: subagent`) are left out here: their files decide whether they hold the turn
+/// (`crate::agents::waiting_for`). A number instead of a list and tasks without a type (the
+/// old form of the field) do not hold the turn: what those tasks are is not known.
 fn held_tasks(payload: &Map<String, Value>) -> Vec<String> {
     let Some(Value::Array(tasks)) = payload.get("background_tasks") else {
         return Vec::new();
@@ -649,12 +667,12 @@ fn held_tasks(payload: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
-/// Текст первого заданного поля; пустая строка, если не задано ни одно.
+/// The text of the first field that is set; an empty string if none is.
 fn text_of(payload: &Map<String, Value>, keys: &[&str]) -> String {
     pick(payload, keys).map(value_text).unwrap_or_default()
 }
 
-/// Оставляет в идентификаторе только безопасные для имени файла символы.
+/// Keeps only the characters of an identifier that are safe in a file name.
 pub(crate) fn sanitize(raw: &str) -> String {
     raw.chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
@@ -662,8 +680,8 @@ pub(crate) fn sanitize(raw: &str) -> String {
         .collect()
 }
 
-/// Обрабатывает одно событие хука: читает его из stdin и обновляет состояние сессии.
-/// Никогда не завершается ошибкой и не паникует наружу.
+/// Handles one hook event: reads it from stdin and updates the state of the session.
+/// Never fails and never lets a panic out.
 pub fn run(agent: &str, event_arg: &str) {
     panic::set_hook(Box::new(|_| {}));
     let store = Store::new(Paths::from_env());
@@ -689,7 +707,7 @@ pub fn run(agent: &str, event_arg: &str) {
     }
 }
 
-/// Основная работа хука. Ошибки возвращаются вызывающему и попадают в `hook.log`.
+/// The main work of the hook. Errors go back to the caller and end up in `hook.log`.
 fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result<()> {
     let settings = Settings::load(&store.paths.conf_file);
     let agent = match sanitize(agent_arg) {
@@ -725,8 +743,9 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     let Some(action) = Action::from_event(&event) else {
         return Ok(());
     };
-    // Запасной процесс Claude Code сообщает о начале сессии, ещё не получив работы, и может
-    // так её и не получить. Строка такой сессии появится с первым настоящим событием.
+    // A spare process of Claude Code reports the start of a session before it has got any
+    // work, and it may never get any. The row of such a session appears with its first real
+    // event.
     if agent == "claude" && action == Action::Start && detect::under_claude_spare() {
         return Ok(());
     }
@@ -746,14 +765,15 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     };
 
     let file = store.session_file(&agent, &sid);
-    // Прежнее состояние читаем без блокировки: запись атомарная, а нужно оно здесь только
-    // чтобы решить, что стоит определять заново.
+    // The previous state is read without the lock: the write is atomic, and here it is
+    // needed only to decide what is worth looking up anew.
     let before = store::read_session(&file);
     let transcript = text_of(payload, &["transcript_path"]);
 
-    // Задача определяется по каталогу, где агент запущен, а не по текущему: иначе она
-    // менялась бы всякий раз, когда агент переходит в другой каталог. Каталог запуска
-    // запоминается в сессии; у сессии, где его ещё нет, он определяется на любом событии.
+    // The task is taken from the directory the agent was started in, not from the current
+    // one: otherwise it would change every time the agent moves to another directory. The
+    // session remembers the launch directory; for a session that has none yet, it is looked
+    // up on any event.
     let stored_root = before
         .as_ref()
         .and_then(|session| session.root.clone())
@@ -761,9 +781,10 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     let boundary = stored_root.is_none() || matches!(action, Action::Start | Action::Prompt);
     let root = stored_root.unwrap_or_else(|| detect::launch_dir(&agent, &transcript, &cwd));
 
-    // Агента могли запустить в общем каталоге, а работает он в одном из подкаталогов:
-    // тогда задача — этот подкаталог. Его выдаёт файл, который агент только что записал;
-    // пока записей не было, годится и текущий каталог, если он внутри каталога запуска.
+    // The agent may have been started in a common directory while it works in one of its
+    // subdirectories: then the task is that subdirectory. The file the agent has just written
+    // gives it away; until anything was written, the current directory will do as well if it
+    // is inside the launch directory.
     let stored_project = before.as_ref().and_then(|session| session.project.clone());
     let written = if action == Action::Tool {
         detect::written_path(payload, &cwd)
@@ -827,8 +848,9 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         },
     };
 
-    // Название от агента ищем до блокировки: опрос zellij небыстрый. События инструментов
-    // самые частые, поэтому на них ищем, только пока название ещё не найдено и не задано вручную.
+    // The title from the agent is looked up before the lock: asking zellij is slow. Tool
+    // events are the most frequent, so on them it is looked up only while the title is not
+    // found yet and not set by hand.
     let dir = detect::base_name(&cwd);
     let agent_title = if action == Action::Tool {
         let known = before
@@ -843,13 +865,14 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         detect::agent_title(&agent, &sid, &transcript, true, &dir, &place, &settings)
     };
 
-    // Процесс агента запоминается, чтобы потом, если сессия замолчит, проверить, жив ли он.
+    // The process of the agent is remembered so that, if the session goes silent, it can be
+    // checked later whether the process is alive.
     let process = match agent.as_str() {
         "claude" => procs::claude_process(&sid),
         antigravity::AGENT => procs::agy_process(),
         _ => None,
     };
-    // Конец хода Claude Code: не ждёт ли он своих фоновых агентов.
+    // The end of a turn of Claude Code: whether it waits for its background agents.
     let waiting_agents = if agent == "claude" && action == Action::Stop {
         let stale = settings.int("DISP_STALE_MIN", 30) * 60;
         agents::waiting_for(&transcript, config::now(), stale)
@@ -896,9 +919,9 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     Ok(())
 }
 
-/// Держит подпись панели в согласии с сессией: ставит её на границах хода и когда
-/// изменилось название, снимает при закрытии сессии. На прочих событиях zellij
-/// не вызывается: они слишком частые.
+/// Keeps the label of the pane in line with the session: sets it at the boundaries of a
+/// turn and when the title changed, and removes it when the session closes. On other events
+/// zellij is not called: they are too frequent.
 fn label_pane(action: Action, old: Option<&Session>, state: &Session) {
     if action == Action::End {
         panes::clear(&state.place, false);
@@ -917,15 +940,15 @@ fn label_pane(action: Action, old: Option<&Session>, state: &Session) {
     }
 }
 
-/// Дописывает сырое событие в `payloads.tsv` (режим `DISP_DEBUG=1`).
+/// Appends the raw event to `payloads.tsv` (the `DISP_DEBUG=1` mode).
 fn dump_payload(store: &Store, agent: &str, payload: Option<&Value>) {
     let body = payload.map_or_else(|| "\"<not JSON>\"".to_string(), Value::to_string);
     let line = format!("{}\t{agent}\t{body}\n", Local::now().format("%F %T"));
     append(&store.paths.payloads(), &line);
 }
 
-/// Дописывает сообщение в `hook.log`. Без сообщения только создаёт файл: по нему видно,
-/// что хук вызывался.
+/// Appends a message to `hook.log`. Without a message, only creates the file: it shows
+/// that the hook was called.
 fn log(store: &Store, message: Option<&str>) {
     let line = message
         .map(|text| format!("{} disp: {text}\n", Local::now().format("%F %T")))
@@ -933,7 +956,7 @@ fn log(store: &Store, message: Option<&str>) {
     append(&store.paths.hook_log(), &line);
 }
 
-/// Дописывает текст в файл с правами 600, игнорируя ошибки.
+/// Appends text to a file with mode 600, ignoring errors.
 fn append(path: &Path, text: &str) {
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
@@ -983,8 +1006,8 @@ mod tests {
         );
         assert_eq!(started.state.root.as_deref(), Some("/work/nbx-142"));
 
-        // Агент ушёл во временный каталог: меняется текущий каталог, но не каталог запуска
-        // и не задача.
+        // The agent went to a temporary directory: the current directory changes, but not the
+        // launch directory and not the task.
         let mut later = ctx(1010);
         later.cwd = "/tmp/scratchpad".to_string();
         later.root = "/tmp/scratchpad".to_string();
@@ -1190,6 +1213,45 @@ mod tests {
         assert_eq!(seen.state.unseen, None);
         let own = step(Some(&child.state), &Map::new(), Action::Tool, &ctx);
         assert_eq!((own.state.unseen, own.state.asks.is_empty()), (None, true));
+    }
+
+    #[test]
+    fn the_own_turn_of_a_codex_session_is_kept() {
+        let in_rollout = |now: i64, rollout: &str| Context {
+            transcript: rollout.to_string(),
+            ..codex(now)
+        };
+        let prompt = apply(
+            None,
+            "UserPromptSubmit",
+            json!({"prompt": "x", "turn_id": "t1"}),
+            &in_rollout(1000, "/r/parent.jsonl"),
+        );
+        assert_eq!(prompt.state.turn_id, "t1");
+        // A child agent is in a turn of its own thread, written to a rollout of its own.
+        let child = apply(
+            Some(&prompt.state),
+            "PostToolUse",
+            json!({"agent_id": "child-1", "turn_id": "c9"}),
+            &in_rollout(1010, "/r/child.jsonl"),
+        );
+        assert_eq!(child.state.turn_id, "t1");
+        assert_eq!(child.state.transcript.as_deref(), Some("/r/parent.jsonl"));
+        let own = apply(
+            Some(&child.state),
+            "PostToolUse",
+            json!({"turn_id": "t2"}),
+            &codex(1020),
+        );
+        assert_eq!(own.state.turn_id, "t2");
+        // A prompt without a turn starts one whose name is not known.
+        let next = apply(
+            Some(&own.state),
+            "UserPromptSubmit",
+            json!({"prompt": "y"}),
+            &codex(1030),
+        );
+        assert!(next.state.turn_id.is_empty());
     }
 
     #[test]
@@ -1548,7 +1610,8 @@ mod tests {
             (held.state.done_at, held.state.awaiting),
             (None, Some(1300))
         );
-        // Инструмент фонового агента ожидание не прерывает, а свой инструмент Claude Code — да.
+        // A tool of a background agent does not end the wait, but a tool of Claude Code itself
+        // does.
         let agent_tool = json!({"tool_name": "Read", "agent_id": "a1"});
         let still = apply(Some(&held.state), "PostToolUse", agent_tool, &ctx(1400));
         assert_eq!(still.state.awaiting, Some(1300));
@@ -1561,7 +1624,7 @@ mod tests {
         assert_eq!(own.state.awaiting, None);
         assert_eq!(held.state.last_reply.as_deref(), Some("жду агентов"));
         assert!(held.note.is_none(), "о конце хода сообщать рано");
-        // Агенты закончили, Claude Code продолжил ход и закончил его сам.
+        // The agents finished, and Claude Code went on with the turn and finished it by itself.
         let done = apply(Some(&held.state), "Stop", stop, &ctx(1600));
         assert_eq!(done.state.status, Status::Done);
         assert_eq!(done.state.awaiting, None);
@@ -1595,7 +1658,8 @@ mod tests {
         assert_eq!(held.state.view(1300 + 3600, 30), View::Background);
         assert!(held.note.is_none(), "о конце хода сообщать рано");
 
-        // Claude Code минуту ждёт ввода и напоминает об этом: ход всё ещё ждёт команду.
+        // Claude Code waits for input for a minute and reminds of it: the turn still waits for
+        // the command.
         let idle = apply(
             Some(&held.state),
             "Notification",
@@ -1608,7 +1672,8 @@ mod tests {
         );
         assert!(idle.note.is_none());
 
-        // Команда доработала: Claude Code сам продолжает ход уведомлением о задаче.
+        // The command has finished: Claude Code goes on with the turn by itself with a task
+        // notification.
         let resumed = apply(
             Some(&idle.state),
             "UserPromptSubmit",
@@ -1623,8 +1688,8 @@ mod tests {
             Some("Прогони проверки и закоммить")
         );
         assert_eq!(resumed.state.title, "Прогони проверки и закоммить");
-        // Доработала вторая задача, а Claude Code ещё не закончил ответ: ожидания уже нет,
-        // но ход тот же.
+        // The second task has finished while Claude Code has not finished its answer yet: there
+        // is no wait any more, but the turn is the same.
         let second = apply(
             Some(&resumed.state),
             "UserPromptSubmit",
@@ -1679,7 +1744,8 @@ mod tests {
             asked.state.last_prompt.as_deref(),
             Some("теперь поправь заголовок")
         );
-        // Посреди нового хода пришёл результат старой фоновой задачи: ход тот же.
+        // The result of an old background task came in the middle of a new turn: the turn is
+        // the same.
         let late = apply(
             Some(&asked.state),
             "UserPromptSubmit",
@@ -1691,7 +1757,7 @@ mod tests {
             late.state.last_prompt.as_deref(),
             Some("теперь поправь заголовок")
         );
-        // Ход окончен, а потом пришло уведомление: это уже новый ход.
+        // The turn is over, and then a notification came: this is a new turn already.
         let finished = apply(Some(&late.state), "Stop", json!({}), &ctx(1260));
         let woken = apply(
             Some(&finished.state),
@@ -1704,8 +1770,8 @@ mod tests {
             (Status::Working, Some(1290))
         );
 
-        // Старый вид поля — число задач или задачи без типа — ход не держит, как и агент
-        // без файлов, по которым видно, что он держит ход.
+        // The old form of the field (a number of tasks, or tasks without a type) does not hold
+        // the turn, nor does an agent without the files that show it holds the turn.
         for tasks in [
             json!(1),
             json!([{"id": "b1"}]),
@@ -1719,7 +1785,7 @@ mod tests {
             );
             assert_eq!((counted.state.status, counted.state.bg), (Status::Done, 1));
         }
-        // Без ожидания напоминание о простое завершает работающий ход, как и раньше.
+        // Without a wait, the idle reminder ends a working turn, as before.
         let idle = apply(
             Some(&asked.state),
             "Notification",

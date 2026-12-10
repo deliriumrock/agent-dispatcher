@@ -1,9 +1,9 @@
-//! `disp-tray`: значок диспетчера сессий AI-агентов в трее — на Linux (StatusNotifierItem
-//! по D-Bus) и на macOS (строка меню).
+//! `disp-tray`: the tray icon of the AI agent session dispatcher, on Linux
+//! (StatusNotifierItem over D-Bus) and on macOS (the menu bar).
 //!
-//! Цвет значка говорит, нужен ли ты агентам, число — сколько их; меню — сессии с кнопками
-//! «ответить да», «перейти к панели», «убрать». Данные — те же файлы, что у `disp watch`,
-//! и та же библиотека `disp`.
+//! The colour of the icon says whether the agents need you, the number says how many of
+//! them; the menu lists the sessions with the buttons "answer yes", "go to the pane",
+//! "remove". The data is the same files as for `disp watch`, and the same `disp` library.
 
 mod actions;
 mod autostart;
@@ -49,8 +49,8 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Показывает значок, если его ещё нет. `report` — сообщить итог запуска в канал
-/// `--detach` (см. `startup`); ошибки в любом случае пишутся в stderr.
+/// Shows the icon if it is not there yet. `report`: tell the start result through the
+/// `--detach` pipe (see `startup`); errors go to stderr in any case.
 fn start(report: bool) -> u8 {
     let told = move |outcome: &Outcome| {
         if report {
@@ -58,7 +58,7 @@ fn start(report: bool) -> u8 {
         }
     };
     let store = Board::load().store;
-    // Замок держится до выхода программы: второй значок не появится.
+    // The lock is held until the program exits: a second icon will not appear.
     let _lock = match store.tray_lock() {
         Ok(Some(lock)) => lock,
         Ok(None) => {
@@ -89,15 +89,16 @@ fn start(report: bool) -> u8 {
     run::run(run::App::new(store), told)
 }
 
-/// `disp-tray --detach`: запускает значок отдельным процессом и выходит, как только
-/// значок показался.
+/// `disp-tray --detach`: starts the icon as a separate process and exits as soon as the
+/// icon is shown.
 ///
-/// Так значок запускает `disp`: он ждёт этот короткий процесс и узнаёт, удался ли
-/// запуск, а сам значок остаётся без родителя и не становится ни дочерним процессом
-/// панели, ни зомби. `--detach` ждёт, пока значок сообщит, показался ли он (не дольше
-/// `startup::TIMEOUT`). Код выхода 0 — значок показан, `TRAY_RUNNING_EXIT` — уже в трее,
-/// иначе — ошибка с текстом в stderr. Что значок пишет о своих ошибках потом,
-/// попадает в `tray.log` в каталоге состояния.
+/// This is how `disp` starts the icon: it waits for this short process and learns whether
+/// the start worked, while the icon itself is left without a parent and becomes neither a
+/// child process of the panel nor a zombie. `--detach` waits until the icon tells whether
+/// it is shown (no longer than `startup::TIMEOUT`). Exit code 0: the icon is shown;
+/// `TRAY_RUNNING_EXIT`: it is already in the tray; otherwise an error with its text in
+/// stderr. What the icon writes about its errors later goes to `tray.log` in the state
+/// directory.
 fn detach() -> u8 {
     let store = Board::load().store;
     match store.tray_lock() {
@@ -167,7 +168,7 @@ fn detach() -> u8 {
     }
 }
 
-/// Справка.
+/// The help text.
 fn usage() -> String {
     tr!(
         "disp-tray {VERSION} — tray icon of the AI agent session dispatcher
@@ -179,9 +180,9 @@ fn usage() -> String {
                              (this is how disp starts it); errors of the running icon go
                              to tray.log in the state directory
 
-The icon is a tile with the number of sessions, coloured by precedence: yellow — waiting
-for you; blue — working; green — nothing is working, finished ones are left; grey —
-idle. An empty grey frame — no open sessions.
+The icon is a tile with the number of sessions, coloured by precedence: red — a turn
+failed or its agent closed; yellow — waiting for you; blue — working; green — nothing
+is working, finished ones are left; grey — idle. An empty grey frame — no open sessions.
 The menu follows the table order: waiting for you, working, idle, done.
 On Linux the icon is shown by a shell that supports StatusNotifierItem; GNOME needs
 the AppIndicator extension for it.
@@ -196,9 +197,10 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
                              его запускает disp); ошибки работающего значка — в
                              tray.log в каталоге состояния
 
-Значок — плашка с числом сессий, цвет по старшинству: жёлтый — ждут тебя;
-синий — работают; зелёный — не работает ничего, остались готовые; серый —
-простаивают. Пустая серая рамка — открытых сессий нет.
+Значок — плашка с числом сессий, цвет по старшинству: красный — ход оборвался
+сбоем или агент закрыт; жёлтый — ждут тебя; синий — работают; зелёный — не
+работает ничего, остались готовые; серый — простаивают. Пустая серая рамка —
+открытых сессий нет.
 Меню в том же порядке, что таблица: ждут тебя, работают, простой, готово.
 На Linux значок показывает оболочка с поддержкой StatusNotifierItem; в GNOME для этого
 нужно расширение AppIndicator.
@@ -213,9 +215,10 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
                              його запускає disp); помилки робочого значка — у
                              tray.log у каталозі стану
 
-Значок — плашка з кількістю сесій, колір за старшинством: жовтий — чекають на тебе;
-синій — працюють; зелений — нічого не працює, лишилися готові; сірий —
-простоюють. Порожня сіра рамка — відкритих сесій немає.
+Значок — плашка з кількістю сесій, колір за старшинством: червоний — хід обірвався
+збоєм або агента закрито; жовтий — чекають на тебе; синій — працюють; зелений —
+нічого не працює, лишилися готові; сірий — простоюють. Порожня сіра рамка —
+відкритих сесій немає.
 Меню в тому ж порядку, що й таблиця: чекають на тебе, працюють, простій, готово.
 У Linux значок показує оболонка з підтримкою StatusNotifierItem; у GNOME для цього
 потрібне розширення AppIndicator.

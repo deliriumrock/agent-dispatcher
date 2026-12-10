@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "disp"
-version = "0.8.36"
+version = "0.8.38"
 dependencies = [
  "chrono",
  "ctrlc",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "disp-gui"
-version = "0.8.36"
+version = "0.8.38"
 dependencies = [
  "chrono",
  "disp",
@@ -1060,7 +1060,7 @@ dependencies = [
 
 [[package]]
 name = "disp-tray"
-version = "0.8.36"
+version = "0.8.38"
 dependencies = [
  "disp",
  "rustix 1.1.6",

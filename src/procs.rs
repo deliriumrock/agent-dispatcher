@@ -1,19 +1,20 @@
-//! Что на самом деле с сессией, которая давно молчит: идёт ли у агента команда и жив ли
-//! он сам. Ответ берётся из `/proc`.
+//! What is really up with a session that has been silent for long: whether the agent runs a
+//! command and whether the agent itself is alive. The answer comes from `/proc`.
 //!
-//! Агент присылает событие на каждый вызов инструмента, а долгая команда (сборка, тесты
-//! в контейнере) событий не даёт. По одному времени последнего события не отличить долгую
-//! команду от зависшего агента и от агента, которого закрыли без события конца. Процессы
-//! отличают:
+//! The agent sends an event for every tool call, but a long command (a build, tests in a
+//! container) gives no events. The time of the last event alone cannot tell a long command
+//! from a hung agent or from an agent that was closed without an end event. The processes
+//! tell them apart:
 //!
-//! - команда Claude Code — оболочка, которую запустил сам `claude`; в её окружении
-//!   `CLAUDE_CODE_SESSION_ID` и `CLAUDE_PID`. Серверы MCP получают ту же переменную,
-//!   но они не оболочки;
-//! - команды Codex запускает не окно сессии, а общий фоновый процесс `codex app-server`
-//!   через свою песочницу; связать команду с сессией можно только по `CODEX_THREAD_ID`
-//!   в её окружении;
-//! - жив ли Claude Code — по процессу, который хук записал в сессию (`Session::process`);
-//!   жив ли Codex — по процессу его окна с тем же рабочим каталогом.
+//! - a Claude Code command is a shell that `claude` itself started; its environment has
+//!   `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID`. MCP servers get the same variable, but they
+//!   are not shells;
+//! - Codex commands are started not by the session window but by the shared background
+//!   process `codex app-server` through its sandbox; a command can be tied to a session
+//!   only by `CODEX_THREAD_ID` in its environment;
+//! - whether Claude Code is alive is told by the process the hook recorded in the session
+//!   (`Session::process`); whether Codex is alive, by the process of its window with the
+//!   same working directory.
 
 use std::collections::HashMap;
 use std::fs;
@@ -24,44 +25,45 @@ use crate::detect::{self, base_name};
 use crate::model::{AgentProcess, Session};
 use crate::text;
 
-/// Сколько секунд верить прошлой проверке. Обход `/proc` занимает миллисекунды, а панель
-/// перечитывает сессии каждую секунду; за полминуты молчащая сессия не изменится.
+/// How many seconds to trust the previous check. A walk over `/proc` takes milliseconds, but
+/// the panel rereads the sessions every second; a silent session does not change in half a
+/// minute.
 const CACHE_SEC: i64 = 30;
 
-/// Оболочки: команда агента запускается в одной из них.
+/// Shells: an agent command runs in one of them.
 const SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "mksh"];
 
-/// Обёртки песочницы Codex: процессы между фоновым процессом Codex и самой командой.
-/// Имена обрезаны до 15 байт, как в `/proc/<pid>/stat`.
+/// Codex sandbox wrappers: the processes between the Codex background process and the
+/// command itself. The names are cut to 15 bytes, as in `/proc/<pid>/stat`.
 const CODEX_WRAPPERS: [&str; 3] = ["codex", "codex-linux-san", "bwrap"];
 
-/// Что делает молчащая сессия.
+/// What a silent session is doing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Activity {
-    /// Идёт команда: её текст и когда она запущена, в unix-секундах.
+    /// A command is running: its text and when it was started, in unix seconds.
     Command {
-        /// Команда одной строкой.
+        /// The command as one line.
         text: String,
-        /// Время запуска.
+        /// The start time.
         since: i64,
     },
-    /// Процесса агента больше нет.
+    /// The agent process is gone.
     Gone,
-    /// Агент жив, а команд у него нет.
+    /// The agent is alive, but it runs no commands.
     Stuck,
-    /// Проверить нельзя: процесс агента неизвестен.
+    /// There is no way to check: the agent process is unknown.
     Unknown,
 }
 
-/// Что делают молчащие сессии. Результат держится `CACHE_SEC` секунд для той же
-/// сессии с тем же временем последнего события; `/proc` обходится, только если для
-/// какой-то из сессий свежего результата нет.
+/// What the silent sessions are doing. A result is kept for `CACHE_SEC` seconds for the same
+/// session with the same time of the last event; `/proc` is walked only if one of the
+/// sessions has no fresh result.
 pub fn activities(sessions: &[&Session], now: i64) -> Vec<Activity> {
     static CACHE: LazyLock<Mutex<HashMap<String, (i64, Activity)>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let key_of = |s: &Session| format!("{}-{}-{}", s.agent, s.session_id, s.updated);
-    // Отравленный замок значит лишь, что другой поток упал посреди записи: кэш тогда
-    // просто не используется.
+    // A poisoned lock only means that another thread crashed in the middle of a write: the
+    // cache is then simply not used.
     let mut cache = CACHE.lock().ok();
     if let Some(cache) = cache.as_mut() {
         cache.retain(|_, (at, _)| (now - *at).abs() < CACHE_SEC);
@@ -83,11 +85,12 @@ pub fn activities(sessions: &[&Session], now: i64) -> Vec<Activity> {
         .collect()
 }
 
-/// Процесс агента, запустившего хук, если хук пришёл от Claude Code этой самой сессии.
+/// The process of the agent that started the hook, if the hook came from Claude Code of this
+/// very session.
 ///
-/// Claude Code передаёт хуку `CLAUDE_PID` и `CLAUDE_CODE_SESSION_ID`. Номер сессии
-/// сверяется: хук, запущенный вручную или из тестов внутри другой сессии Claude Code,
-/// унаследовал бы чужой процесс.
+/// Claude Code passes `CLAUDE_PID` and `CLAUDE_CODE_SESSION_ID` to the hook. The session
+/// number is checked: a hook started by hand or from tests inside another Claude Code
+/// session would inherit a process that is not its own.
 pub fn claude_process(sid: &str) -> Option<AgentProcess> {
     claude_process_from(
         Path::new("/proc"),
@@ -185,37 +188,37 @@ fn agy_process_from(proc: &Path, parent: u32) -> Option<AgentProcess> {
     None
 }
 
-/// Процесс из `/proc/<pid>/stat`.
+/// A process from `/proc/<pid>/stat`.
 #[derive(Clone, Debug)]
 pub(crate) struct Proc {
-    /// Номер процесса.
+    /// The process number.
     pub(crate) pid: u32,
-    /// Номер родителя.
+    /// The number of the parent.
     pub(crate) ppid: u32,
-    /// Имя программы, обрезанное ядром до 15 байт.
+    /// The program name, cut by the kernel to 15 bytes.
     pub(crate) comm: String,
-    /// Время запуска в тиках с загрузки системы.
+    /// The start time in ticks since system boot.
     pub(crate) start: u64,
 }
 
-/// Снимок процессов системы.
+/// A snapshot of the system processes.
 pub struct Procs {
     root: PathBuf,
     list: Vec<Proc>,
     by_pid: HashMap<u32, usize>,
-    /// Время загрузки системы, unix-секунды.
+    /// The system boot time, unix seconds.
     boot: i64,
-    /// Тиков в секунде.
+    /// Ticks per second.
     ticks: u64,
 }
 
 impl Procs {
-    /// Снимок настоящего `/proc`.
+    /// A snapshot of the real `/proc`.
     pub fn scan() -> Self {
         Self::scan_in(Path::new("/proc"), rustix::param::clock_ticks_per_second())
     }
 
-    /// Снимок `/proc` в каталоге `root`; `ticks` — тиков в секунде.
+    /// A snapshot of `/proc` in the directory `root`; `ticks` is ticks per second.
     pub(crate) fn scan_in(root: &Path, ticks: u64) -> Self {
         let list: Vec<Proc> = fs::read_dir(root)
             .map(|entries| {
@@ -247,11 +250,12 @@ impl Procs {
         }
     }
 
-    /// Что делает сессия, если её считать молчащей.
+    /// What the session is doing, if it is taken as silent.
     pub fn activity(&self, session: &Session) -> Activity {
-        // Снимок пуст, когда `/proc` нет (macOS): отсутствие процесса там ничего не значит.
-        // Сессию в контейнере ведёт наблюдатель (`crate::observe`): номера процессов
-        // контейнера здесь ничего не значат, а жив ли агент, он проверяет сам.
+        // The snapshot is empty when there is no `/proc` (macOS): a missing process means
+        // nothing there. The observer (`crate::observe`) tracks a session in a container:
+        // the container's process numbers mean nothing here, and the observer checks by
+        // itself whether the agent is alive.
         if self.list.is_empty() || session.container.is_some() {
             return Activity::Unknown;
         }
@@ -275,13 +279,13 @@ impl Procs {
         }
     }
 
-    /// Жив ли процесс: тот же номер и то же время запуска.
+    /// Whether the process is alive: the same number and the same start time.
     fn alive(&self, process: AgentProcess) -> bool {
         self.get(process.pid)
             .is_some_and(|proc| proc.start == process.start)
     }
 
-    /// Самая свежая команда сессии Claude Code: оболочка, которую запустил сам агент.
+    /// The latest command of a Claude Code session: a shell the agent itself started.
     fn claude_command(&self, sid: &str) -> Option<Activity> {
         self.list
             .iter()
@@ -298,8 +302,8 @@ impl Procs {
             .map(|proc| self.command(proc))
     }
 
-    /// Самая свежая команда сессии Codex: первый процесс под обёртками песочницы,
-    /// у которого в окружении номер этой сессии.
+    /// The latest command of a Codex session: the first process under the sandbox wrappers
+    /// that has the number of this session in its environment.
     fn codex_command(&self, sid: &str) -> Option<Activity> {
         self.list
             .iter()
@@ -318,10 +322,21 @@ impl Procs {
             .map(|proc| self.command(proc))
     }
 
-    /// Жив ли Codex этой сессии: процесс его окна (не общий фоновый процесс и не сервер
-    /// расширения VS Code) с тем же рабочим каталогом. Окно ищется только у сессий в
-    /// zellij: у прочих его может и не быть, и отсутствие ничего не значит.
+    /// Whether the Codex of this session is alive: a process of its window, not the shared
+    /// background process and not the server of the VS Code extension, in the directory
+    /// the session works in or in the one Codex was started in (`Session::root`). The
+    /// window keeps the directory it was started in, while the hooks name the one the
+    /// agent works in, such as a fresh clone for a review: either one will do. Several
+    /// panes may run Codex in one directory, so the window of a session in zellij must
+    /// also be in its pane, by the environment of the window. Only in zellij does no
+    /// window mean that Codex is closed: a session elsewhere may have no window at all.
     fn codex_window(&self, session: &Session) -> Activity {
+        let dirs: Vec<&Path> = std::iter::once(session.cwd.as_str())
+            .chain(session.root.as_deref())
+            .filter(|dir| !dir.is_empty())
+            .map(Path::new)
+            .collect();
+        let zellij = session.place.starts_with("zellij:");
         let window = self.list.iter().any(|proc| {
             let args = self.cmdline(proc.pid);
             detect::is_codex(&args)
@@ -330,8 +345,8 @@ impl Procs {
                     .any(|arg| arg == "app-server" || arg == "exec-server")
                 && fs::read_link(self.dir(proc.pid).join("cwd"))
                     .ok()
-                    .as_deref()
-                    == Some(Path::new(&session.cwd))
+                    .is_some_and(|cwd| dirs.contains(&cwd.as_path()))
+                && (!zellij || self.place_of(proc.pid) == session.place)
         });
         if window {
             Activity::Stuck
@@ -342,7 +357,13 @@ impl Procs {
         }
     }
 
-    /// Команда для показа: текст и время запуска.
+    /// Where process `pid` runs, by its environment: the place a hook in it would record.
+    fn place_of(&self, pid: u32) -> String {
+        let env = self.environ(pid);
+        detect::place_from(&|key: &str| env.get(key).filter(|value| !value.is_empty()).cloned())
+    }
+
+    /// The command to show: its text and start time.
     fn command(&self, proc: &Proc) -> Activity {
         Activity::Command {
             text: command_text(&self.cmdline(proc.pid)),
@@ -350,12 +371,12 @@ impl Procs {
         }
     }
 
-    /// Процессы снимка.
+    /// The processes of the snapshot.
     pub(crate) fn list(&self) -> &[Proc] {
         &self.list
     }
 
-    /// Время запуска процесса в unix-секундах.
+    /// The start time of a process in unix seconds.
     pub(crate) fn unix_start(&self, proc: &Proc) -> i64 {
         self.boot + i64::try_from(proc.start / self.ticks).unwrap_or(0)
     }
@@ -366,7 +387,7 @@ impl Procs {
             .and_then(|index| self.list.get(*index))
     }
 
-    /// Каталог процесса в `/proc`.
+    /// The directory of the process in `/proc`.
     pub(crate) fn dir(&self, pid: u32) -> PathBuf {
         self.root.join(pid.to_string())
     }
@@ -375,7 +396,7 @@ impl Procs {
         detect::cmdline(&self.root, pid)
     }
 
-    /// Окружение процесса; пустое, если его нельзя прочитать (чужой процесс).
+    /// The environment of the process; empty if it cannot be read (someone else's process).
     pub(crate) fn environ(&self, pid: u32) -> HashMap<String, String> {
         fs::read(self.dir(pid).join("environ"))
             .map(|bytes| {
@@ -392,15 +413,16 @@ impl Procs {
     }
 }
 
-/// Номер родителя, имя и время запуска из `/proc/<pid>/stat`.
+/// The parent number, the name and the start time from `/proc/<pid>/stat`.
 fn read_stat(root: &Path, pid: u32) -> Option<Proc> {
     let stat = fs::read_to_string(root.join(pid.to_string()).join("stat")).ok()?;
-    // Имя в скобках может содержать пробелы и скобки: поля считаем после последней «)».
+    // The name in parentheses may contain spaces and parentheses: count the fields after the
+    // last ")".
     let open = stat.find('(')?;
     let close = stat.rfind(')')?;
     let comm = stat.get(open + 1..close)?.to_string();
     let fields: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
-    // После имени: состояние (поле 3), родитель (4), …, время запуска (22).
+    // After the name: state (field 3), parent (4), …, start time (22).
     Some(Proc {
         pid,
         ppid: fields.get(1)?.parse().ok()?,
@@ -412,8 +434,8 @@ fn read_stat(root: &Path, pid: u32) -> Option<Proc> {
     })
 }
 
-/// Команда одной строкой. У оболочки (`zsh -c 'скрипт'`) — сам скрипт, а у оболочки
-/// Claude Code, которая сначала загружает снимок настроек, — то, что стоит после `eval`.
+/// The command as one line. For a shell (`zsh -c 'script'`), the script itself; for the
+/// Claude Code shell, which first loads a settings snapshot, what comes after `eval`.
 fn command_text(args: &[String]) -> String {
     let script = args
         .first()
@@ -435,7 +457,7 @@ fn command_text(args: &[String]) -> String {
     text::clip(&text::oneline(&text), 80)
 }
 
-/// Первое слово оболочки с раскрытыми кавычками: `'a'"'"'b' c` даёт `a'b`.
+/// The first shell word with its quotes resolved: `'a'"'"'b' c` gives `a'b`.
 fn shell_word(text: &str) -> String {
     let mut out = String::new();
     let mut chars = text.trim_start().chars();
@@ -474,7 +496,7 @@ mod tests {
         }
     }
 
-    /// Команда Claude Code, как её запускает Bash: снимок настроек, потом `eval`.
+    /// A Claude Code command as Bash starts it: the settings snapshot, then `eval`.
     const CLAUDE_SHELL: &str = "source /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh \
         2>/dev/null || true && { \\builtin unalias -- 'which'; } >/dev/null 2>&1 || true \
         && eval 'cargo test 2>&1 | grep '\"'\"'result'\"'\"'' < /dev/null && pwd -P >| /tmp/claude-1-cwd";
@@ -484,7 +506,7 @@ mod tests {
         let proc = FakeProc::new("claude-cmd");
         let env = ["CLAUDE_CODE_SESSION_ID=s1", "CLAUDE_PID=100"];
         proc.add_at(100, 1, &["claude"], "/w", &[], 50);
-        // Сервер MCP с той же переменной — не команда.
+        // An MCP server with the same variable is not a command.
         proc.add_at(
             110,
             100,
@@ -501,7 +523,7 @@ mod tests {
             &env,
             300,
         );
-        // Оболочка другой сессии того же агента.
+        // A shell of another session of the same agent.
         proc.add_at(
             130,
             100,
@@ -627,7 +649,7 @@ mod tests {
             start: 50,
         });
         assert_eq!(procs.activity(&s), Activity::Stuck);
-        // Тот же номер, но другой процесс: прежнего агента нет.
+        // The same number, but another process: the former agent is gone.
         s.process = Some(AgentProcess {
             pid: 100,
             start: 49,
@@ -704,19 +726,32 @@ mod tests {
         let tui = "/home/u/node_modules/@openai/codex-linux-x64/vendor/bin/codex";
         let daemon = "/home/u/.codex/packages/app-server-daemon/bin/codex";
         proc.add(10, 1, &[daemon, "app-server"], "/other", &[]);
-        proc.add(20, 1, &[tui, "resume"], "/w", &[]);
+        let dev3 = ["ZELLIJ=0", "ZELLIJ_SESSION_NAME=dev", "ZELLIJ_PANE_ID=3"];
+        proc.add(20, 1, &[tui, "resume"], "/w", &dev3);
         proc.add(30, 1, &["/vscode/codex", "app-server"], "/vs", &[]);
         let procs = Procs::scan_in(&proc.root, 100);
         assert_eq!(
             procs.activity(&session("codex", "t1", "/w", "zellij:dev#3")),
             Activity::Stuck
         );
-        // Окна в этом каталоге нет: в zellij это значит, что Codex закрыт.
+        // No window in this directory: in zellij this means that Codex is closed.
         assert_eq!(
             procs.activity(&session("codex", "t2", "/other", "zellij:dev#3")),
             Activity::Gone
         );
-        // Сервер расширения VS Code — не окно, и судить по нему нельзя.
+        // The agent works in a clone of its own, the window stays where Codex started.
+        let mut review = session("codex", "t4", "/tmp/review", "zellij:dev#3");
+        review.root = Some("/w".to_string());
+        assert_eq!(procs.activity(&review), Activity::Stuck);
+        // A window in the same directory, but in another pane, is not this session's.
+        let mut beside = session("codex", "t5", "/tmp/review-2", "zellij:dev#7");
+        beside.root = Some("/w".to_string());
+        assert_eq!(procs.activity(&beside), Activity::Gone);
+        assert_eq!(
+            procs.activity(&session("codex", "t6", "/w", "zellij:dev#7")),
+            Activity::Gone
+        );
+        // The server of the VS Code extension is not a window, and nothing can be judged by it.
         assert_eq!(
             procs.activity(&session("codex", "t3", "/vs", "vscode")),
             Activity::Unknown
@@ -729,7 +764,8 @@ mod tests {
 
     #[test]
     fn without_proc_nothing_is_known() {
-        // Так выглядит система без `/proc`, например macOS: процессов не видно вовсе.
+        // This is how a system without `/proc` looks, macOS for example: no processes are
+        // seen at all.
         let procs = Procs::scan_in(Path::new("/nonexistent/disp-proc"), 100);
         let mut claude = session("claude", "s1", "/w", "zellij:dev#4");
         claude.process = Some(AgentProcess {

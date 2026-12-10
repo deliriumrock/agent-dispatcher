@@ -1,20 +1,20 @@
-//! Единый тип ошибки для команд disp.
+//! One error type for the commands of disp.
 
 use std::fmt;
 use std::io;
 
-/// Ошибка выполнения команды.
+/// An error of a command.
 #[derive(Debug)]
 pub enum Error {
-    /// Ошибка ввода-вывода.
+    /// An input or output error.
     Io(io::Error),
-    /// Некорректный JSON.
+    /// Invalid JSON.
     Json(serde_json::Error),
-    /// Ошибка с готовым текстом для пользователя.
+    /// An error with a ready text for the user.
     Msg(String),
 }
 
-/// Результат с ошибкой [`Error`].
+/// A result with the error [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl fmt::Display for Error {

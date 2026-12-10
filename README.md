@@ -57,7 +57,8 @@ icons at once: `gsettings set org.gnome.shell.extensions.appindicator icon-size 
 (to undo: `gsettings reset … icon-size`).
 
 The icon is a tile (a square with rounded corners) with a session count, coloured
-by precedence: yellow — that many are waiting for you; blue — that many are
+by precedence: red — that many turns failed or lost their agent; yellow — that many
+are waiting for you; blue — that many are
 working; green — nothing is working, that many are done; grey — that many are
 idle. An empty grey frame means there are no open sessions. The menu follows the
 table order: “Waiting for you”, “Working”, “Idle”, “Done”. Each session has
@@ -76,6 +77,10 @@ containers are read through `/proc` when the agent runs under your user (dev
 containers do that); otherwise, and on macOS, through `docker exec` or
 `podman exec`. The WHERE column shows `container <id>`, as in `docker ps`. Turn
 it off with `DISP_CONTAINERS=0`.
+
+When a Codex turn ends with an error, such as a spent usage limit, Codex runs no
+hook. The dispatcher reads the end of the turn from the session's log and shows the
+session as failed; for a spent limit it shows when the limit is restored.
 
 Agents inside desktop apps are seen through the same hooks: Codex in the ChatGPT
 desktop app reads `~/.codex` and its hooks, as Codex CLI does. The WHERE column
