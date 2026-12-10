@@ -1,29 +1,29 @@
-// Окно графической оболочки диспетчера.
+// The window of the dispatcher's graphical shell.
 //
-// Здесь только внешний вид. Данные (строки, подробности, сообщения) приходят из Rust,
-// туда же уходят клавиши и щелчки: вся логика общая с текстовой панелью.
+// Only the look lives here. The data (rows, details, messages) comes from Rust, and keys
+// and clicks go there: all the logic is shared with the text panel.
 
 import { LineEdit } from "std-widgets.slint";
 
-// Отрезок ленты времени: доли ширины ленты и состояние.
+// A timeline segment: fractions of the timeline width, and the state.
 export struct Segment {
     start: float,
     width: float,
-    // 0 — простой, 1 — готово, 2 — молчит, 3 — работает, 4 — сбой, 5 — ждёт.
+    // 0 — idle, 1 — done, 2 — quiet, 3 — working, 4 — failed, 5 — waiting.
     phase: int,
 }
 
-// Подпись деления шкалы над лентами.
+// Label of a scale mark above the timelines.
 export struct Tick {
     position: float,
     label: string,
 }
 
-// Строка списка: одна сессия агента.
+// A list row: one agent session.
 export struct SessionRow {
     sid: string,
-    // 0 — ждёт, 1 — сбой, 2 — прервана, 3 — завис, 4 — работает, 5 — молчит, 6 — простой,
-    // 7 — готово.
+    // 0 — waiting, 1 — failed, 2 — lost, 3 — stuck, 4 — working, 5 — quiet, 6 — idle,
+    // 7 — done.
     kind: int,
     status: string,
     agent: string,
@@ -34,22 +34,22 @@ export struct SessionRow {
     subtasks: string,
     accepted: bool,
     segments: [Segment],
-    // Работающие агенты сессии, по строке на агента: показываются под ней.
+    // The working agents of the session, one line per agent: shown under it.
     agents: [string],
-    // Место строки в списке: строки с агентами выше обычных.
+    // Position of the row in the list: rows with agents are taller than plain ones.
     top: length,
     height: length,
 }
 
-// Поле подробностей выбранной сессии.
+// A details field of the selected session.
 export struct DetailField {
     key: string,
     value: string,
-    // 0 — обычный текст, 1 — цветом статуса, 2 — приглушённо.
+    // 0 — plain text, 1 — in the status colour, 2 — muted.
     tone: int,
 }
 
-// Подсказка в нижней полосе: клавиша и что она делает.
+// A hint in the bottom bar: a key and what it does.
 export struct Hint {
     key: string,
     text: string,
@@ -74,7 +74,7 @@ export global Theme {
     out property <color> idle: #737aa2;
     out property <color> done: #60c46e;
 
-    // Цвет строки по её статусу.
+    // Colour of a row by its status.
     pure public function status(kind: int) -> color {
         if (kind == 0) {
             return self.waiting;
@@ -97,7 +97,7 @@ export global Theme {
         return self.done;
     }
 
-    // Цвет отрезка ленты по состоянию.
+    // Colour of a timeline segment by its state.
     pure public function phase(phase: int) -> color {
         if (phase == 5) {
             return self.waiting;
@@ -117,7 +117,8 @@ export global Theme {
         return self.idle;
     }
 
-    // Высота отрезка ленты в долях высоты строки ленты: чем важнее, тем выше.
+    // Height of a timeline segment as a fraction of the timeline row height: the more
+    // important, the taller.
     pure public function phase-height(phase: int) -> float {
         if (phase >= 4) {
             return 0.78;
@@ -132,7 +133,7 @@ export global Theme {
     }
 }
 
-// Надписи окна на языке интерфейса: их ставит программа при запуске (`disp::i18n`).
+// Window texts in the interface language: the program sets them at start (`disp::i18n`).
 export global Texts {
     in property <string> waiting: "waiting";
     in property <string> working: "working";
@@ -150,10 +151,10 @@ export global Texts {
     in property <string> name-placeholder: "Enter — save, empty line — cancel";
 }
 
-// Счётчик в верхней полосе: плашка, когда не ноль.
+// A counter in the top bar: a pill when it is not zero.
 component Badge inherits Rectangle {
     in property <string> label;
-    // Значок вместо подписи, когда в полосе тесно: как в узкой панели `disp watch`.
+    // A symbol instead of the label when the bar is tight: as in a narrow `disp watch` panel.
     in property <string> short;
     in property <bool> compact;
     in property <int> count;
@@ -185,12 +186,12 @@ component Badge inherits Rectangle {
     }
 }
 
-// Лента времени одной сессии.
+// The timeline of one session.
 component Lane inherits Rectangle {
     in property <[Segment]> segments;
     in property <[Tick]> ticks;
 
-    // Ось: тонкая линия во всю ширину.
+    // The axis: a thin line across the full width.
     Rectangle {
         y: (parent.height - self.height) / 2;
         height: 1px;
@@ -215,7 +216,7 @@ component Lane inherits Rectangle {
     }
 }
 
-// Строка списка.
+// A list row.
 component SessionItem inherits Rectangle {
     in property <SessionRow> session;
     in property <[Tick]> ticks;
@@ -224,7 +225,7 @@ component SessionItem inherits Rectangle {
     callback clicked();
     callback activated();
 
-    // Строка, которая требует человека (ждёт, сбой, прервана, завис), подсвечена своим цветом.
+    // A row that needs a human (waiting, failed, lost, stuck) is highlighted in its colour.
     property <bool> alarm: (root.session.kind <= 3) && !root.session.accepted;
     property <color> accent: Theme.status(root.session.kind);
 
@@ -236,7 +237,7 @@ component SessionItem inherits Rectangle {
         opacity: root.selected ? 0.26 : 0.16;
     }
 
-    // Полоска статуса слева; у выбранной строки она шире.
+    // The status stripe on the left; it is wider on the selected row.
     Rectangle {
         x: 0;
         width: root.selected ? 5px : 3px;
@@ -267,7 +268,7 @@ component SessionItem inherits Rectangle {
             HorizontalLayout {
                 spacing: 8px;
 
-                // Статус плашкой.
+                // The status as a pill.
                 Rectangle {
                     width: status.preferred-width + 14px;
                     height: 20px;
@@ -324,7 +325,7 @@ component SessionItem inherits Rectangle {
         }
     }
 
-    // Работающие агенты сессии — под её строкой.
+    // The working agents of the session, under its row.
     for agent[line] in root.session.agents: Text {
         x: 28px;
         y: 50px + line * 18px;
@@ -337,7 +338,7 @@ component SessionItem inherits Rectangle {
         overflow: elide;
     }
 
-    // Разделитель между строками.
+    // Separator between rows.
     Rectangle {
         y: parent.height - 1px;
         height: 1px;
@@ -355,7 +356,7 @@ export component AppWindow inherits Window {
     min-height: 200px;
     default-font-size: 13px;
 
-    // Данные.
+    // Data.
     in property <[SessionRow]> rows;
     in property <[Tick]> ticks;
     in property <[DetailField]> details;
@@ -373,13 +374,13 @@ export component AppWindow inherits Window {
     in property <int> selected: 0;
     in property <int> selected-kind: 6;
     in property <string> selected-title;
-    // Сообщение о действии, вопрос о приёмке, ввод названия.
+    // Message about an action, question about accepting, name input.
     in property <string> notice;
     in property <bool> notice-error;
     in property <string> question;
     in property <bool> renaming;
-    // Что помещается в верхнюю полосу: решает программа по ширине окна (`header_fit`),
-    // а нужную ширину берёт из `*-width` ниже.
+    // What fits in the top bar: the program decides by the window width (`header_fit`),
+    // and takes the widths it needs from `*-width` below.
     in property <bool> compact-badges;
     in property <bool> show-sort: true;
     in property <bool> show-clock: true;
@@ -392,7 +393,7 @@ export component AppWindow inherits Window {
     out property <length> version-width: measure-version.preferred-width;
     property <string> sort-text: (root.show-all ? Texts.all + " · " : "") + Texts.sort + ": " + root.sort;
 
-    // Клавиша: текст, зажат ли Ctrl. Возвращает, обработана ли она.
+    // A key: its text, and whether Ctrl is held. Returns whether it was handled.
     callback key(string, bool) -> bool;
     callback select(int);
     callback activate(int);
@@ -400,12 +401,12 @@ export component AppWindow inherits Window {
     callback rename(string);
 
     property <color> selected-accent: Theme.status(root.selected-kind);
-    // Ширина ленты времени; ноль — лент нет. Её считает программа по ширине окна:
-    // привязка к ширине окна прямо здесь зациклила бы расчёт раскладки.
+    // Width of the timeline; zero means no timelines. The program computes it from the
+    // window width: binding to the window width right here would make the layout loop.
     in property <length> lane-width;
 
-    // Прокручивает список так, чтобы выбранная строка была видна. Высота строк разная:
-    // под сессией — её работающие агенты.
+    // Scrolls the list so that the selected row is visible. Rows differ in height: the
+    // working agents of a session are under it.
     public function reveal() {
         if (root.rows.length == 0) {
             return;
@@ -417,13 +418,13 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Передаёт ввод строке названия.
+    // Passes input to the name field.
     public function start-rename() {
         name-input.text = "";
         name-input.focus();
     }
 
-    // Возвращает ввод списку.
+    // Passes input back to the list.
     public function focus-list() {
         keys.focus();
     }
@@ -436,8 +437,8 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Невидимые копии надписей верхней полосы: по их ширине программа решает, что
-    // в полосу поместится. В раскладку окна они не входят.
+    // Invisible copies of the top bar texts: the program decides by their width what
+    // fits in the bar. They are not part of the window layout.
     Rectangle {
         visible: false;
         width: 0;
@@ -511,7 +512,7 @@ export component AppWindow inherits Window {
     }
 
     VerticalLayout {
-        // Верхняя полоса: счётчики, сортировка, время.
+        // The top bar: counters, sorting, time.
         Rectangle {
             height: 36px;
             background: Theme.bar;
@@ -542,7 +543,7 @@ export component AppWindow inherits Window {
                             filled: true;
                         }
 
-                        // Порядок — как в таблице: ждут, работают, молчат, готово.
+                        // The order is that of the table: waiting, working, quiet, done.
                         Badge {
                             label: Texts.working;
                             short: "●";
@@ -596,7 +597,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Шкала над лентами.
+        // The scale above the timelines.
         if root.lane-width > 0: Rectangle {
             height: 18px;
             HorizontalLayout {
@@ -627,7 +628,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Список сессий.
+        // The session list.
         list := Flickable {
             vertical-stretch: 1;
             content-height: root.rows.length == 0 ? 0px : root.rows[root.rows.length - 1].top + root.rows[root.rows.length - 1].height;
@@ -657,7 +658,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Подробности выбранной сессии.
+        // Details of the selected session.
         if root.details-open && root.details.length > 0: Rectangle {
             background: Theme.card;
             vertical-stretch: 0;
@@ -733,12 +734,13 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Нижняя полоса: подсказки, сообщение, вопрос или ввод названия.
+        // The bottom bar: hints, a message, a question or name input.
         Rectangle {
             height: 30px;
             background: root.question != "" ? Theme.waiting : Theme.bar;
 
-            // Строка ввода существует всегда и только прячется: иначе ей нельзя передать ввод.
+            // The input field always exists and is only hidden: otherwise input cannot be
+            // passed to it.
             Rectangle {
                 visible: root.renaming;
                 HorizontalLayout {

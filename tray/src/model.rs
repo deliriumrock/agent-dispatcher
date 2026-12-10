@@ -1,5 +1,5 @@
-//! Что показывает значок: цвет, число и пункты меню. Считается из строк доски и не знает
-//! ничего о трее, поэтому проверяется обычными тестами.
+//! What the icon shows: colour, number and menu items. It is computed from the board rows
+//! and knows nothing about the tray, so plain tests check it.
 
 use std::path::PathBuf;
 
@@ -9,12 +9,12 @@ use disp::panes;
 use disp::text::{clip, oneline};
 use disp::{t, tr};
 
-/// Сколько сессий одной группы показывается в меню; остальные — строкой «ещё N».
+/// How many sessions of one group the menu shows; the rest become a line "N more".
 const ENTRIES_MAX: usize = 10;
-/// Сколько символов названия сессии помещается в пункт меню.
+/// How many characters of a session title fit in a menu item.
 const TITLE_MAX: usize = 48;
 
-/// Насколько срочно: определяет вид значка.
+/// How urgent: decides the look of the icon.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Level {
     /// A turn failed or the agent of a session is gone: something broke and waits for
@@ -22,16 +22,16 @@ pub enum Level {
     Alarm,
     /// Someone waits for you: for an answer or a permission, or an agent hangs.
     Attention,
-    /// Сессии работают, человек не нужен.
+    /// Sessions are working; no human is needed.
     Busy,
-    /// Не работает ничего, остались законченные сессии, результат которых ещё не убран.
+    /// Nothing is working; finished sessions remain whose result has not been removed yet.
     Done,
-    /// Ни работающих, ни законченных: открытых сессий нет или они простаивают.
+    /// Neither working nor finished ones: there are no open sessions, or they are idle.
     #[default]
     Calm,
 }
 
-/// Что делает пункт меню.
+/// What a menu item does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     /// Answer “yes” to a waiting agent: Enter in its pane. `question` is the question the
@@ -39,18 +39,18 @@ pub enum Action {
     /// after the menu was rebuilt for another question, or for the same one asked anew,
     /// still answers only the one it showed.
     Approve { key: String, question: String },
-    /// Перевести фокус zellij в панель сессии.
+    /// Move the zellij focus to the session's pane.
     Focus(String),
-    /// Убрать сессию из списка: результат посмотрен.
+    /// Remove the session from the list: the result has been seen.
     Remove(String),
-    /// Открыть графическую оболочку.
+    /// Open the graphical shell.
     Open,
-    /// Убрать значок.
+    /// Remove the icon.
     Quit,
 }
 
 impl Action {
-    /// Идентификатор пункта меню: вид действия и ключ сессии.
+    /// The menu item id: the kind of action and the session key.
     pub fn id(&self) -> String {
         match self {
             Action::Approve { key, question } => format!("approve:{question}:{key}"),
@@ -61,7 +61,7 @@ impl Action {
         }
     }
 
-    /// Действие по идентификатору пункта меню; `None` для чужих идентификаторов.
+    /// The action for a menu item id; `None` for ids that are not ours.
     pub fn parse(id: &str) -> Option<Action> {
         match id.split_once(':') {
             Some(("approve", rest)) => {
@@ -79,7 +79,7 @@ impl Action {
         }
     }
 
-    /// Ключ сессии, над которой выполняется действие.
+    /// The key of the session the action is for.
     pub fn key(&self) -> Option<&str> {
         match self {
             Action::Approve { key, .. } | Action::Focus(key) | Action::Remove(key) => Some(key),
@@ -88,43 +88,43 @@ impl Action {
     }
 }
 
-/// Сессия в меню: подменю со сведениями и кнопками.
+/// A session in the menu: a submenu with information and buttons.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// Ключ сессии (`Row::key`).
+    /// The session key (`Row::key`).
     pub key: String,
-    /// Файл сессии: действие перечитывает его перед тем, как что-то делать.
+    /// The session file: an action rereads it before doing anything.
     pub path: PathBuf,
-    /// Заголовок подменю: отметка статуса, задача, агент и название.
+    /// The submenu title: status mark, task, agent and title.
     pub text: String,
-    /// Неактивные строки со сведениями: статус с уточнением, место.
+    /// Inactive information lines: the status with its detail, the place.
     pub info: Vec<String>,
-    /// Кнопки: подпись и действие.
+    /// Buttons: label and action.
     pub actions: Vec<(String, Action)>,
 }
 
-/// Группа сессий в меню.
+/// A group of sessions in the menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
-    /// Заголовок группы с числом сессий в ней.
+    /// The group title with the number of sessions in it.
     pub title: String,
-    /// Первые сессии группы.
+    /// The first sessions of the group.
     pub entries: Vec<Entry>,
-    /// Сколько сессий группы не поместилось.
+    /// How many sessions of the group did not fit.
     pub more: usize,
 }
 
-/// Всё, что показывает значок.
+/// Everything the icon shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tray {
-    /// Цвет значка.
+    /// The icon colour.
     pub level: Level,
-    /// Число на значке: сколько сессий в группе, которая задала цвет, — ждут, работают,
-    /// готовы или простаивают; 0 — открытых сессий нет, значок без числа.
+    /// The number on the icon: how many sessions are in the group that set the colour
+    /// (waiting, working, done or idle); 0 means no open sessions, and the icon has no number.
     pub count: usize,
-    /// Сводка: первая строка меню и подсказка значка.
+    /// The summary: the first menu line and the icon tooltip.
     pub summary: String,
-    /// Группы сессий.
+    /// Groups of sessions.
     pub sections: Vec<Section>,
 }
 
@@ -187,7 +187,7 @@ impl Tray {
         }
     }
 
-    /// Сессия меню по ключу.
+    /// A menu session by its key.
     pub fn entry(&self, key: &str) -> Option<&Entry> {
         self.sections
             .iter()
@@ -196,7 +196,7 @@ impl Tray {
     }
 }
 
-/// Группа из строк с видами `views`; `None`, если таких строк нет.
+/// A group of the rows with views `views`; `None` if there are no such rows.
 fn section(title: &str, rows: &[Row], views: &[View], now: i64) -> Option<Section> {
     let members: Vec<&Row> = rows.iter().filter(|row| views.contains(&row.view)).collect();
     if members.is_empty() {
@@ -213,7 +213,7 @@ fn section(title: &str, rows: &[Row], views: &[View], now: i64) -> Option<Sectio
     })
 }
 
-/// Пункт меню одной сессии: в подменю — статус, место и работающие агенты.
+/// The menu item of one session: its submenu has the status, the place and the working agents.
 fn entry(row: &Row, now: i64) -> Entry {
     let s = &row.session;
     let mark = row.view.label().chars().next().unwrap_or(' ');
@@ -278,7 +278,7 @@ mod tests {
     const NOW: i64 = 1_800_000_000;
 
     fn row(sid: &str, status: Status, place: &str, title: &str) -> Row {
-        // Ожидания тестов написаны по-русски.
+        // The test expectations are written in Russian.
         disp::i18n::set(disp::i18n::Lang::Ru);
         let session = Session {
             agent: "claude".to_string(),
@@ -371,13 +371,13 @@ mod tests {
         let waiting = &tray.sections[0].entries[0];
         assert_eq!(waiting.text, "! site-31 · claude — Починить импорт");
         assert_eq!(waiting.info, ["! ЖДЁТ", "zellij:dev#4"]);
-        // Ждущую сессию не убрать: она ещё идёт.
+        // A waiting session cannot be removed: it is still going.
         assert_eq!(labels(waiting), ["Ответить «да»", "Перейти к панели"]);
-        // Закрытую — некуда переходить, но можно убрать.
+        // A closed one: there is nowhere to go to, but it can be removed.
         let lost = &tray.sections[0].entries[1];
         assert_eq!(lost.info, ["x ПРЕРВАНА", "закрыта"]);
         assert_eq!(labels(lost), ["Убрать из списка"]);
-        // Работающая не в zellij: кнопок нет, только сведения.
+        // A working one outside zellij: no buttons, only information.
         assert!(tray.sections[1].entries[0].actions.is_empty());
         assert_eq!(labels(&tray.sections[2].entries[0]), ["Перейти к панели", "Убрать из списка"]);
     }
@@ -391,18 +391,18 @@ mod tests {
             row("d4", Status::Working, "zellij:dev#2", ""),
         ];
         let tray = Tray::from_rows(&rows, NOW);
-        // Пока что-то работает, на значке — сколько работает, а не сколько готово.
+        // While something is working, the icon shows how many are working, not how many are done.
         assert_eq!((tray.level, tray.count), (Level::Busy, 1));
         let titles: Vec<&str> = tray.sections.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, ["Работают: 1", "Простой: 1", "Готово: 2"]);
-        // Сводка в порядке меню и таблицы; простой — перед готовыми.
+        // The summary follows the order of the menu and the table; idle comes before done.
         assert_eq!(
             tray.summary,
             "ждут тебя: 0 · работают: 1 · молчат: 0 · простой: 1 · готово: 2"
         );
-        // Простаивающую можно убрать: она не работает.
+        // An idle one can be removed: it is not working.
         assert_eq!(labels(&tray.sections[1].entries[0]), ["Перейти к панели", "Убрать из списка"]);
-        // Без названия — только задача и агент.
+        // Without a title: only the task and the agent.
         assert_eq!(tray.sections[2].entries[0].text, "✓ site-31 · claude");
 
         let done = Tray::from_rows(&rows[..3], NOW);

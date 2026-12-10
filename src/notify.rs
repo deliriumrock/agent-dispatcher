@@ -1,7 +1,7 @@
-//! Уведомления: своя команда, рабочий стол и Telegram.
+//! Notifications: a custom command, the desktop and Telegram.
 //!
-//! Каждое уведомление уходит отдельным процессом, которого хук не ждёт: агент не должен
-//! стоять, пока отвечает сеть.
+//! Each notification goes out in a separate process that the hook does not wait for: the
+//! agent must not stand still while the network answers.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -10,16 +10,16 @@ use std::thread;
 use crate::config::Settings;
 use crate::detect::which;
 
-/// Уведомление о событии сессии.
+/// A notification about an event of a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
-    /// Строка статуса: задача, агент, длительность, место. Без текста промптов.
+    /// The status line: task, agent, duration, place. No prompt text.
     pub text: String,
-    /// Название сессии; уходит только локальным получателям.
+    /// The title of the session; it goes to local recipients only.
     pub title: String,
 }
 
-/// Рассылает уведомление всем настроенным получателям.
+/// Sends the notification to all the recipients that are set up.
 pub fn send(note: &Note, settings: &Settings) {
     if note.text.is_empty() {
         return;
@@ -30,8 +30,8 @@ pub fn send(note: &Note, settings: &Settings) {
     if settings.get("DISP_DESKTOP") != Some("0") {
         desktop(&note.text, &note.title);
     }
-    // В Telegram уходит только строка статуса. Токен передаётся через stdin,
-    // чтобы его не было видно в списке процессов.
+    // Only the status line goes to Telegram. The token is passed through stdin,
+    // so that it does not show in the list of processes.
     if let (Some(token), Some(chat)) = (settings.get("DISP_TG_TOKEN"), settings.get("DISP_TG_CHAT"))
         && which("curl").is_some()
     {
@@ -48,24 +48,24 @@ pub fn send(note: &Note, settings: &Settings) {
     }
 }
 
-/// Программа, которой показываются уведомления на рабочем столе: `notify-send` на Linux,
-/// `osascript` на macOS.
+/// The program that shows notifications on the desktop: `notify-send` on Linux,
+/// `osascript` on macOS.
 pub const DESKTOP_TOOL: &str = if cfg!(target_os = "macos") {
     "osascript"
 } else {
     "notify-send"
 };
 
-/// Показывает уведомление на рабочем столе: `text` — заголовок, `title` — текст под ним.
-/// Возвращает, нашлась ли программа для показа.
+/// Shows a notification on the desktop: `text` is the heading, `title` the text under it.
+/// Returns whether a program to show it was found.
 pub fn desktop(text: &str, title: &str) -> bool {
     if which(DESKTOP_TOOL).is_none() {
         return false;
     }
     let mut command = Command::new(DESKTOP_TOOL);
     if cfg!(target_os = "macos") {
-        // Строки уходят сценарию аргументами, а не внутрь его исходника: кавычки
-        // в названии сессии не ломают сценарий.
+        // The strings go to the script as arguments, not into its source: quotes
+        // in the title of the session do not break the script.
         command
             .args(["-e", "on run argv"])
             .args([
@@ -81,11 +81,13 @@ pub fn desktop(text: &str, title: &str) -> bool {
     true
 }
 
-/// Запускает процесс и не ждёт его. Ошибка запуска не мешает обработке события.
+/// Starts a process and does not wait for it. A failure to start it does not get in the way
+/// of handling the event.
 ///
-/// Завершившийся процесс забирает фоновый поток. Хук живёт миллисекунды, и его детей
-/// подбирает система, но панель и значок в трее работают часами: без этого каждое
-/// уведомление и каждая подпись панели оставались бы у них зомби до самого выхода.
+/// A background thread reaps the process once it has finished. The hook lives for
+/// milliseconds, and the system picks up its children, but the panel and the tray icon run
+/// for hours: without this, every notification and every pane label would leave them a
+/// zombie until they exit.
 pub fn spawn(command: &mut Command, stdin: Option<&[u8]>) {
     command.stdout(Stdio::null()).stderr(Stdio::null());
     command.stdin(if stdin.is_some() {
@@ -99,7 +101,7 @@ pub fn spawn(command: &mut Command, stdin: Option<&[u8]>) {
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let _ = pipe.write_all(bytes);
     }
-    // Если поток не создать, процесс просто останется незабранным, как раньше.
+    // If the thread cannot be created, the process just stays unreaped, as before.
     let _ = thread::Builder::new()
         .name("disp-reap".to_string())
         .spawn(move || child.wait());
@@ -111,7 +113,7 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
 
-    /// Дети этого процесса с именем `name`: номер и состояние из `/proc/<pid>/stat`.
+    /// The children of this process named `name`: the pid and the state from `/proc/<pid>/stat`.
     fn children_named(name: &str) -> Vec<(u32, char)> {
         let Ok(tasks) = fs::read_dir("/proc/self/task") else {
             return Vec::new();
@@ -135,7 +137,8 @@ mod tests {
 
     #[test]
     fn finished_processes_are_reaped() {
-        // Копия `true` под своим именем: её детей не спутать с детьми других тестов.
+        // A copy of `true` under a name of its own: its children cannot be mistaken for
+        // those of other tests.
         let dir = std::env::temp_dir().join(format!("disp-reap-{}", std::process::id()));
         assert!(fs::create_dir_all(&dir).is_ok());
         let program = dir.join("disp-reap-probe");

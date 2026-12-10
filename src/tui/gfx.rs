@@ -1,9 +1,9 @@
-//! Картинки в панели терминала по протоколу Kitty graphics.
+//! Images in the terminal panel over the Kitty graphics protocol.
 //!
-//! Работает в терминалах, которые знают протокол (Ghostty, kitty), и сквозь zellij
-//! начиная с 0.45: он сам следит за картинками панели и обрезает их по её границам.
-//! Каждая лента — отдельная небольшая картинка с прозрачным фоном; номер картинки
-//! равен номеру строки на экране, поэтому новая лента просто заменяет прежнюю.
+//! Works in terminals that know the protocol (Ghostty, kitty), and through zellij from 0.45
+//! on: zellij itself keeps track of the images of the pane and clips them at its borders.
+//! Each timeline is a separate small image with a transparent background; the image id
+//! equals the number of the row on the screen, so a new timeline simply replaces the old one.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -17,25 +17,25 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use super::app::LaneBox;
 use crate::timeline::Phase;
 
-/// Сколько ждать ответа терминала на вопрос о поддержке протокола.
+/// How long to wait for the terminal's answer to the question about protocol support.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
-/// Наибольший размер одного куска данных в командe протокола.
+/// The largest size of one data chunk in a protocol command.
 const CHUNK: usize = 4096;
-/// Номер, которым помечен вопрос о поддержке; по нему узнаётся ответ.
+/// The id that marks the support question; the answer is recognised by it.
 const PROBE_ID: u32 = 31;
 
-/// Размер знакоместа в пикселях.
+/// The size of a character cell in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CellSize {
-    /// Ширина.
+    /// Width.
     pub width: u16,
-    /// Высота.
+    /// Height.
     pub height: u16,
 }
 
 impl CellSize {
-    /// Размер знакоместа по размеру окна терминала. `None`, если терминал не сообщает
-    /// размер в пикселях.
+    /// The cell size from the size of the terminal window. `None` if the terminal does not
+    /// report the size in pixels.
     pub fn detect() -> Option<CellSize> {
         let size = terminal::window_size().ok()?;
         if size.columns == 0 || size.rows == 0 {
@@ -49,11 +49,11 @@ impl CellSize {
     }
 }
 
-/// Спрашивает терминал, знает ли он протокол. Терминал должен быть в «сыром» режиме,
-/// а чтение клавиш ещё не начато: ответ читается прямо со стандартного ввода.
+/// Asks the terminal whether it knows the protocol. The terminal must be in raw mode, and
+/// reading keys must not have started yet: the answer is read straight from standard input.
 ///
-/// Вслед за вопросом уходит запрос атрибутов устройства, на который отвечает любой
-/// терминал: по его ответу понятно, что ждать больше нечего.
+/// The question is followed by a device attributes request, which every terminal answers:
+/// its answer shows that there is nothing more to wait for.
 pub fn probe() -> bool {
     let mut out = io::stdout();
     let query = format!("\x1b_Gi={PROBE_ID},s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
@@ -91,7 +91,7 @@ pub fn probe() -> bool {
     contains(&reply, accepted.as_bytes())
 }
 
-/// Пришёл ли ответ на запрос атрибутов устройства: `ESC [ ? … c`.
+/// Whether the answer to the device attributes request has come: `ESC [ ? … c`.
 fn has_device_attributes(reply: &[u8]) -> bool {
     reply
         .windows(3)
@@ -105,19 +105,19 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-/// Картинка: пиксели RGBA по строкам.
+/// An image: RGBA pixels, row by row.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Image {
-    /// Ширина в пикселях.
+    /// Width in pixels.
     pub width: usize,
-    /// Высота в пикселях.
+    /// Height in pixels.
     pub height: usize,
-    /// Пиксели: по четыре байта (красный, зелёный, синий, непрозрачность).
+    /// Pixels: four bytes each (red, green, blue, opacity).
     pub rgba: Vec<u8>,
 }
 
 impl Image {
-    /// Полностью прозрачная картинка.
+    /// A fully transparent image.
     fn transparent(width: usize, height: usize) -> Self {
         Image {
             width,
@@ -126,7 +126,7 @@ impl Image {
         }
     }
 
-    /// Закрашивает прямоугольник; всё, что выходит за края картинки, отбрасывается.
+    /// Fills a rectangle; everything past the edges of the image is dropped.
     fn fill(&mut self, x: (usize, usize), y: (usize, usize), colour: [u8; 4]) {
         for row in y.0..y.1.min(self.height) {
             for column in x.0..x.1.min(self.width) {
@@ -136,7 +136,7 @@ impl Image {
         }
     }
 
-    /// Пиксель в точке; за краями картинки — прозрачный.
+    /// The pixel at a point; past the edges of the image it is transparent.
     #[cfg(test)]
     fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
         let at = (y * self.width + x) * 4;
@@ -147,7 +147,7 @@ impl Image {
     }
 }
 
-/// Цвет состояния на ленте.
+/// The colour of a state on the timeline.
 fn colour(phase: Phase) -> [u8; 4] {
     match phase {
         Phase::Idle => [140, 140, 150, 200],
@@ -159,9 +159,9 @@ fn colour(phase: Phase) -> [u8; 4] {
     }
 }
 
-/// Верхняя и нижняя границы полосы состояния в знакоместе высотой `height`.
-/// Чем важнее состояние, тем полоса выше: то, что требует человека, — самая высокая,
-/// работа — средняя, готовый результат — узкая, простой — тонкая линия.
+/// The top and bottom bounds of the state band in a character cell of height `height`.
+/// The more important the state, the taller the band: what needs a person is the tallest,
+/// work is medium, a finished result is narrow, idle is a thin line.
 fn band(phase: Phase, height: usize) -> (usize, usize) {
     let inset = match phase {
         Phase::Waiting | Phase::Error => height * 3 / 20,
@@ -172,7 +172,8 @@ fn band(phase: Phase, height: usize) -> (usize, usize) {
     (inset, height.saturating_sub(inset).max(inset + 1))
 }
 
-/// Рисует ленту: тонкая ось во всю ширину, деления шкалы и отрезки состояний поверх.
+/// Draws a timeline: a thin axis across the whole width, with the scale ticks and the state
+/// segments on top.
 pub fn rasterize(lane: &LaneBox, cell: CellSize) -> Image {
     let width = usize::from(lane.cells) * usize::from(cell.width);
     let height = usize::from(cell.height);
@@ -193,7 +194,7 @@ pub fn rasterize(lane: &LaneBox, cell: CellSize) -> Image {
             );
         }
     }
-    // Важное рисуется последним и перекрывает остальное.
+    // The important states are drawn last and cover the rest.
     let mut segments = lane.segments.clone();
     segments.sort_by_key(|segment| segment.phase);
     for segment in segments {
@@ -203,7 +204,7 @@ pub fn rasterize(lane: &LaneBox, cell: CellSize) -> Image {
             continue;
         }
         let from = from.max(0) as usize;
-        // Короткое ожидание не должно пропасть: у отрезка есть наименьшая ширина.
+        // A short wait must not vanish: a segment has a minimum width.
         let least = match segment.phase {
             Phase::Waiting | Phase::Error => 2,
             _ => 1,
@@ -218,7 +219,7 @@ pub fn rasterize(lane: &LaneBox, cell: CellSize) -> Image {
     image
 }
 
-/// Кодирует данные в base64 со стандартным алфавитом и дополнением.
+/// Encodes data in base64 with the standard alphabet and padding.
 fn base64(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -241,8 +242,9 @@ fn base64(data: &[u8]) -> String {
     out
 }
 
-/// Команда терминалу: передать картинку под номером `id` и показать её там, где стоит
-/// курсор. Курсор не сдвигается, ответ терминалу запрещён: он пришёл бы как нажатия клавиш.
+/// A command to the terminal: transmit the image with id `id` and show it where the cursor
+/// is. The cursor does not move, and the terminal must not answer: the answer would come as
+/// key presses.
 fn transmit(image: &Image, id: usize) -> String {
     let payload = base64(&compress_to_vec_zlib(&image.rgba, 6));
     let keys = format!(
@@ -266,33 +268,34 @@ fn transmit(image: &Image, id: usize) -> String {
     out
 }
 
-/// Команда терминалу: убрать картинку под номером `id` и забыть её данные.
+/// A command to the terminal: remove the image with id `id` and forget its data.
 fn delete(id: usize) -> String {
     format!("\x1b_Ga=d,q=2,d=I,i={id}\x1b\\")
 }
 
-/// То, что сейчас показано на месте одной ленты.
+/// What is shown now in the place of one timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Shown {
-    /// Колонка левого края.
+    /// The column of the left edge.
     x: u16,
-    /// Строка.
+    /// The row.
     y: u16,
-    /// Отпечаток картинки.
+    /// The fingerprint of the image.
     print: u64,
 }
 
-/// Ленты на экране: помнит, что уже показано, и отправляет терминалу только изменения.
+/// The timelines on the screen: remembers what is already shown and sends the terminal only
+/// the changes.
 #[derive(Debug)]
 pub struct Gfx {
-    /// Размер знакоместа в пикселях.
+    /// The cell size in pixels.
     pub cell: CellSize,
-    /// Что показано в каждой строке; номер картинки на единицу больше номера элемента.
+    /// What is shown in each row; the image id is one more than the index of the element.
     shown: Vec<Option<Shown>>,
 }
 
 impl Gfx {
-    /// Графика для терминала с известным размером знакоместа.
+    /// Graphics for a terminal with a known cell size.
     pub fn new(cell: CellSize) -> Self {
         Gfx {
             cell,
@@ -300,8 +303,9 @@ impl Gfx {
         }
     }
 
-    /// Команды терминалу, которые приводят экран к лентам `lanes`: новые и изменившиеся
-    /// картинки передаются, лишние убираются. Пустая строка — менять нечего.
+    /// The commands to the terminal that bring the screen to the timelines `lanes`: new and
+    /// changed images are transmitted, extra ones are removed. An empty string: nothing to
+    /// change.
     pub fn sync(&mut self, lanes: &[LaneBox]) -> String {
         let mut out = String::new();
         if self.shown.len() < lanes.len() {
@@ -331,7 +335,7 @@ impl Gfx {
         wrap_cursor(out)
     }
 
-    /// Команды, убирающие с экрана все ленты.
+    /// The commands that remove all timelines from the screen.
     pub fn clear(&mut self) -> String {
         let out: String = (0..self.shown.len())
             .filter(|slot| self.shown[*slot].is_some())
@@ -341,8 +345,8 @@ impl Gfx {
         out
     }
 
-    /// Экран очищен или изменил размер: терминал мог потерять картинки, а знакоместо —
-    /// стать другим. Убирает всё показанное; следующая сверка отправит ленты заново.
+    /// The screen was cleared or resized: the terminal may have lost the images, and the cell
+    /// may have changed size. Removes everything shown; the next sync sends the timelines again.
     pub fn reset(&mut self) -> String {
         if let Some(cell) = CellSize::detect() {
             self.cell = cell;
@@ -351,9 +355,9 @@ impl Gfx {
     }
 }
 
-/// Окружает команды сохранением и возвратом курсора: панель не должна заметить,
-/// что он куда-то ходил. Всё вместе идёт одним синхронным обновлением экрана,
-/// чтобы замена картинки не мигала.
+/// Wraps the commands in saving and restoring the cursor: the panel must not notice that it
+/// went anywhere. Everything goes as one synchronized screen update, so that replacing an
+/// image does not flicker.
 fn wrap_cursor(commands: String) -> String {
     if commands.is_empty() {
         commands
@@ -405,7 +409,7 @@ mod tests {
 
     #[test]
     fn lane_is_drawn_to_scale() {
-        // Окно 100 секунд на 100 пикселей: секунда — пиксель.
+        // A window of 100 seconds on 100 pixels: a second is a pixel.
         let image = rasterize(
             &lane(&[(10, 40, Phase::Working), (40, 42, Phase::Waiting)]),
             CELL,
@@ -420,7 +424,7 @@ mod tests {
             [150, 150, 160, 70],
             "ось после отрезка"
         );
-        // Ожидание выше работы, выше и ниже полосы — прозрачно.
+        // Waiting is taller than work; above and below the band it is transparent.
         assert_eq!(image.pixel(40, 3), colour(Phase::Waiting));
         assert_eq!(image.pixel(20, 3), [0; 4]);
         assert_eq!(image.pixel(20, 6), colour(Phase::Working));
@@ -430,12 +434,13 @@ mod tests {
 
     #[test]
     fn short_and_outside_segments() {
-        // Мгновенное ожидание всё равно видно: два пикселя.
+        // An instant wait is still visible: two pixels.
         let image = rasterize(&lane(&[(60, 60, Phase::Waiting)]), CELL);
         assert_eq!(image.pixel(60, 10), colour(Phase::Waiting));
         assert_eq!(image.pixel(61, 10), colour(Phase::Waiting));
         assert_eq!(image.pixel(62, 10), [150, 150, 160, 70]);
-        // Отрезок, начавшийся до окна, обрезан слева; отрезок вне окна не рисуется.
+        // A segment that started before the window is cut on the left; a segment outside the
+        // window is not drawn.
         let image = rasterize(
             &lane(&[(-500, 5, Phase::Done), (200, 300, Phase::Error)]),
             CELL,
@@ -466,7 +471,7 @@ mod tests {
         let sent = gfx.sync(&[grown.clone(), second]);
         assert!(sent.contains("\x1b[4;5H") && sent.contains("i=2,") && !sent.contains("i=1,"));
 
-        // Строк стало меньше: лишняя картинка убирается.
+        // There are fewer rows now: the extra image is removed.
         assert_eq!(
             gfx.sync(&[grown]),
             "\x1b[?2026h\x1b7\x1b_Ga=d,q=2,d=I,i=2\x1b\\\x1b8\x1b[?2026l"
@@ -477,7 +482,7 @@ mod tests {
 
     #[test]
     fn large_payload_is_split_into_chunks() {
-        // Шум не сжимается: данных больше одного куска.
+        // Noise does not compress: there is more data than one chunk.
         let mut noise = Image::transparent(64, 64);
         let mut state = 1u32;
         for byte in &mut noise.rgba {

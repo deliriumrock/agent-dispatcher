@@ -1,4 +1,4 @@
-//! Пути к состоянию, настройки из окружения и файла `env`, текущее время.
+//! Paths to the state, settings from the environment and the `env` file, the current time.
 
 use std::collections::HashMap;
 use std::env;
@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Ключи, которые читаются из файла настроек. Остальные строки файла игнорируются:
-/// файл не исполняется и не может задать произвольную переменную.
+/// The keys read from the settings file. The other lines of the file are ignored: the file
+/// is not executed and cannot set an arbitrary variable.
 const CONF_KEYS: [&str; 17] = [
     "DISP_TG_TOKEN",
     "DISP_TG_CHAT",
@@ -28,15 +28,15 @@ const CONF_KEYS: [&str; 17] = [
     "DISP_LANG",
 ];
 
-/// Непустое значение переменной окружения. Пустая строка считается отсутствием,
-/// как `${VAR:-}` в shell.
+/// The non-empty value of an environment variable. An empty string counts as absent, as
+/// `${VAR:-}` does in shell.
 pub fn env_nonempty(key: &str) -> Option<String> {
     env::var_os(key)
         .map(|value| value.to_string_lossy().into_owned())
         .filter(|value| !value.is_empty())
 }
 
-/// Текущее время в unix-секундах. `DISP_NOW` подменяет его в тестах.
+/// The current time in unix seconds. `DISP_NOW` replaces it in tests.
 pub fn now() -> i64 {
     env_nonempty("DISP_NOW")
         .and_then(|value| value.parse().ok())
@@ -48,19 +48,19 @@ pub fn now() -> i64 {
         })
 }
 
-/// Где лежат файлы диспетчера.
+/// Where the dispatcher's files are.
 #[derive(Clone, Debug)]
 pub struct Paths {
-    /// Каталог состояния: `$DISP_STATE_DIR` или `~/.local/state/disp`.
+    /// The state directory: `$DISP_STATE_DIR` or `~/.local/state/disp`.
     pub state_dir: PathBuf,
-    /// Каталог с файлами сессий, по одному JSON-файлу на сессию.
+    /// The directory of session files, one JSON file per session.
     pub sessions: PathBuf,
-    /// Файл настроек: `$DISP_CONFIG` или `~/.config/disp/env`.
+    /// The settings file: `$DISP_CONFIG` or `~/.config/disp/env`.
     pub conf_file: PathBuf,
 }
 
 impl Paths {
-    /// Определяет пути по переменным окружения, как это делала bash-версия.
+    /// Finds the paths from the environment variables, as the bash version did.
     pub fn from_env() -> Self {
         let home = PathBuf::from(env_nonempty("HOME").unwrap_or_default());
         let state_dir = env_nonempty("DISP_STATE_DIR")
@@ -87,52 +87,52 @@ impl Paths {
         }
     }
 
-    /// Журнал смен статуса.
+    /// The journal of status changes.
     pub fn events(&self) -> PathBuf {
         self.state_dir.join("events.jsonl")
     }
 
-    /// Журнал ошибок хука.
+    /// The error log of the hook.
     pub fn hook_log(&self) -> PathBuf {
         self.state_dir.join("hook.log")
     }
 
-    /// Файл блокировки, общий с bash-версией.
+    /// The lock file, shared with the bash version.
     pub fn lock(&self) -> PathBuf {
         self.state_dir.join("lock")
     }
 
-    /// Замок запущенного значка в трее.
+    /// The lock of the running tray icon.
     pub fn tray_lock(&self) -> PathBuf {
         self.state_dir.join("tray.lock")
     }
 
-    /// Журнал ошибок значка в трее, запущенного через `disp`.
+    /// The error log of the tray icon started through `disp`.
     pub fn tray_log(&self) -> PathBuf {
         self.state_dir.join("tray.log")
     }
 
-    /// Сырые события хуков; пишутся только при `DISP_DEBUG=1`.
+    /// Raw hook events; written only with `DISP_DEBUG=1`.
     pub fn payloads(&self) -> PathBuf {
         self.state_dir.join("payloads.tsv")
     }
 }
 
-/// Настройки: переменные окружения, а для неустановленных — значения из файла.
-/// В файле, как у оболочки, при повторе ключа действует последняя строка, а пустое
-/// значение — то же, что ключа нет.
+/// Settings: environment variables, and for those not set, values from the file.
+/// In the file, as in a shell, the last line of a repeated key wins, and an empty value is
+/// the same as no key.
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     values: HashMap<&'static str, String>,
 }
 
 impl Settings {
-    /// Читает настройки. Окружение важнее файла; в файле учитываются только известные ключи.
+    /// Reads the settings. The environment wins over the file; only known keys count in the file.
     pub fn load(conf_file: &Path) -> Self {
         let mut values = fs::read(conf_file)
             .map(|bytes| file_values(&String::from_utf8_lossy(&bytes)))
             .unwrap_or_default();
-        // Окружение важнее файла.
+        // The environment wins over the file.
         for key in CONF_KEYS {
             if let Some(value) = env_nonempty(key) {
                 values.insert(key, value);
@@ -141,12 +141,12 @@ impl Settings {
         Settings { values }
     }
 
-    /// Значение настройки, если оно задано и не пусто.
+    /// The value of a setting, if it is set and not empty.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(String::as_str)
     }
 
-    /// Целочисленная настройка; при отсутствии или нечисловом значении — `default`.
+    /// An integer setting; `default` when it is missing or not a number.
     pub fn int(&self, key: &str, default: i64) -> i64 {
         self.get(key)
             .and_then(|value| value.trim().parse().ok())
@@ -154,7 +154,7 @@ impl Settings {
     }
 }
 
-/// Разбирает строку `КЛЮЧ=значение`. Комментарии и пустые строки дают `None`.
+/// Parses a `KEY=value` line. Comments and empty lines give `None`.
 fn parse_line(line: &str) -> Option<(String, String)> {
     let (name, value) = line.split_once('=').unwrap_or((line, ""));
     let name = name.trim();
@@ -167,14 +167,14 @@ fn parse_line(line: &str) -> Option<(String, String)> {
     Some((name.to_string(), value.to_string()))
 }
 
-/// Снимает по одной кавычке `quote` с каждого края, если они там есть.
+/// Strips one `quote` from each end, if it is there.
 fn strip_pair(text: &str, quote: char) -> &str {
     let text = text.strip_prefix(quote).unwrap_or(text);
     text.strip_suffix(quote).unwrap_or(text)
 }
 
-/// Известные ключи из текста файла настроек. Как у оболочки: при повторе ключа
-/// действует последняя строка, пустое значение — то же, что ключа нет.
+/// The known keys from the text of the settings file. As in a shell: the last line of a
+/// repeated key wins, and an empty value is the same as no key.
 fn file_values(text: &str) -> HashMap<&'static str, String> {
     let mut values = HashMap::new();
     for line in text.lines() {
@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(values.get("DISP_LANG").map(String::as_str), Some("en"));
         assert_eq!(values.get("DISP_STALE_MIN").map(String::as_str), Some("5"));
         assert_eq!(values.len(), 2);
-        // Последнее присваивание пустое — ключа нет, как у оболочки.
+        // The last assignment is empty: there is no key, as in a shell.
         assert!(!file_values("DISP_LANG=uk\nDISP_LANG=\n").contains_key("DISP_LANG"));
     }
 }

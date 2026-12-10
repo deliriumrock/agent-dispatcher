@@ -1,8 +1,8 @@
-//! Живая панель `disp watch`: список сессий с выбором строки и клавишами.
+//! The live panel of `disp watch`: the list of sessions with a selected row and keys.
 //!
-//! Панель только читает файлы сессий и пишет в них то же, что команды `disp ok`
-//! и `disp name`. Сессии перечитываются, когда меняется каталог с их файлами,
-//! и раз в секунду — чтобы шли возрасты.
+//! The panel only reads session files and writes to them the same as the commands `disp ok`
+//! and `disp name`. Sessions are read again when the directory of their files changes,
+//! and once a second, so that the ages keep counting.
 
 mod app;
 mod gfx;
@@ -35,20 +35,20 @@ use crate::text::warn;
 use crate::timeline::History;
 use crate::{t, tr};
 
-/// Как часто панель проверяет клавиши и файлы сессий.
+/// How often the panel checks keys and session files.
 const POLL: Duration = Duration::from_millis(200);
-/// Сколько ждать, пока панель сама выйдет по сигналу или после пропажи терминала,
-/// прежде чем завершить процесс.
+/// How long to wait for the panel to exit by itself on a signal or after the terminal is gone,
+/// before ending the process.
 const EXIT_GRACE: Duration = Duration::from_secs(1);
-/// Как часто проверять, что терминал ещё есть.
+/// How often to check that the terminal is still there.
 const TERMINAL_CHECK: Duration = Duration::from_secs(2);
-/// Сколько последних записей журнала показывает панель.
+/// How many of the last journal entries the panel shows.
 const JOURNAL_LINES: usize = 500;
-/// Сколько последних записей журнала идёт в ленты времени.
+/// How many of the last journal entries go into the timelines.
 const HISTORY_LINES: usize = 20_000;
 
-/// `disp watch [--plain] [сек]`: живая панель. Без терминала или с `--plain` —
-/// простая таблица, которая перерисовывается раз в `сек` секунд.
+/// `disp watch [--plain] [sec]`: the live panel. Without a terminal or with `--plain`, a plain
+/// table that is redrawn every `sec` seconds.
 pub fn watch(args: &[String]) -> u8 {
     let plain = args.iter().any(|arg| arg == "--plain");
     if plain || !io::stdout().is_terminal() || !io::stdin().is_terminal() {
@@ -68,18 +68,18 @@ pub fn watch(args: &[String]) -> u8 {
     }
 }
 
-/// Занимает терминал, крутит цикл панели и возвращает терминал в прежний вид.
+/// Takes over the terminal, runs the panel loop and returns the terminal to its former state.
 fn run() -> Result<()> {
-    // SIGTERM и SIGHUP: выходим через общий путь, чтобы терминал был восстановлен.
-    // Но если терминал пропал, главный поток может застрять в чтении клавиш: crossterm
-    // на конце потока и на EIO читает по кругу и к проверке флага не возвращается,
-    // занимая ядро целиком. Поэтому через секунду процесс завершается сам.
+    // SIGTERM and SIGHUP: exit through the common path, so that the terminal is restored.
+    // But if the terminal is gone, the main thread may get stuck reading keys: at the end of
+    // the stream and on EIO crossterm reads in a loop and never gets back to checking the flag,
+    // taking a whole core. So after a second the process ends by itself.
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let _ = ctrlc::set_handler(move || stop_then_exit(&flag));
     watch_terminal(Arc::clone(&stop));
 
-    // О поддержке картинок терминал нужно спросить до того, как начнётся чтение клавиш.
+    // The terminal must be asked about image support before reading keys starts.
     enable_raw_mode()?;
     let mut gfx = graphics(&Settings::load(&Paths::from_env().conf_file));
     let mut terminal = match ratatui::try_init() {
@@ -97,17 +97,17 @@ fn run() -> Result<()> {
     outcome
 }
 
-/// Просит цикл панели остановиться, а если он не успел за `EXIT_GRACE`, завершает процесс.
-/// Выход из `run` завершает процесс раньше, и до `process::exit` дело не доходит.
+/// Asks the panel loop to stop, and ends the process if the loop has not managed it within
+/// `EXIT_GRACE`. Leaving `run` ends the process sooner, and `process::exit` is never reached.
 fn stop_then_exit(stop: &AtomicBool) {
     stop.store(true, Ordering::Relaxed);
     thread::sleep(EXIT_GRACE);
     process::exit(1);
 }
 
-/// Сторож терминала: когда терминал закрыли, а сигнал до панели не дошёл (она не в
-/// переднем плане своего терминала), панель всё равно завершается. У пропавшего
-/// терминала `isatty` ложно: ядро отвечает на запросы к нему ошибкой EIO.
+/// Terminal watchdog: when the terminal was closed but the signal did not reach the panel (it
+/// is not in the foreground of its terminal), the panel ends anyway. For a terminal that is
+/// gone `isatty` is false: the kernel answers requests to it with an EIO error.
 fn watch_terminal(stop: Arc<AtomicBool>) {
     let spawned = thread::Builder::new()
         .name("disp-tty".to_string())
@@ -128,9 +128,9 @@ fn watch_terminal(stop: Arc<AtomicBool>) {
     }
 }
 
-/// Решает, рисовать ли ленты картинками. `DISP_GFX=0` выключает картинки, `DISP_GFX=1`
-/// включает без вопроса к терминалу; иначе терминал спрашивают, знает ли он протокол.
-/// Без размера знакоместа в пикселях картинки невозможны в любом случае.
+/// Decides whether to draw the timelines as images. `DISP_GFX=0` turns images off, `DISP_GFX=1`
+/// turns them on without asking the terminal; otherwise the terminal is asked whether it knows
+/// the protocol. Without the cell size in pixels images are impossible in any case.
 fn graphics(settings: &Settings) -> Option<Gfx> {
     let wanted = match settings.get("DISP_GFX") {
         Some("0") => false,
@@ -143,7 +143,7 @@ fn graphics(settings: &Settings) -> Option<Gfx> {
     CellSize::detect().map(Gfx::new)
 }
 
-/// Пишет команды прямо в терминал, мимо отрисовки панели.
+/// Writes commands straight to the terminal, past the panel's drawing.
 fn send(commands: &str) -> io::Result<()> {
     if commands.is_empty() {
         return Ok(());
@@ -153,22 +153,23 @@ fn send(commands: &str) -> io::Result<()> {
     out.flush()
 }
 
-/// Цикл панели: перечитать сессии, если они изменились, нарисовать, обработать клавишу.
+/// The panel loop: read the sessions again if they changed, draw, handle a key.
 fn event_loop(
     terminal: &mut DefaultTerminal,
     stop: &AtomicBool,
     gfx: &mut Option<Gfx>,
 ) -> Result<()> {
     let paths = Paths::from_env();
-    // Записи прежних версий: задача могла быть названа по временному каталогу агента.
+    // Records of earlier versions: the task may have been named after a temporary directory
+    // of the agent.
     board::repair_roots(&Board::load());
     let mut app = App::default();
     let mut seen: Option<(Signature, i64)> = None;
     let mut history_seen: Option<Option<(SystemTime, u64)>> = None;
     let mut reload = true;
     let mut redraw = true;
-    // Агенты в контейнерах: фоновый поток записывает перемены у них в файлы сессий,
-    // и панель видит их, как события хуков, не дожидаясь `docker exec`.
+    // Agents in containers: a background thread writes their changes to the session files,
+    // and the panel sees them like hook events, without waiting for `docker exec`.
     observe::watch(Store::new(paths.clone()));
     while !stop.load(Ordering::Relaxed) {
         let stamp = (store::dir_signature(&paths.sessions), config::now());
@@ -178,7 +179,7 @@ fn event_loop(
             seen = Some(stamp);
             reload = false;
             redraw = true;
-            // Журнал для лент перечитывается, только когда он изменился.
+            // The journal for the timelines is read again only when it has changed.
             let journal = store::file_stamp(&paths.events());
             if app.timeline && history_seen != Some(journal) {
                 app.history = History::from_events(&board::journal(&paths, HISTORY_LINES));
@@ -212,7 +213,7 @@ fn event_loop(
                 }
             }
             Event::Resize(..) => {
-                // При смене размера панель очищает экран, а с ним пропадают и картинки.
+                // On a resize the panel clears the screen, and the images go with it.
                 if let Some(gfx) = gfx.as_mut() {
                     send(&gfx.reset())?;
                 }
@@ -224,7 +225,7 @@ fn event_loop(
     Ok(())
 }
 
-/// Выполняет действие над выбранной строкой и сообщает результат в нижней строке.
+/// Runs an action on the selected row and reports the result in the bottom line.
 fn execute(command: Command, app: &mut App, paths: &Paths) {
     match command {
         Command::Quit | Command::Reload => {}
@@ -262,7 +263,7 @@ fn execute(command: Command, app: &mut App, paths: &Paths) {
                     let summary = row.summary();
                     app.notify(tr!("removed: {summary}", "убрано: {summary}", "прибрано: {summary}"), false);
                 }
-                // Пока мы смотрели на экран, сессия снова заработала: спрашиваем.
+                // While we were looking at the screen, the session started working again: ask.
                 Ok(Accepted::StillActive) => app.mode = Mode::Confirm,
                 Err(err) => app.notify(not_saved(&err), true),
             }
@@ -306,8 +307,8 @@ fn execute(command: Command, app: &mut App, paths: &Paths) {
     }
 }
 
-/// Выбранная строка, заново прочитанная с диска под блокировкой хранилища. Блокировка
-/// держится, пока жив второй элемент результата.
+/// The selected row, read again from disk under the store lock. The lock is held while the
+/// second element of the result is alive.
 fn fresh(app: &mut App) -> Option<(Board, Option<File>, Row)> {
     let path = app.selected_row()?.path.clone();
     let board = Board::load();
@@ -327,7 +328,7 @@ fn fresh(app: &mut App) -> Option<(Board, Option<File>, Row)> {
     }
 }
 
-/// «Не записано: …» на языке интерфейса.
+/// "Not saved: …" in the interface language.
 fn not_saved(err: &dyn std::fmt::Display) -> String {
     tr!("not saved: {err}", "не записано: {err}", "не записано: {err}")
 }

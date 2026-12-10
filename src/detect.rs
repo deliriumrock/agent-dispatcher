@@ -1,5 +1,5 @@
-//! Что диспетчер узнаёт об окружении сессии сам: где она идёт, над какой задачей
-//! и как агент её назвал.
+//! What the dispatcher learns about the environment of a session by itself: where it runs,
+//! what task it is on and what the agent called it.
 
 use std::env;
 use std::fs::{self, File};
@@ -15,20 +15,23 @@ use serde_json::{Map, Value};
 use crate::config::{Settings, env_nonempty};
 use crate::panes;
 
-/// Сколько байт с конца транскрипта просматривать сначала и, если названия там нет, потом.
+/// How many bytes from the end of the transcript to look through first and, if the title is
+/// not there, afterwards.
 const TRANSCRIPT_WINDOWS: [u64; 2] = [256 * 1024, 4 * 1024 * 1024];
-/// Записи с названием короткие; длинные строки транскрипта не разбираем.
+/// Title records are short; long lines of the transcript are not parsed.
 const TITLE_LINE_MAX: usize = 8192;
-/// Сколько ждать ответа zellij.
+/// How long to wait for zellij to answer.
 const ZELLIJ_TIMEOUT: Duration = Duration::from_secs(2);
-/// Сколько байт с конца списка сессий Codex просматривать в поисках названия.
+/// How many bytes from the end of the list of Codex sessions to look through in search of
+/// the title.
 const CODEX_INDEX_WINDOW: u64 = 1024 * 1024;
-/// Сколько байт с начала транскрипта просматривать в поисках каталога запуска.
+/// How many bytes from the start of the transcript to look through in search of the launch
+/// directory.
 const TRANSCRIPT_HEAD: u64 = 256 * 1024;
-/// Сколько байт с конца транскрипта просматривать в поисках записи о продолжении разговора:
-/// она последняя, за ней ничего не пишется.
+/// How many bytes from the end of the transcript to look through in search of the record that
+/// the conversation was continued: it is the last one, nothing is written after it.
 const TRANSCRIPT_TAIL: u64 = 16 * 1024;
-/// Служебные каталоги внутри проекта: сами проектом не считаются.
+/// Service directories inside a project: they do not count as a project themselves.
 const SERVICE_DIRS: [&str; 18] = [
     "src",
     "lib",
@@ -49,7 +52,8 @@ const SERVICE_DIRS: [&str; 18] = [
     "node_modules",
     "vendor",
 ];
-/// Манифесты, по которым каталог признаётся корнем проекта, когда он не репозиторий.
+/// The manifests by which a directory is taken as the root of a project when it is not a
+/// repository.
 const PROJECT_MARKERS: [&str; 11] = [
     "Cargo.toml",
     "package.json",
@@ -64,12 +68,12 @@ const PROJECT_MARKERS: [&str; 11] = [
     "Gemfile",
 ];
 
-/// Где идёт сессия: `zellij:сессия#панель`, `tmux:панель`, `vscode`, имя терминала.
+/// Where the session runs: `zellij:session#pane`, `tmux:pane`, `vscode`, the terminal name.
 pub fn place() -> String {
     place_from(&|key: &str| env_nonempty(key))
 }
 
-/// Место по переменным окружения, которые отдаёт `var`.
+/// The place by the environment variables that `var` returns.
 pub(crate) fn place_from(var: &dyn Fn(&str) -> Option<String>) -> String {
     if var("ZELLIJ").is_some() || var("ZELLIJ_SESSION_NAME").is_some() {
         let session = var("ZELLIJ_SESSION_NAME").unwrap_or_else(|| "?".to_string());
@@ -144,13 +148,13 @@ fn app_place_from(agent: &str, var: &dyn Fn(&str) -> Option<String>) -> Option<&
     }
 }
 
-/// Каталог, в котором агент был запущен. `cwd` — текущий каталог из события: агент
-/// уходит из каталога запуска в подкаталоги и во временные каталоги, поэтому задача
-/// определяется не по нему.
+/// The directory the agent was started in. `cwd` is the current directory from the event:
+/// the agent leaves the launch directory for subdirectories and temporary directories, so the
+/// task is not taken from it.
 ///
-/// Claude Code передаёт хуку каталог проекта в `CLAUDE_PROJECT_DIR`; если переменной нет,
-/// он берётся из первой записи транскрипта. У остальных агентов это каталог первого
-/// события сессии.
+/// Claude Code passes the project directory to the hook in `CLAUDE_PROJECT_DIR`; without the
+/// variable, it is taken from the first record of the transcript. For the other agents, it
+/// is the directory of the first event of the session.
 pub fn launch_dir(agent: &str, transcript: &str, cwd: &str) -> String {
     if agent == "claude" {
         if let Some(dir) = env_nonempty("CLAUDE_PROJECT_DIR") {
@@ -165,10 +169,10 @@ pub fn launch_dir(agent: &str, transcript: &str, cwd: &str) -> String {
     cwd.to_string()
 }
 
-/// Каталог запуска сессии Claude Code по её id: из транскрипта, который Claude Code
-/// хранит как `projects/<проект>/<id>.jsonl` в своём каталоге (`$CLAUDE_CONFIG_DIR`
-/// или `~/.claude`). Нужен для записей, сделанных до того, как каталог запуска
-/// стал запоминаться в сессии.
+/// The launch directory of a Claude Code session by its id: from the transcript, which
+/// Claude Code keeps as `projects/<project>/<id>.jsonl` in its directory
+/// (`$CLAUDE_CONFIG_DIR` or `~/.claude`). Needed for records made before the session began
+/// to remember its launch directory.
 pub fn claude_launch_dir(sid: &str) -> Option<String> {
     if sid.is_empty() {
         return None;
@@ -184,7 +188,7 @@ pub fn claude_launch_dir(sid: &str) -> Option<String> {
         .and_then(|transcript| transcript_first_cwd(&transcript))
 }
 
-/// Каталог из первой записи транскрипта Claude Code, в которой он указан.
+/// The directory from the first record of a Claude Code transcript that names one.
 fn transcript_first_cwd(path: &Path) -> Option<String> {
     let mut head = Vec::new();
     File::open(path)
@@ -205,22 +209,24 @@ fn transcript_first_cwd(path: &Path) -> Option<String> {
         })
 }
 
-/// Какой процесс Codex исполняет хук.
+/// Which Codex process runs the hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodexHost {
-    /// Сам агент, или неизвестно какой: место — по окружению хука.
+    /// The agent itself, or it is not known which: the place comes from the environment of
+    /// the hook.
     Agent,
-    /// Общий фоновый процесс `codex app-server`. Codex 0.169 исполняет хуки в нём, а он
-    /// один на все сессии и запущен когда-то из какой-то одной панели. Переменные
-    /// окружения хука — его, и по ним нельзя судить, где идёт сессия: все сессии Codex
-    /// оказались бы в той первой панели. Место ищется по процессу интерфейса (`codex_place`).
+    /// The shared background process `codex app-server`. Codex 0.169 runs hooks in it, and
+    /// there is one for all sessions, started once from some single pane. The environment
+    /// variables of the hook are its own, and they cannot tell where the session runs: all
+    /// Codex sessions would end up in that first pane. The place is looked up by the
+    /// interface process (`codex_place`).
     Daemon,
-    /// Сервер расширения Codex в VS Code (и в его ветвях): у такой сессии нет окна
-    /// терминала, она идёт в редакторе.
+    /// The server of the Codex extension in VS Code (and in its forks): such a session has no
+    /// terminal window, it runs in the editor.
     Editor,
 }
 
-/// Какой процесс Codex исполняет этот хук: смотрит предков в `/proc`.
+/// Which Codex process runs this hook: looks at the ancestors in `/proc`.
 pub fn codex_host() -> CodexHost {
     codex_host_in(Path::new("/proc"), std::process::id())
 }
@@ -232,7 +238,7 @@ fn codex_host_in(proc: &Path, pid: u32) -> CodexHost {
     let Some(args) = server else {
         return CodexHost::Agent;
     };
-    // Программа — тот из первых двух аргументов, что `codex` (см. `is_codex`).
+    // The program is the one of the first two arguments that is `codex` (see `is_codex`).
     let program = args.iter().take(2).find(|arg| base_name(arg) == "codex");
     if program.is_some_and(|program| in_editor_extension(program)) {
         CodexHost::Editor
@@ -241,22 +247,23 @@ fn codex_host_in(proc: &Path, pid: u32) -> CodexHost {
     }
 }
 
-/// Запущен ли хук запасным процессом Claude Code (`claude bg-spare --bg-spare <сокет>`).
+/// Whether the hook was started by a spare process of Claude Code
+/// (`claude bg-spare --bg-spare <socket>`).
 ///
-/// Такие процессы Claude Code держит наготове для фоновых сессий. Запасной процесс
-/// сообщает о начале своей сессии сразу при запуске, а работу может так и не получить:
-/// тогда он завершается молча, и в списке осталась бы пустая сессия.
+/// Claude Code keeps such processes ready for background sessions. A spare process reports
+/// the start of its session right at launch, and it may never get any work: then it exits
+/// silently, and an empty session would be left in the list.
 pub fn under_claude_spare() -> bool {
     ancestor_in(Path::new("/proc"), std::process::id(), is_claude_spare).is_some()
 }
 
-/// Запасной процесс Claude Code: у него в командной строке есть `--bg-spare`.
+/// A spare process of Claude Code: its command line has `--bg-spare`.
 fn is_claude_spare(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--bg-spare")
 }
 
-/// Аргументы ближайшего предка процесса `pid`, для которого `wanted` верно. Хук
-/// запускается через оболочку, поэтому смотрим несколько предков.
+/// The arguments of the nearest ancestor of the process `pid` for which `wanted` is true. The
+/// hook is started through a shell, so several ancestors are looked at.
 fn ancestor_in(proc: &Path, pid: u32, wanted: impl Fn(&[String]) -> bool) -> Option<Vec<String>> {
     let mut pid = pid;
     for _ in 0..6 {
@@ -270,13 +277,14 @@ fn ancestor_in(proc: &Path, pid: u32, wanted: impl Fn(&[String]) -> bool) -> Opt
     None
 }
 
-/// Сессия, в которой продолжен разговор из транскрипта Claude Code `transcript`.
+/// The session in which the conversation from the Claude Code transcript `transcript` was
+/// continued.
 ///
-/// Когда сессию отправляют в фон, Claude Code продолжает разговор в новой сессии, а в
-/// транскрипт прежней дописывает последней записью
-/// `{"type":"continued-in","continuedInSessionId":"<новая>"}`. Ни Stop, ни SessionEnd
-/// прежняя сессия при этом не присылает. Если после этой записи разговор в прежней
-/// сессии шёл дальше (есть запись `user` или `assistant`), он в ней и продолжается.
+/// When a session is sent to the background, Claude Code continues the conversation in a new
+/// session, and appends to the transcript of the old one, as its last record,
+/// `{"type":"continued-in","continuedInSessionId":"<new>"}`. The old session sends neither
+/// Stop nor SessionEnd then. If the conversation went on in the old session after this
+/// record (there is a `user` or `assistant` record), it continues there.
 pub fn claude_continued_in(transcript: &Path) -> Option<String> {
     let (lines, _) = crate::observe::tail_lines(transcript, TRANSCRIPT_TAIL);
     for line in lines.iter().rev() {
@@ -298,8 +306,9 @@ pub fn claude_continued_in(transcript: &Path) -> Option<String> {
     None
 }
 
-/// Программа из расширения Codex для редактора: `~/.vscode/extensions/openai.chatgpt-…`.
-/// Так же лежит она у `~/.vscode-server` и у ветвей VS Code (`~/.cursor/extensions/…`).
+/// A program from the Codex extension for the editor: `~/.vscode/extensions/openai.chatgpt-…`.
+/// It lies the same way under `~/.vscode-server` and in the forks of VS Code
+/// (`~/.cursor/extensions/…`).
 fn in_editor_extension(program: &str) -> bool {
     let parts: Vec<&std::ffi::OsStr> = Path::new(program)
         .components()
@@ -313,10 +322,11 @@ fn in_editor_extension(program: &str) -> bool {
     })
 }
 
-/// Где идёт сессия Codex с рабочим каталогом `cwd`, если хук запущен его фоновым
-/// процессом: место берётся из окружения процесса интерфейса Codex с тем же текущим
-/// каталогом. Если такие процессы есть в разных местах, выбирается `prefer`, когда оно
-/// среди них, а иначе место не определено: гадать нельзя, по месту нажимается Enter.
+/// Where a Codex session with the working directory `cwd` runs, if the hook was started by
+/// its background process: the place is taken from the environment of a Codex interface
+/// process with the same current directory. If such processes are in different places,
+/// `prefer` is chosen when it is among them, and otherwise the place is unknown: there must
+/// be no guessing, as Enter is pressed by the place.
 pub fn codex_place(cwd: &str, prefer: Option<&str>) -> Option<String> {
     codex_place_in(Path::new("/proc"), cwd, prefer)
 }
@@ -368,15 +378,16 @@ fn codex_place_in(proc: &Path, cwd: &str, prefer: Option<&str>) -> Option<String
     }
 }
 
-/// Родитель процесса по `/proc/<pid>/stat`.
+/// The parent of a process by `/proc/<pid>/stat`.
 fn parent_pid(proc: &Path, pid: u32) -> Option<u32> {
     let stat = fs::read_to_string(proc.join(pid.to_string()).join("stat")).ok()?;
-    // Имя процесса в скобках может содержать пробелы: поля считаем после последней «)».
+    // The name of the process in parentheses may contain spaces: the fields are counted
+    // after the last ")".
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Аргументы командной строки процесса.
+/// The command line arguments of a process.
 pub(crate) fn cmdline(proc: &Path, pid: u32) -> Vec<String> {
     fs::read(proc.join(pid.to_string()).join("cmdline"))
         .map(|bytes| {
@@ -389,13 +400,14 @@ pub(crate) fn cmdline(proc: &Path, pid: u32) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Процесс Codex: сама программа или её обёртка на node (`node …/bin/codex`).
+/// A Codex process: the program itself or its node wrapper (`node …/bin/codex`).
 pub(crate) fn is_codex(args: &[String]) -> bool {
     args.iter().take(2).any(|arg| base_name(arg) == "codex")
 }
 
-/// Имя задачи и ветка для рабочего каталога: имя каталога git-репозитория (или worktree),
-/// а вне репозитория — имя самого каталога.
+/// The name of the task and the branch for a working directory: the name of the directory of
+/// the git repository (or worktree), and outside a repository the name of the directory
+/// itself.
 pub fn project(cwd: &str) -> (String, String) {
     match git_toplevel(Path::new(cwd)) {
         Some(top) => (base_name(&top.to_string_lossy()), git_branch(&top)),
@@ -403,7 +415,7 @@ pub fn project(cwd: &str) -> (String, String) {
     }
 }
 
-/// Последний компонент пути, как у утилиты `basename`.
+/// The last component of a path, as with the `basename` utility.
 pub fn base_name(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -416,8 +428,9 @@ pub fn base_name(path: &str) -> String {
     trimmed.rsplit('/').next().unwrap_or(trimmed).to_string()
 }
 
-/// Ближайший каталог вверх по дереву, в котором есть `.git`. Как и git, поиск не поднимается
-/// в каталоги из `GIT_CEILING_DIRECTORIES`; сам исходный каталог проверяется всегда.
+/// The nearest directory up the tree that has `.git`. As with git, the search does not go up
+/// into the directories of `GIT_CEILING_DIRECTORIES`; the starting directory itself is
+/// always checked.
 fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
     let ceilings: Vec<PathBuf> = env::var_os("GIT_CEILING_DIRECTORIES")
         .map(|list| env::split_paths(&list).collect())
@@ -429,18 +442,19 @@ fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Настоящий ли это `.git`: каталог с `HEAD` или файл-указатель (worktree, подмодуль).
-/// Пустой каталог `.git`, оставшийся от чего-то, git пропускает и ищет выше — так же
-/// и здесь.
+/// Whether this is a real `.git`: a directory with `HEAD` or a pointer file (worktree,
+/// submodule). Git skips an empty `.git` directory left over from something and looks
+/// further up, and so does this.
 fn is_repository(dot_git: &Path) -> bool {
     dot_git.is_file() || dot_git.join("HEAD").is_file()
 }
 
-/// Файл, который агент записал или изменил инструментом из события. `None`, если
-/// событие не о записи файла.
+/// The file the agent wrote or changed with the tool of the event. `None` if the event is
+/// not about writing a file.
 ///
-/// Claude Code и Gemini CLI передают путь в данных инструмента, Codex — в тексте правки
-/// `apply_patch`. Команды оболочки не разбираются: по ним не понять, читали файл или писали.
+/// Claude Code and Gemini CLI pass the path in the data of the tool, Codex in the text of the
+/// `apply_patch` edit. Shell commands are not parsed: they do not tell whether a file was read
+/// or written.
 pub fn written_path(payload: &Map<String, Value>, cwd: &str) -> Option<PathBuf> {
     let tool = payload.get("tool_name")?.as_str()?;
     let input = payload.get("tool_input")?;
@@ -459,7 +473,7 @@ pub fn written_path(payload: &Map<String, Value>, cwd: &str) -> Option<PathBuf> 
     })
 }
 
-/// Первый файл, который добавляет или меняет правка в формате `apply_patch`.
+/// The first file that an edit in the `apply_patch` format adds or changes.
 fn patched_file(command: &Value) -> Option<String> {
     let patch = match command {
         Value::String(text) => text.clone(),
@@ -477,17 +491,17 @@ fn patched_file(command: &Value) -> Option<String> {
     })
 }
 
-/// Каталог проекта, к которому относится `path`, для агента, запущенного в `root`.
-/// `is_dir` — сам `path` является каталогом (например, текущим каталогом агента);
-/// `known` — проект, уже определённый для этой сессии. `None` — менять нечего.
+/// The project directory that `path` belongs to, for an agent started in `root`. `is_dir`:
+/// `path` itself is a directory (the current directory of the agent, for example); `known`:
+/// the project already found for this session. `None`: there is nothing to change.
 ///
-/// Если агент запущен внутри git-репозитория, проект — этот репозиторий, и подкаталоги
-/// отдельными проектами не считаются. Иначе на пути от `root` к `path` ищется каталог
-/// с признаком проекта: сначала репозиторий (`.git`), затем манифест (`Cargo.toml`,
-/// `package.json` и т. п.); из нескольких берётся ближайший к `root`. Если признаков нет,
-/// проектом считается ближайший к `path` каталог, не считая служебных вроде `src` и `tests`.
-/// Пути вне `root` (временные каталоги, настройки в домашнем каталоге) и файлы прямо
-/// в `root` проекта не дают.
+/// If the agent was started inside a git repository, the project is that repository, and
+/// its subdirectories do not count as separate projects. Otherwise a directory with a mark
+/// of a project is looked for on the way from `root` to `path`: first a repository (`.git`),
+/// then a manifest (`Cargo.toml`, `package.json` and so on); of several, the one nearest to
+/// `root` is taken. If there are no marks, the project is the directory nearest to `path`,
+/// not counting service ones such as `src` and `tests`. Paths outside `root` (temporary
+/// directories, settings in the home directory) and files right in `root` give no project.
 pub fn project_dir(root: &str, path: &Path, is_dir: bool, known: Option<&str>) -> Option<String> {
     if git_toplevel(Path::new(root)).is_some() {
         return None;
@@ -495,7 +509,8 @@ pub fn project_dir(root: &str, path: &Path, is_dir: bool, known: Option<&str>) -
     subproject(Path::new(root), path, is_dir, known.map(Path::new))
 }
 
-/// Подкаталог `root`, который выглядит проектом, на пути к `path`; см. [`project_dir`].
+/// The subdirectory of `root` that looks like a project, on the way to `path`; see
+/// [`project_dir`].
 fn subproject(root: &Path, path: &Path, is_dir: bool, known: Option<&Path>) -> Option<String> {
     let inside = path.strip_prefix(root).ok()?;
     if inside
@@ -504,7 +519,7 @@ fn subproject(root: &Path, path: &Path, is_dir: bool, known: Option<&Path>) -> O
     {
         return None;
     }
-    // Каталоги от первого подкаталога `root` до каталога, где лежит `path`.
+    // The directories from the first subdirectory of `root` to the directory where `path` is.
     let depth = inside.components().count() - usize::from(!is_dir);
     let mut dirs = Vec::with_capacity(depth);
     let mut dir = root.to_path_buf();
@@ -520,8 +535,8 @@ fn subproject(root: &Path, path: &Path, is_dir: bool, known: Option<&Path>) -> O
     if let Some(project) = marked {
         return Some(project.to_string_lossy().into_owned());
     }
-    // Признаков проекта нет: это догадка, и уже известный проект она не перебивает,
-    // пока агент пишет внутри него или в каталог над ним.
+    // There are no marks of a project: this is a guess, and it does not override a project
+    // already known while the agent writes inside it or into a directory above it.
     if known.is_some_and(|known| path.starts_with(known)) {
         return None;
     }
@@ -536,13 +551,13 @@ fn subproject(root: &Path, path: &Path, is_dir: bool, known: Option<&Path>) -> O
     Some(guess.to_string_lossy().into_owned())
 }
 
-/// Текущая ветка репозитория; пусто, если HEAD не на ветке.
+/// The current branch of the repository; empty if HEAD is not on a branch.
 fn git_branch(top: &Path) -> String {
     let dot_git = top.join(".git");
     let git_dir = if dot_git.is_dir() {
         dot_git
     } else {
-        // Worktree и подмодуль: `.git` — файл со строкой `gitdir: <путь>`.
+        // A worktree and a submodule: `.git` is a file with the line `gitdir: <path>`.
         let Ok(pointer) = fs::read_to_string(&dot_git) else {
             return String::new();
         };
@@ -565,12 +580,12 @@ fn git_branch(top: &Path) -> String {
         .to_string()
 }
 
-/// Краткое название сессии `sid`, которое агент придумал сам.
+/// The short title of the session `sid` that the agent made up itself.
 ///
-/// Claude Code пишет его в транскрипт (записи `ai-title`, после `/rename` — `custom-title`).
-/// Codex ведёт список своих сессий с названиями. Если там названия нет, как и у остальных
-/// агентов, берётся заголовок панели zellij: Codex ставит туда «тема | проект».
-/// Опрос zellij стоит десятки миллисекунд, поэтому делается только при `full`.
+/// Claude Code writes it to the transcript (`ai-title` records, `custom-title` after
+/// `/rename`). Codex keeps a list of its sessions with titles. If there is no title there, as
+/// for the other agents, the title of the zellij pane is taken: Codex puts "topic | project"
+/// there. Asking zellij costs tens of milliseconds, so it is done only with `full`.
 pub fn agent_title(
     agent: &str,
     sid: &str,
@@ -599,8 +614,8 @@ pub fn agent_title(
     clean_pane_title(&raw, agent, dir)
 }
 
-/// Список сессий Codex: `$DISP_CODEX_INDEX`, иначе `session_index.jsonl` в каталоге
-/// Codex (`$CODEX_HOME` или `~/.codex`).
+/// The list of Codex sessions: `$DISP_CODEX_INDEX`, otherwise `session_index.jsonl` in the
+/// Codex directory (`$CODEX_HOME` or `~/.codex`).
 fn codex_index() -> Option<PathBuf> {
     if let Some(path) = env_nonempty("DISP_CODEX_INDEX") {
         return Some(PathBuf::from(path));
@@ -611,8 +626,8 @@ fn codex_index() -> Option<PathBuf> {
     Some(home.join("session_index.jsonl"))
 }
 
-/// Название сессии `sid` из списка сессий Codex: поле `thread_name` последней записи
-/// с этим `id`.
+/// The title of the session `sid` from the list of Codex sessions: the `thread_name` field
+/// of the last record with this `id`.
 fn codex_title(index: &Path, sid: &str) -> Option<String> {
     if sid.is_empty() {
         return None;
@@ -633,8 +648,8 @@ fn codex_title(index: &Path, sid: &str) -> Option<String> {
         .filter(|title| !title.is_empty())
 }
 
-/// Название из транскрипта Claude Code: последнее заданное через `/rename`,
-/// а если такого нет — последнее придуманное самим агентом.
+/// The title from a Claude Code transcript: the last one set with `/rename`,
+/// or, if there is none, the last one the agent itself made up.
 fn transcript_title(path: &Path) -> Option<String> {
     for window in TRANSCRIPT_WINDOWS {
         let tail = read_tail(path, window)?;
@@ -648,7 +663,7 @@ fn transcript_title(path: &Path) -> Option<String> {
     None
 }
 
-/// Последние `window` байт файла.
+/// The last `window` bytes of the file.
 fn read_tail(path: &Path, window: u64) -> Option<Vec<u8>> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -659,7 +674,7 @@ fn read_tail(path: &Path, window: u64) -> Option<Vec<u8>> {
     Some(tail)
 }
 
-/// Ищет записи с названием среди строк транскрипта.
+/// Looks for title records among the lines of the transcript.
 fn scan_titles(data: &[u8]) -> Option<String> {
     let (mut custom, mut ai) = (None, None);
     for line in data.split(|byte| *byte == b'\n') {
@@ -685,8 +700,8 @@ fn scan_titles(data: &[u8]) -> Option<String> {
     custom.or(ai).filter(|title| !title.is_empty())
 }
 
-/// Заголовок панели zellij с номером `pane` в сессии `zellij` из вывода
-/// `zellij action list-panes`.
+/// The title of the zellij pane with the number `pane` in the session `zellij`, from the
+/// output of `zellij action list-panes`.
 fn pane_title(zellij: &str, pane: &str) -> Option<String> {
     let listing = run_with_timeout(Command::new("zellij").args([
         "--session",
@@ -706,8 +721,8 @@ fn pane_title(zellij: &str, pane: &str) -> Option<String> {
     })
 }
 
-/// Запускает команду и возвращает её stdout; `None`, если она не запустилась,
-/// завершилась ошибкой или не уложилась в отведённое время.
+/// Runs the command and returns its stdout; `None` if it did not start,
+/// failed or did not finish in the time allowed.
 ///
 /// The output is read while the command runs: an answer longer than the pipe holds
 /// (64 KiB on Linux) would otherwise keep the command from exiting until the timeout.
@@ -829,9 +844,10 @@ fn read_rest(pipe: &mut ChildStdout, output: &mut Vec<u8>) -> bool {
     drain(pipe, output, Duration::ZERO, Instant::now() + REST_WAIT) != Pipe::OutOfTime
 }
 
-/// Приводит заголовок панели к названию задачи: убирает спиннер в начале и « | проект»
-/// в конце. Заголовок оболочки (`user@host:путь`), имя агента, имя каталога и подпись,
-/// которую на панель поставил сам диспетчер, названием задачи не считаются.
+/// Turns the title of a pane into the name of a task: removes the spinner at the start and
+/// " | project" at the end. The title of a shell (`user@host:path`), the name of the agent,
+/// the name of the directory and the label the dispatcher itself put on the pane do not count
+/// as the name of a task.
 pub fn clean_pane_title(raw: &str, agent: &str, dir: &str) -> Option<String> {
     if panes::is_label(raw.trim()) {
         return None;
@@ -854,7 +870,7 @@ pub fn clean_pane_title(raw: &str, agent: &str, dir: &str) -> Option<String> {
     Some(title.to_string())
 }
 
-/// Похоже ли на заголовок, который ставит оболочка: `user@host:путь` без пробелов.
+/// Whether it looks like the title a shell sets: `user@host:path` without spaces.
 fn looks_like_shell_prompt(title: &str) -> bool {
     if title.contains(char::is_whitespace) {
         return false;
@@ -867,7 +883,7 @@ fn looks_like_shell_prompt(title: &str) -> bool {
     })
 }
 
-/// Полный путь к программе из `PATH`, если она там есть.
+/// The full path to a program from `PATH`, if it is there.
 pub fn which(program: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)
@@ -931,7 +947,7 @@ mod tests {
 
     #[test]
     fn empty_git_directory_is_not_a_repository() {
-        // В репозитории `site` подкаталог `app` с пустым `.git`: git его пропускает.
+        // In the repository `site`, the subdirectory `app` has an empty `.git`: git skips it.
         let root = std::env::temp_dir().join(format!("disp-empty-git-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         assert!(fs::create_dir_all(root.join("site/.git")).is_ok());
@@ -1082,7 +1098,7 @@ mod tests {
         );
         assert_eq!(clean_pane_title("Codex", "codex", "site-31"), None);
         assert_eq!(clean_pane_title("site-31", "codex", "site-31"), None);
-        // Подпись диспетчера — не название от агента.
+        // A label of the dispatcher is not a title from the agent.
         assert_eq!(
             clean_pane_title("#3 Починить импорт цен", "gemini", "site-31"),
             None
@@ -1100,7 +1116,7 @@ mod tests {
             written_path(&write, "/work/tools"),
             Some(PathBuf::from("/work/tools/disp/src/main.rs"))
         );
-        // Codex: путь внутри текста правки, возможно относительный.
+        // Codex: the path is inside the text of the edit, possibly relative.
         let patch = event(serde_json::json!({
             "tool_name": "apply_patch",
             "tool_input": {"command": "*** Begin Patch\n*** Add File: newproj/src/a.txt\n+hi\n*** End Patch"}
@@ -1114,7 +1130,7 @@ mod tests {
             "*** Begin Patch\n*** Update File: /abs/b.rs\n"
         ]);
         assert_eq!(patched_file(&update).as_deref(), Some("/abs/b.rs"));
-        // Чтение и команды оболочки проект не выдают.
+        // Reads and shell commands do not give away a project.
         let read = event(serde_json::json!({
             "tool_name": "Read", "tool_input": {"file_path": "/work/other/README.md"}
         }));
@@ -1139,7 +1155,8 @@ mod tests {
         let path = |dir: &Path| Some(dir.to_string_lossy().into_owned());
         let find = |file: &Path, known: Option<&Path>| subproject(&root, file, false, known);
 
-        // Манифест: проект — ближайший к каталогу запуска каталог с ним, а не вложенный пакет.
+        // A manifest: the project is the directory with one nearest to the launch directory,
+        // not a nested package.
         assert_eq!(
             find(&disp.join("crates/core/src/lib.rs"), None),
             path(&disp)
@@ -1148,10 +1165,11 @@ mod tests {
             subproject(&root, &disp.join("src"), true, None),
             path(&disp)
         );
-        // Репозиторий важнее манифеста в каталоге над ним.
+        // A repository outweighs a manifest in the directory above it.
         assert_eq!(find(&web.join("src/app.ts"), None), path(&web));
 
-        // Признаков нет: ближайший к файлу каталог, служебные вроде `src` не в счёт.
+        // No marks: the directory nearest to the file; service ones such as `src` do not
+        // count.
         let gfx = root.join("tools/term-gfx");
         assert_eq!(find(&gfx.join("gfx.py"), None), path(&gfx));
         assert_eq!(
@@ -1159,17 +1177,19 @@ mod tests {
             path(&root.join("newproj"))
         );
         assert_eq!(subproject(&root, &gfx, true, None), path(&gfx));
-        // Такая догадка не перебивает известный проект, пока агент пишет в нём или над ним.
+        // Such a guess does not override a known project while the agent writes in it or
+        // above it.
         let newproj = root.join("newproj");
         assert_eq!(
             find(&newproj.join("src/app/models/user.py"), Some(&newproj)),
             None
         );
         assert_eq!(find(&root.join("tools/notes.md"), Some(&gfx)), None);
-        // А признак проекта перебивает: агент перешёл в настоящий проект.
+        // A mark of a project does override it: the agent moved to a real project.
         assert_eq!(find(&disp.join("src/main.rs"), Some(&gfx)), path(&disp));
 
-        // Файл прямо в каталоге запуска, сам каталог запуска и пути вне его — не проект.
+        // A file right in the launch directory, the launch directory itself and the paths
+        // outside it are not a project.
         assert_eq!(find(&root.join("README.md"), None), None);
         assert_eq!(subproject(&root, &root, true, None), None);
         assert_eq!(find(Path::new("/tmp/scratch/x.rs"), None), None);
@@ -1190,10 +1210,11 @@ mod tests {
         );
         proc.add(200, 100, &["sh", "-c", "disp hook codex"], "/w", &[]);
         proc.add(300, 200, &["disp", "hook", "codex"], "/w", &[]);
-        // Хук Claude Code: родитель — сам агент.
+        // A Claude Code hook: the parent is the agent itself.
         proc.add(400, 1, &["claude"], "/w", &[]);
         proc.add(500, 400, &["disp", "hook", "claude"], "/w", &[]);
-        // Сервер расширения VS Code: у него своя копия Codex в каталоге расширения.
+        // The server of the VS Code extension: it has its own copy of Codex in the directory
+        // of the extension.
         let editor = "/home/u/.vscode/extensions/openai.chatgpt-26.1111.21308-linux-x64/bin/linux-x86_64/codex";
         proc.add(600, 1, &[editor, "app-server"], "/home/u", &[]);
         proc.add(700, 600, &["sh", "-c", "disp hook codex"], "/w", &[]);
@@ -1225,7 +1246,7 @@ mod tests {
         let proc = FakeProc::new("place");
         let tui = "/home/u/node_modules/@openai/codex-linux-x64/vendor/bin/codex";
         let dev3 = ["ZELLIJ=0", "ZELLIJ_SESSION_NAME=dev", "ZELLIJ_PANE_ID=3"];
-        // Фоновый процесс с окружением первой панели не в счёт.
+        // The background process with the environment of the first pane does not count.
         proc.add(10, 1, &[tui, "app-server"], "/w/site", &dev3);
         proc.add(
             20,
@@ -1259,7 +1280,8 @@ mod tests {
         );
         assert_eq!(codex_place_in(&proc.root, "/w/none", None), None);
 
-        // Два интерфейса Codex в одном каталоге: гадать нельзя, кроме уже известного места.
+        // Two Codex interfaces in one directory: no guessing, except for the place already
+        // known.
         proc.add(50, 1, &[tui], "/w/other", &["TERM_PROGRAM=vscode"]);
         assert_eq!(codex_place_in(&proc.root, "/w/other", None), None);
         assert_eq!(
@@ -1310,7 +1332,8 @@ mod tests {
             claude_continued_in(&transcript).as_deref(),
             Some("f2331f64")
         );
-        // Служебные записи после передачи ей не мешают, а новый ход в прежней сессии — да.
+        // Service records after the hand-over do not get in its way, but a new turn in the
+        // old session does.
         let cost = "{\"type\":\"cost-state\",\"total\":1}\n";
         assert!(fs::write(&transcript, format!("{head}{last}{cost}")).is_ok());
         assert_eq!(
@@ -1340,7 +1363,7 @@ mod tests {
         );
         let _ = fs::remove_file(&transcript);
         assert_eq!(transcript_first_cwd(&transcript), None);
-        // Не Claude Code: каталог запуска — каталог события.
+        // Not Claude Code: the launch directory is the directory of the event.
         assert_eq!(
             launch_dir("codex", "", "/home/rock/site-31"),
             "/home/rock/site-31"

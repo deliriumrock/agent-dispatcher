@@ -1,7 +1,8 @@
-//! Отрисовка панели: верхняя строка со сводкой, список сессий, подробности, нижняя строка.
+//! Drawing of the panel: the top line with the summary, the session list, the details, the
+//! bottom line.
 //!
-//! Список рисуется вручную, а не готовой таблицей: так известен прямоугольник каждой
-//! строки, и в узкой панели строки можно показывать двухстрочными карточками.
+//! The list is drawn by hand, not with a ready-made table: this way the rectangle of every
+//! row is known, and in a narrow panel the rows can be shown as two-line cards.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -18,26 +19,26 @@ use crate::text::{age, clip_cells, fit, local_time, width, wrap};
 use crate::timeline::{self, Phase, Segment, Window, span_label};
 use crate::{t, tr};
 
-/// Меньше этого панель не рисуется.
+/// Below this the panel is not drawn.
 const MIN_WIDTH: u16 = 24;
-/// Меньше этого панель не рисуется.
+/// Below this the panel is not drawn.
 const MIN_HEIGHT: u16 = 4;
-/// Сколько строк экрана остаётся списку, когда открыты подробности.
+/// How many screen lines stay with the list when the details are open.
 const LIST_MIN_HEIGHT: u16 = 5;
-/// Ширина колонки с названиями полей в подробностях.
+/// The width of the column with the field names in the details.
 const DETAIL_KEY: usize = 10;
-/// Наименьшая ширина колонки «ЧТО», при которой таблица ещё читается.
+/// The smallest width of the "WHAT" column at which the table can still be read.
 const WHAT_MIN: usize = 20;
-/// Уже этого лента времени не рисуется.
+/// Narrower than this the timeline is not drawn.
 const LANE_MIN: usize = 6;
-/// До этой ширины сжимается колонка «ЗАДАЧА», чтобы в таблице остались «ID» и «ГДЕ».
+/// The "TASK" column shrinks down to this width so that "ID" and "WHERE" stay in the table.
 const TASK_MIN: usize = 12;
-/// Ширина поля слева от списка: в нём стоит отметка выбранной строки.
+/// The width of the margin left of the list: it holds the mark of the selected row.
 const GUTTER: u16 = 2;
-/// С какой ширины в журнале показываются агент и место.
+/// From which width the journal shows the agent and the place.
 const JOURNAL_WIDE: usize = 72;
 
-/// Рисует панель целиком. `clock` — время для верхней строки.
+/// Draws the whole panel. `clock` is the time for the top line.
 pub fn draw(frame: &mut Frame, app: &mut App, clock: &str) {
     let area = frame.area();
     app.lanes.clear();
@@ -67,7 +68,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, clock: &str) {
     draw_footer(frame, footer, app);
     if app.mode == Mode::Help {
         draw_help(frame, area);
-        // Картинки лент легли бы поверх справки.
+        // The images of the timelines would lie on top of the help.
         app.lanes.clear();
     }
 }
@@ -80,27 +81,28 @@ fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-/// Фон полос сверху и снизу: тёмно-серый из 256-цветной палитры. Он не зависит от темы
-/// терминала, поэтому полосы отличаются от списка и на прозрачном фоне.
+/// The background of the bars at the top and at the bottom: dark grey from the 256-colour
+/// palette. It does not depend on the terminal theme, so the bars stand out from the list on a
+/// transparent background too.
 const BAR_BG: Color = Color::Indexed(236);
-/// Обычный текст на полосе.
+/// Plain text on a bar.
 const BAR_FG: Color = Color::Indexed(250);
-/// Второстепенный текст на полосе.
+/// Secondary text on a bar.
 const BAR_MUTED: Color = Color::Indexed(244);
-/// Клавиши в подсказке.
+/// Keys in the hint.
 const BAR_KEY: Color = Color::Indexed(231);
 
-/// Обычный текст на полосе.
+/// Plain text on a bar.
 fn bar() -> Style {
     Style::new().fg(BAR_FG).bg(BAR_BG)
 }
 
-/// Второстепенный текст на полосе: разделители, нулевые счётчики, время.
+/// Secondary text on a bar: separators, zero counters, the time.
 fn bar_muted() -> Style {
     Style::new().fg(BAR_MUTED).bg(BAR_BG)
 }
 
-/// Клавиша в подсказке.
+/// A key in the hint.
 fn bar_key() -> Style {
     Style::new()
         .fg(BAR_KEY)
@@ -108,7 +110,8 @@ fn bar_key() -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// Полоса во всю ширину `area`; возвращает место под текст — с отступом в знакоместо по краям.
+/// A bar across the whole width of `area`; returns the room for the text, with a margin of one
+/// cell at each edge.
 fn draw_bar(frame: &mut Frame, area: Rect, style: Style) -> Rect {
     frame.buffer_mut().set_style(area, style);
     Rect {
@@ -118,7 +121,7 @@ fn draw_bar(frame: &mut Frame, area: Rect, style: Style) -> Rect {
     }
 }
 
-/// Цвет строки по её виду на доске: те же цвета, что у `disp ls`.
+/// The colour of a row by its view on the board: the same colours as in `disp ls`.
 fn view_style(view: View) -> Style {
     match view {
         View::Wait => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
@@ -132,8 +135,8 @@ fn view_style(view: View) -> Style {
     }
 }
 
-/// Заливка строки, которая требует человека: ждущая — жёлтая, сбой и обрыв — красная,
-/// зависшая — сиреневая. Такую строку видно при любой сортировке.
+/// The fill of a row that needs a person: a waiting row is yellow, an error and a lost session
+/// are red, a stuck row is magenta. Such a row is visible under any sort order.
 fn alarm_style(view: View) -> Option<Style> {
     match view {
         View::Wait => Some(Style::new().fg(Color::Black).bg(Color::Yellow)),
@@ -143,8 +146,9 @@ fn alarm_style(view: View) -> Option<Style> {
     }
 }
 
-/// Верхняя полоса: сколько сессий в каком состоянии, справа сортировка, время и версия.
-/// Счётчик ждущих, когда он не ноль, стоит плашкой цвета тревоги у левого края.
+/// The top bar: how many sessions are in each state, and on the right the sort order, the time
+/// and the version. The counter of waiting sessions, when it is not zero, is a badge in the
+/// alarm colour at the left edge.
 fn draw_header(frame: &mut Frame, area: Rect, app: &App, clock: &str) {
     let inner = draw_bar(frame, area, bar());
     let total = usize::from(inner.width);
@@ -173,14 +177,14 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, clock: &str) {
     );
     let alarm = alarm_style(View::Wait).filter(|_| counts.attention > 0);
     let mut spans = match alarm {
-        // Плашка начинается от самого края полосы; после неё разделитель не нужен.
+        // The badge starts at the very edge of the bar; no separator is needed after it.
         Some(alarm) => vec![
             Span::styled(format!(" {waiting} "), alarm.add_modifier(Modifier::BOLD)),
             Span::styled(" ", bar()),
         ],
         None => vec![Span::styled(waiting, bar_muted()), gap()],
     };
-    // Порядок — как в таблице: ждут, работают, молчат, готово.
+    // The order is as in the table: waiting, working, quiet, done.
     spans.extend([
         part(
             counts.working,
@@ -198,14 +202,15 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, clock: &str) {
         spans.push(Span::styled(t!("all", "все", "усі"), bar_key()));
     }
     let left = Line::from(spans);
-    // Плашка занимает и отступ слева, поэтому строка с ней рисуется от края полосы.
+    // The badge takes the left margin too, so the line with it is drawn from the edge of the bar.
     let (spot, used) = match alarm {
         Some(_) => (area, left.width().saturating_sub(1)),
         None => (inner, left.width()),
     };
     frame.render_widget(left, spot);
 
-    // Сортировка не по умолчанию видна всегда: в узкой панели у списка нет заголовка колонок.
+    // A sort order other than the default is always visible: in a narrow panel the list has no
+    // column header.
     let sort = (app.sort != Sort::default()).then(|| {
         let sort = app.sort.label();
         tr!("sort: {sort}", "сорт: {sort}", "сорт.: {sort}")
@@ -247,7 +252,7 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App, clock: &str) {
     }
 }
 
-/// Список сессий и, если открыты, подробности выбранной.
+/// The session list and, if they are open, the details of the selected session.
 fn draw_board(frame: &mut Frame, area: Rect, app: &mut App) {
     if app.rows.is_empty() {
         app.page = 1;
@@ -268,7 +273,7 @@ fn draw_board(frame: &mut Frame, area: Rect, app: &mut App) {
         Some(row) if app.details => detail_lines(row, app.now, cells),
         _ => Vec::new(),
     };
-    // Подробностям — сколько нужно, но не в ущерб списку.
+    // The details get as much as they need, but not at the expense of the list.
     let wanted = details.len() as u16 + 1;
     let detail_height = wanted.min(area.height.saturating_sub(LIST_MIN_HEIGHT));
     let detail_height = if details.is_empty() || detail_height < 3 {
@@ -291,25 +296,25 @@ fn draw_board(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-/// Какие колонки помещаются в таблицу.
+/// Which columns fit into the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Columns {
-    /// Показывать ли короткий id.
+    /// Whether to show the short id.
     id: bool,
-    /// Ширина колонки «ЗАДАЧА».
+    /// The width of the "TASK" column.
     task: usize,
-    /// Ширина колонки «ПОДЗ»; ноль — колонки нет.
+    /// The width of the "SUB" column; zero means there is no such column.
     subtasks: usize,
-    /// Ширина колонки «ГДЕ»; ноль — колонки нет.
+    /// The width of the "WHERE" column; zero means there is no such column.
     place: usize,
-    /// Писать ли место коротко, без слова `zellij:`.
+    /// Whether to write the place short, without the word `zellij:`.
     short_place: bool,
-    /// Ширина колонки «ЧТО».
+    /// The width of the "WHAT" column.
     what: usize,
 }
 
 impl Columns {
-    /// Сколько знакомест занимают все колонки до «ЧТО» вместе с пробелами после них.
+    /// How many cells all the columns before "WHAT" take, together with the spaces after them.
     fn fixed(self) -> usize {
         let optional = |cells: usize| if cells > 0 { cells + 1 } else { 0 };
         let id = if self.id { 7 } else { 0 };
@@ -317,18 +322,18 @@ impl Columns {
     }
 }
 
-/// Как показывать список при данной ширине.
+/// How to show the list at a given width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
-    /// Таблица: одна строка на сессию.
+    /// A table: one line per session.
     Table(Columns),
-    /// Карточки: две строки на сессию, для узкой панели.
+    /// Cards: two lines per session, for a narrow panel.
     Cards,
 }
 
 impl Shape {
-    /// Выбирает самый подробный вид, при котором на «ЧТО» остаётся достаточно места.
-    /// Колонки не шире своего содержимого, поэтому в них нет пустот.
+    /// Picks the most detailed shape that still leaves enough room for "WHAT".
+    /// The columns are no wider than their content, so there are no gaps in them.
     fn pick(cells: usize, rows: &[Row]) -> Shape {
         let widest = |text: &dyn Fn(&Row) -> String, min: usize, max: usize| {
             rows.iter()
@@ -337,19 +342,19 @@ impl Shape {
                 .unwrap_or(0)
                 .clamp(min, max)
         };
-        // Наименьшие ширины — под заголовок колонки со стрелкой сортировки.
+        // The smallest widths are for the column header with the sort arrow.
         let natural = widest(&|row| row.session.label(), 7, 22);
         let subtasks = widest(&|row| row.subtasks(), 4, 7);
         let place = widest(&|row| row.place().to_string(), 4, 18);
         let short = widest(&|row| short_place(row.place()).to_string(), 4, 12);
-        // Ширина задачи при данных остальных колонках: длинное имя сжимается, но не
-        // сильнее чем до `TASK_MIN`. `None` — места не хватает и на это.
+        // The task width for the given other columns: a long name shrinks, but not
+        // below `TASK_MIN`. `None`: there is not enough room even for that.
         let floor = natural.min(TASK_MIN);
         let task_for = |others: usize| {
             let room = cells.checked_sub(others + WHAT_MIN)?;
             (room >= floor).then(|| natural.min(room))
         };
-        // Каждая колонка занимает свою ширину и пробел после неё.
+        // Each column takes its width and a space after it.
         let minimal = 11 + 7 + 1 + 5;
         let full = 7 + minimal + (subtasks + 1) + (place + 1);
         if cells >= full + natural + WHAT_MIN {
@@ -362,8 +367,8 @@ impl Shape {
                 what: cells - full - natural,
             });
         }
-        // Номер панели нужнее, чем хвост длинного имени задачи: сначала сжимается задача,
-        // и только потом пропадают «ID» и «ГДЕ».
+        // The pane number matters more than the tail of a long task name: the task shrinks
+        // first, and only then "ID" and "WHERE" disappear.
         let medium = 7 + minimal + (short + 1);
         if let Some(task) = task_for(medium) {
             return Shape::Table(Columns {
@@ -388,7 +393,7 @@ impl Shape {
         Shape::Cards
     }
 
-    /// Сколько строк экрана занимает одна сессия.
+    /// How many screen lines one session takes.
     fn row_height(self) -> u16 {
         match self {
             Shape::Table(_) => 1,
@@ -397,7 +402,7 @@ impl Shape {
     }
 }
 
-/// Строка таблицы или её заголовок: значения колонок в порядке показа.
+/// A table row or its header: the column values in display order.
 fn table_line(columns: Columns, values: [&str; 8]) -> String {
     let [id, status, agent, task, subtasks, place, age, what] = values;
     let mut out = String::new();
@@ -422,12 +427,12 @@ fn table_line(columns: Columns, values: [&str; 8]) -> String {
     out
 }
 
-/// Строки экрана для одной сессии.
+/// The screen lines for one session.
 fn row_lines(shape: Shape, row: &Row, now: i64, cells: usize, lane: bool) -> Vec<String> {
     let s = &row.session;
     let age = age(now - s.updated);
     let agent = or_question(&s.agent);
-    // Когда показана лента, она занимает место названия.
+    // When the timeline is shown, it takes the place of the title.
     let what = if lane { String::new() } else { row.headline() };
     match shape {
         Shape::Table(columns) => {
@@ -453,7 +458,7 @@ fn row_lines(shape: Shape, row: &Row, now: i64, cells: usize, lane: bool) -> Vec
         Shape::Cards => {
             let label = s.label();
             let with_place = format!("{agent} {} {age}", short_place(row.place()));
-            // Место показываем, только если оно не теснит имя задачи.
+            // The place is shown only if it does not crowd the task name.
             let right = if cells >= 11 + width(&label).min(16) + 1 + width(&with_place) {
                 with_place
             } else {
@@ -469,22 +474,22 @@ fn row_lines(shape: Shape, row: &Row, now: i64, cells: usize, lane: bool) -> Vec
     }
 }
 
-/// Место ленты времени в строке списка и окно, которое она показывает.
+/// The place of the timeline in a list row and the window it shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LaneFrame {
-    /// Отступ ленты от левого края списка.
+    /// The offset of the timeline from the left edge of the list.
     x: usize,
-    /// Ширина ленты в знакоместах.
+    /// The width of the timeline in cells.
     cells: usize,
-    /// Окно времени.
+    /// The time window.
     window: Window,
-    /// Моменты делений шкалы.
+    /// The moments of the scale ticks.
     ticks: Vec<i64>,
 }
 
 impl LaneFrame {
-    /// Лента для списка вида `shape` шириной `cells`; `None`, если лента выключена
-    /// или ей не хватает места.
+    /// The timeline for a list of shape `shape` and width `cells`; `None` if the timeline is
+    /// off or there is not enough room for it.
     fn pick(app: &App, shape: Shape, cells: usize) -> Option<LaneFrame> {
         if !app.timeline {
             return None;
@@ -496,7 +501,7 @@ impl LaneFrame {
         if lane_cells < LANE_MIN {
             return None;
         }
-        // Картинка точнее символов: делений в ленте столько, сколько в ней пикселей.
+        // An image is more precise than characters: the timeline has as many slots as pixels.
         let slots = lane_cells * app.cell_px.map_or(1, usize::from);
         let window = Window::ending_at(app.now, app.span, slots);
         Some(LaneFrame {
@@ -507,7 +512,7 @@ impl LaneFrame {
         })
     }
 
-    /// Шкала над лентами: длина окна и подписи делений там, где они помещаются.
+    /// The scale above the timelines: the window length and the tick labels where they fit.
     fn axis(&self, utc_offset: i64) -> String {
         let mut cells: Vec<char> = vec![' '; self.cells];
         let mut put = |at: usize, text: &str| {
@@ -534,7 +539,7 @@ impl LaneFrame {
     }
 }
 
-/// Цвет состояния на ленте: тот же, что у строки в этом состоянии.
+/// The colour of a state on the timeline: the same as that of a row in this state.
 fn phase_style(phase: Phase) -> Style {
     view_style(match phase {
         Phase::Idle => View::Idle,
@@ -546,7 +551,7 @@ fn phase_style(phase: Phase) -> Style {
     })
 }
 
-/// Рисует ленту символами: знакоместо — деление, в нём самое важное состояние.
+/// Draws a timeline in characters: a cell is a slot, and it holds the most important state.
 fn draw_lane_text(buffer: &mut Buffer, x: u16, y: u16, lane: &LaneFrame, segments: &[Segment]) {
     let phases = timeline::slots(segments, lane.window, lane.cells);
     let ticks: Vec<i64> = lane
@@ -555,7 +560,7 @@ fn draw_lane_text(buffer: &mut Buffer, x: u16, y: u16, lane: &LaneFrame, segment
         .map(|tick| lane.window.slot(*tick, lane.cells))
         .collect();
     for (index, phase) in phases.iter().enumerate() {
-        // Как и на картинке, готовое и простой — тонкой линией, остальное — жирной.
+        // As in the image, done and idle are a thin line, the rest a thick one.
         let (glyph, style) = match phase {
             Some(Phase::Idle | Phase::Done) => ("─", phase_style(phase.unwrap_or(Phase::Idle))),
             Some(phase) => ("━", phase_style(*phase)),
@@ -566,7 +571,7 @@ fn draw_lane_text(buffer: &mut Buffer, x: u16, y: u16, lane: &LaneFrame, segment
     }
 }
 
-/// Заголовки колонок таблицы; у колонки, по которой отсортирован список, — стрелка.
+/// The column titles of the table; the column the list is sorted by has an arrow.
 fn column_titles(sort: Sort, what: &str) -> [String; 8] {
     let arrow = sort.arrow();
     let mark = |key: SortKey, title: &str| {
@@ -576,8 +581,8 @@ fn column_titles(sort: Sort, what: &str) -> [String; 8] {
             title.to_string()
         }
     };
-    // Колонка возраста шириной в четыре знака: у заголовка из четырёх букв стрелка
-    // встаёт на место последней.
+    // The age column is four characters wide: in a title of four letters the arrow takes
+    // the place of the last one.
     let age_title = t!("AGE", "ВОЗР", "ВІК");
     let age = if sort.key == SortKey::Age {
         let letters = age_title.chars().count().min(3);
@@ -597,9 +602,9 @@ fn column_titles(sort: Sort, what: &str) -> [String; 8] {
     ]
 }
 
-/// Список сессий. Следит, чтобы выбранная строка была на экране.
+/// The session list. Keeps the selected row on the screen.
 fn draw_list(frame: &mut Frame, full: Rect, app: &mut App) {
-    // Слева поле под отметку выбранной строки; сам список — правее.
+    // On the left, a margin for the mark of the selected row; the list itself is to its right.
     let area = Rect {
         x: full.x + GUTTER,
         width: full.width.saturating_sub(GUTTER),
@@ -622,7 +627,7 @@ fn draw_list(frame: &mut Frame, full: Rect, app: &mut App) {
             frame.render_widget(Line::styled(table_line(columns, titles), bold()), header);
             top += 1;
         }
-        // У карточек заголовка нет; строка нужна только под шкалу ленты.
+        // Cards have no header; the line is needed only for the timeline scale.
         Shape::Cards if lane.is_some() => top += 1,
         Shape::Cards => {}
     }
@@ -632,7 +637,7 @@ fn draw_list(frame: &mut Frame, full: Rect, app: &mut App) {
             .buffer_mut()
             .set_string(area.x + lane.x as u16, header.y, axis, dim());
     }
-    // Под сессией — строки её работающих агентов, поэтому высота строк списка разная.
+    // Under a session go the lines of its running agents, so the list rows differ in height.
     let row_height = shape.row_height();
     let agents: Vec<Vec<String>> = app
         .rows
@@ -668,14 +673,14 @@ fn draw_list(frame: &mut Frame, full: Rect, app: &mut App) {
         } else {
             view_style(row.view)
         };
-        // Вторая строка карточки — название: обычным цветом, чтобы читалось.
+        // The second line of a card is the title: in the plain colour, so that it can be read.
         let tail = if row.session.accepted || row.view == View::Idle {
             dim()
         } else {
             Style::new()
         };
-        // Строка, требующая человека, залита целиком. Заливка не снимается и у выбранной
-        // строки, поэтому выбор показывает ещё и отметка в поле слева.
+        // A row that needs a person is filled entirely. The fill stays on the selected row
+        // too, so the selection is also shown by the mark in the left margin.
         let alarm = alarm_style(row.view).filter(|_| !row.session.accepted);
         if selected {
             let colour = if row.view == View::Idle {
@@ -686,8 +691,8 @@ fn draw_list(frame: &mut Frame, full: Rect, app: &mut App) {
             buffer.set_string(full.x, spot.y, "▶", colour.add_modifier(Modifier::BOLD));
         }
         let mut lines = row_lines(shape, row, app.now, cells, lane.is_some());
-        // Лента занимает последнюю строку сессии: у таблицы место после колонок, у
-        // карточки — вторую. Строки агентов идут после неё.
+        // The timeline takes the last line of the session: in a table the room after the
+        // columns, in a card the second line. The agent lines come after it.
         let lane_line = lines.len().saturating_sub(1);
         let own_lines = lines.len();
         let indent = match shape {
@@ -719,7 +724,7 @@ fn draw_list(frame: &mut Frame, full: Rect, app: &mut App) {
                 (None, false) if line == 0 => head,
                 (None, false) => tail,
             };
-            // Заливка идёт на всю ширину текста; лента не закрашивается.
+            // The fill covers the whole width of the text; the timeline is not painted over.
             let text_cells = match (&lane, shape) {
                 (Some(lane), Shape::Table(_)) => lane.x.saturating_sub(1),
                 (Some(_), Shape::Cards) if line == lane_line => 0,
@@ -756,9 +761,9 @@ fn draw_list(frame: &mut Frame, full: Rect, app: &mut App) {
     }
 }
 
-/// Прокрутка списка со строками разной высоты `heights` на `room` строк экрана: первая
-/// показанная строка и сколько строк помещается начиная с неё. Выбранная строка
-/// `selected` всегда видна; если внизу остаётся место, список подтягивается вверх.
+/// Scrolling of a list of rows of different heights `heights` in `room` screen lines: the
+/// first row shown and how many rows fit starting from it. The selected row `selected` is
+/// always visible; if there is room left at the bottom, the list is pulled up.
 fn scroll(heights: &[u16], selected: usize, offset: usize, room: u16) -> (usize, usize) {
     if heights.is_empty() {
         return (0, 1);
@@ -789,7 +794,7 @@ fn scroll(heights: &[u16], selected: usize, offset: usize, room: u16) -> (usize,
     (offset, visible.max(1))
 }
 
-/// Строки подробностей выбранной сессии, уже разбитые по ширине.
+/// The detail lines of the selected session, already wrapped to the width.
 fn detail_lines(row: &Row, now: i64, cells: usize) -> Vec<Line<'static>> {
     let value_cells = cells.saturating_sub(DETAIL_KEY).max(8);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -810,7 +815,7 @@ fn detail_lines(row: &Row, now: i64, cells: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Подробности выбранной сессии под списком.
+/// The details of the selected session under the list.
 fn draw_details(frame: &mut Frame, area: Rect, app: &App, mut lines: Vec<Line<'static>>) {
     let Some(row) = app.selected_row() else {
         return;
@@ -841,7 +846,7 @@ fn draw_details(frame: &mut Frame, area: Rect, app: &App, mut lines: Vec<Line<'s
     frame.render_widget(Paragraph::new(lines), below);
 }
 
-/// Журнал смен статуса: новые записи сверху.
+/// The journal of status changes: new entries at the top.
 fn draw_journal(frame: &mut Frame, area: Rect, app: &mut App, scroll: usize) {
     let cells = usize::from(area.width);
     let count = app.journal.len();
@@ -895,14 +900,14 @@ fn draw_journal(frame: &mut Frame, area: Rect, app: &mut App, scroll: usize) {
     }
 }
 
-/// Подсказка в нижней полосе: клавиша и что она делает.
+/// A hint in the bottom bar: a key and what it does.
 type Hint = (&'static str, String);
 
 fn hint(key: &'static str, text: &str) -> Hint {
     (key, text.to_string())
 }
 
-/// Ширина подсказок, записанных в строку через пробел.
+/// The width of the hints written in one line, separated by spaces.
 fn hints_width(hints: &[Hint]) -> usize {
     let texts: usize = hints
         .iter()
@@ -911,8 +916,8 @@ fn hints_width(hints: &[Hint]) -> usize {
     texts + hints.len().saturating_sub(1)
 }
 
-/// Подсказки одной строкой: клавиши яркие, пояснения обычные. Между подсказками
-/// один пробел: границу и так видно по яркой клавише, а место в узкой панели дорого.
+/// The hints in one line: the keys bright, the explanations plain. One space between hints:
+/// the bright key shows the border anyway, and room in a narrow panel is precious.
 fn hints_line(hints: &[Hint]) -> Line<'static> {
     let mut spans = Vec::new();
     for (index, (key, text)) in hints.iter().enumerate() {
@@ -927,7 +932,7 @@ fn hints_line(hints: &[Hint]) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Самый подробный набор подсказок, который помещается в `cells` знакомест.
+/// The most detailed set of hints that fits into `cells` cells.
 fn pick_hints(variants: Vec<Vec<Hint>>, cells: usize) -> Vec<Hint> {
     variants
         .into_iter()
@@ -935,10 +940,10 @@ fn pick_hints(variants: Vec<Vec<Hint>>, cells: usize) -> Vec<Hint> {
         .unwrap_or_default()
 }
 
-/// Нижняя полоса: ввод названия, вопрос, сообщение о действии или подсказка по клавишам.
+/// The bottom bar: the title input, a question, a message about an action, or the key hint.
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     let confirm = app.mode == Mode::Confirm && app.selected_row().is_some();
-    // Вопрос о приёмке работающей сессии — на всю полосу цветом тревоги.
+    // The question about accepting a working session takes the whole bar in the alarm colour.
     let base = match alarm_style(View::Wait) {
         Some(alarm) if confirm => alarm.add_modifier(Modifier::BOLD),
         _ => bar(),
@@ -948,7 +953,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     match &app.mode {
         Mode::Rename { input } => {
             let prompt = t!("name: ", "название: ", "назва: ");
-            // Длинный ввод показываем с конца: курсор всегда на экране.
+            // Long input is shown from its end: the cursor is always on the screen.
             let room = cells.saturating_sub(width(prompt) + 1);
             let mut tail: Vec<char> = Vec::new();
             let mut used = 0;
@@ -1008,7 +1013,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 frame.render_widget(Line::styled(clip_cells(&notice.text, cells), style), inner);
                 return;
             }
-            // Справа — где мы в списке, если он не помещается целиком.
+            // On the right, where we are in the list, if it does not fit entirely.
             let position = if app.rows.len() > app.page {
                 format!(" {}/{}", app.selected + 1, app.rows.len())
             } else {
@@ -1086,9 +1091,9 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                     ],
                     vec![help.clone()],
                 ),
-                // Дальше по мере сужения уходят сортировка, лента, справка и действия,
-                // а Enter держится дольше всех: без него не узнать, что строку можно
-                // раскрыть.
+                // Further on, as the panel narrows, the sort, the timeline, the help and the
+                // actions go, and Enter stays longest of all: without it there is no way to
+                // know that a row can be expanded.
                 with_lane(
                     vec![enter.clone(), approve.clone(), remove.clone(), go.clone()],
                     vec![help.clone()],
@@ -1120,7 +1125,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// Справка по клавишам поверх панели.
+/// The key help over the panel.
 fn draw_help(frame: &mut Frame, area: Rect) {
     let keys: [(&str, &str); 14] = [
         ("↑ ↓  j k", t!("select a row", "выбор строки", "вибір рядка")),
@@ -1238,7 +1243,7 @@ mod tests {
     use crate::store::JournalEvent;
     use crate::tui::app::tests::row;
 
-    /// Рисует панель в память и возвращает строки экрана.
+    /// Draws the panel into memory and returns the screen lines.
     fn screen(app: &mut App, cols: u16, lines: u16) -> Vec<String> {
         let mut terminal = match Terminal::new(TestBackend::new(cols, lines)) {
             Ok(terminal) => terminal,
@@ -1349,12 +1354,12 @@ mod tests {
 
     #[test]
     fn scrolling_keeps_tall_rows_on_screen() {
-        // Пять строк, у третьей ещё три строки агентов, а на экране место для четырёх.
+        // Five rows, the third with three more lines of agents, and the screen has room for four.
         let heights = [1, 1, 4, 1, 1];
         assert_eq!(scroll(&heights, 0, 0, 4), (0, 2));
         assert_eq!(scroll(&heights, 2, 0, 4), (2, 1));
         assert_eq!(scroll(&heights, 4, 2, 4), (3, 2));
-        // Выбор вернулся вверх; внизу место есть — список подтягивается.
+        // The selection went back up; there is room at the bottom, so the list is pulled up.
         assert_eq!(scroll(&heights, 3, 3, 7), (1, 4));
         assert_eq!(scroll(&heights, 3, 3, 8), (0, 5));
         assert_eq!(scroll(&[], 0, 5, 4), (0, 1));
@@ -1371,12 +1376,12 @@ mod tests {
                 " ".repeat(110 - 50 - 15 - VERSION.len() - 1)
             )
         );
-        // Слева поле с отметкой выбранной строки; у колонки сортировки стрелка.
+        // On the left, the margin with the mark of the selected row; the sort column has an arrow.
         assert_eq!(
             lines[1],
             "  ID     СТАТУС▲    АГЕНТ  ЗАДАЧА         ПОДЗ ГДЕ          ВОЗР ЧТО"
         );
-        // Порядок по статусу: ждущая, работающая, готовая.
+        // Order by status: waiting, working, done.
         assert_eq!(
             lines[2],
             "▶ site31 ! ЖДЁТ     claude site-31        —    zellij:dev#3 1м   нужно разрешение: Bash · Задача site-31"
@@ -1428,7 +1433,8 @@ mod tests {
                 " ".repeat(50 - 19 - 15 - VERSION.len() - 1)
             )
         );
-        // Карточка: слева статус и задача, справа агент, место и возраст; ниже название.
+        // A card: on the left the status and the task, on the right the agent, the place and
+        // the age; below, the title.
         let card = |mark: &str, left: &str, right: &str| format!("{mark} {left:<32} {right}");
         assert_eq!(lines[1], card("▶", "! ЖДЁТ     site-31", "claude dev#3 1м"));
         assert_eq!(lines[2], "  нужно разрешение: Bash · Задача site-31");
@@ -1443,8 +1449,8 @@ mod tests {
 
     #[test]
     fn enter_hint_outlasts_the_others() {
-        // Панель шириной 79 колонок, как у `disp watch` рядом с агентами: выход и
-        // полные названия уходят из подсказки раньше, чем Enter.
+        // A panel 79 columns wide, like `disp watch` next to the agents: quit and the full
+        // labels leave the hint earlier than Enter.
         let mut app = app();
         let lines = screen(&mut app, 79, 6);
         assert!(
@@ -1471,12 +1477,12 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &mut app, ""))
             .unwrap_or_else(|err| panic!("{err}"));
-        // На четырёх строках помещаются две карточки: список прокручен к выбранной.
+        // Four lines hold two cards: the list is scrolled to the selected one.
         assert_eq!(app.page, 2);
         assert_eq!(app.offset, 1);
         let buffer = terminal.backend().buffer();
-        // Обе строки выбранной карточки закрашены цветом статуса до правого края,
-        // а в поле слева стоит отметка.
+        // Both lines of the selected card are painted in the status colour up to the right
+        // edge, and the left margin holds the mark.
         for (x, y) in [(2, 3), (49, 3), (2, 4), (49, 4)] {
             assert!(buffer[(x, y)].modifier.contains(Modifier::REVERSED));
             assert_eq!(buffer[(x, y)].fg, Color::Green, "ячейка {x},{y}");
@@ -1498,25 +1504,25 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, "18:06:12"))
             .unwrap_or_else(|err| panic!("{err}"));
         let buffer = terminal.backend().buffer();
-        // Обе полосы залиты от края до края; список между ними — нет.
+        // Both bars are filled from edge to edge; the list between them is not.
         for x in [0, 40, 79] {
             assert_eq!(buffer[(x, 5)].bg, BAR_BG, "нижняя полоса, колонка {x}");
         }
         assert_eq!(buffer[(40, 0)].bg, BAR_BG);
         assert_eq!(buffer[(79, 0)].bg, BAR_BG);
         assert_eq!(buffer[(40, 4)].bg, Color::Reset);
-        // Кто-то ждёт: счётчик стоит жёлтой плашкой от самого края.
+        // Someone is waiting: the counter is a yellow badge from the very edge.
         assert_eq!(buffer[(0, 0)].bg, Color::Yellow);
         assert_eq!(buffer[(13, 0)].bg, Color::Yellow);
         assert_eq!(buffer[(14, 0)].bg, BAR_BG);
-        // Ненулевой счётчик своего цвета, нулевой и время — приглушённые. Порядок как
-        // в таблице: « ждут тебя: 1  работают: 1 · молчат: 0 · готово: 1».
+        // A non-zero counter has its own colour, a zero one and the time are muted. The order
+        // is as in the table: ` ждут тебя: 1  работают: 1 · молчат: 0 · готово: 1`.
         assert_eq!(buffer[(15, 0)].fg, Color::Cyan);
         assert_eq!(buffer[(29, 0)].fg, BAR_MUTED);
         assert_eq!(buffer[(41, 0)].fg, Color::Green);
         assert_eq!(buffer[(78, 0)].fg, BAR_MUTED);
-        // В подсказке клавиша яркая и жирная, пояснение обычное.
-        // При 80 колонках первая подсказка — «Enter подробности».
+        // In the hint the key is bright and bold, the explanation plain.
+        // At 80 columns the first hint is `Enter подробности`.
         assert_eq!(buffer[(1, 5)].symbol(), "E");
         assert_eq!(buffer[(1, 5)].fg, BAR_KEY);
         assert!(buffer[(1, 5)].modifier.contains(Modifier::BOLD));
@@ -1524,7 +1530,7 @@ mod tests {
         assert_eq!(buffer[(7, 5)].fg, BAR_FG);
         assert!(!buffer[(7, 5)].modifier.contains(Modifier::BOLD));
 
-        // Никто не ждёт: плашки нет, счётчик приглушён.
+        // Nobody is waiting: no badge, the counter is muted.
         app.rows[0].view = View::Work;
         let rows = std::mem::take(&mut app.rows);
         app.set_rows(rows, 1000);
@@ -1540,7 +1546,8 @@ mod tests {
             "{top}"
         );
 
-        // Вопрос о приёмке работающей сессии занимает всю нижнюю полосу цветом тревоги.
+        // The question about accepting a working session takes the whole bottom bar in the
+        // alarm colour.
         app.mode = Mode::Confirm;
         terminal
             .draw(|frame| draw(frame, &mut app, "18:06:12"))
@@ -1561,18 +1568,19 @@ mod tests {
             .draw(|frame| draw(frame, &mut app, ""))
             .unwrap_or_else(|err| panic!("{err}"));
         let buffer = terminal.backend().buffer();
-        // Ждущая строка залита жёлтым, сбойная — красным, от поля слева до правого края.
+        // The waiting row is filled with yellow, the failed one with red, from the left margin
+        // to the right edge.
         for x in [2, 40, 79] {
             assert_eq!(buffer[(x, 2)].bg, Color::Yellow, "ждущая, колонка {x}");
             assert_eq!(buffer[(x, 2)].fg, Color::Black);
             assert_eq!(buffer[(x, 3)].bg, Color::Red, "сбойная, колонка {x}");
         }
         assert_eq!(buffer[(0, 2)].bg, Color::Reset, "поле слева не заливается");
-        // Обычная строка без заливки: выбранная показана обращением цветов.
+        // A plain row has no fill: the selected one is shown with reversed colours.
         assert_eq!(buffer[(2, 4)].bg, Color::Reset);
         assert!(buffer[(2, 4)].modifier.contains(Modifier::REVERSED));
 
-        // Выбранная ждущая строка остаётся залитой: выбор показывает отметка слева.
+        // The selected waiting row stays filled: the selection is shown by the mark on the left.
         app.selected = 0;
         terminal
             .draw(|frame| draw(frame, &mut app, ""))
@@ -1603,8 +1611,8 @@ mod tests {
             lines[1],
             "  ID     СТАТУС     АГЕНТ  ЗАДАЧА         ПОДЗ ГДЕ          ВОЗ▼ ЧТО"
         );
-        // Обратный порядок по возрасту: самое давнее событие сверху.
-        // Выбор остался на той же сессии, хотя она переехала на вторую строку.
+        // Reverse order by age: the oldest event at the top.
+        // The selection stayed on the same session, though it moved to the second line.
         assert!(lines[2].starts_with("  nbx142"), "{}", lines[2]);
         assert!(lines[3].starts_with("▶ site31"), "{}", lines[3]);
         assert!(lines[4].starts_with("  system"), "{}", lines[4]);
@@ -1614,7 +1622,7 @@ mod tests {
         };
         let lines = screen(&mut app, 110, 8);
         assert!(lines[1].starts_with("  ID     СТАТУС     АГЕНТ  ЗАДАЧА▲ "));
-        // В карточках заголовка колонок нет: сортировка видна в верхней строке.
+        // Cards have no column header: the sort order is visible in the top line.
         let lines = screen(&mut app, 50, 9);
         assert!(lines[0].contains("сорт: задача ▲"), "{}", lines[0]);
     }
@@ -1640,7 +1648,8 @@ mod tests {
         let mut app = app();
         app.details = true;
         let lines = screen(&mut app, 60, 8);
-        // Шесть строк между шапкой и подсказкой: пять остаются списку, подробностям не хватает.
+        // Six lines between the header and the hint: five stay with the list, the details lack
+        // room.
         assert!(lines.iter().all(|line| !line.starts_with("──")));
         assert!(lines[2].starts_with("▶ ! ЖДЁТ"), "{lines:#?}");
     }
@@ -1703,7 +1712,7 @@ mod tests {
         app.mode = Mode::Journal { scroll: 1 };
         let lines = screen(&mut app, 80, 6);
         assert!(lines[2].ends_with("работает → ЖДЁТ  (dev#3)"));
-        // В узкой панели остаются время, задача и сама смена статуса.
+        // In a narrow panel the time, the task and the status change itself remain.
         let lines = screen(&mut app, 50, 6);
         assert!(
             lines[2].ends_with(" nbx-142  работает → ЖДЁТ"),
@@ -1738,7 +1747,7 @@ mod tests {
         assert_eq!(row.headline(), "[убрано] ход прерван · Поправь цены");
     }
 
-    /// Панель с включённой лентой: получасовое окно и журнал трёх сессий.
+    /// A panel with the timeline on: a half-hour window and the journal of three sessions.
     fn timeline_app() -> App {
         let mut app = app();
         let event = |ts: i64, agent: &str, task: &str, to: &str| JournalEvent {
@@ -1776,7 +1785,7 @@ mod tests {
                 .trim_end()
                 .to_string()
         };
-        // Окно 30 минут на 27 знакомест: деления каждые пять минут, подписи каждые десять.
+        // A window of 30 minutes on 27 cells: ticks every five minutes, labels every ten.
         assert_eq!(
             line(1),
             "  ID     СТАТУС▲    АГЕНТ  ЗАДАЧА         ГДЕ   ВОЗР 30м        00:00    00:10"
@@ -1803,19 +1812,19 @@ mod tests {
                 "─".repeat(9)
             )
         );
-        // Лента начинается в колонке 53; работа голубая, ожидание жёлтое, готовое зелёное.
+        // The timeline starts at column 53; work is cyan, waiting yellow, done green.
         assert_eq!(buffer[(53 + 12, 2)].fg, Color::Cyan);
         assert_eq!(buffer[(53 + 24, 2)].fg, Color::Cyan);
         assert_eq!(buffer[(53 + 25, 2)].fg, Color::Yellow);
         assert_eq!(buffer[(53 + 17, 4)].fg, Color::Cyan);
         assert_eq!(buffer[(53 + 18, 4)].fg, Color::Green);
-        // Ждущая строка залита до ленты, сама лента — нет.
+        // The waiting row is filled up to the timeline, the timeline itself is not.
         assert_eq!(buffer[(2, 2)].bg, Color::Yellow);
         assert_eq!(buffer[(51, 2)].bg, Color::Yellow);
         assert_eq!(buffer[(53 + 12, 2)].bg, Color::Reset);
         assert!(app.lanes.is_empty(), "символьной ленте картинки не нужны");
-        // В 80 колонках подсказка ленты уступает место Enter и действиям, в широкой
-        // панели она есть.
+        // At 80 columns the timeline hint gives way to Enter and the actions; in a wide
+        // panel it is there.
         let hint = line(5);
         assert!(hint.starts_with(" Enter подробности"), "{hint}");
         let lines = screen(&mut app, 120, 6);
@@ -1850,10 +1859,10 @@ mod tests {
         let first = &app.lanes[0];
         assert_eq!((first.x, first.y, first.cells), (53, 2, 27));
         assert_eq!(app.lanes[2].y, 4);
-        // Окно выровнено по пикселям: 30 минут на 270 пикселей — шаг шесть секунд.
+        // The window is aligned to pixels: 30 minutes on 270 pixels is a step of six seconds.
         assert_eq!(first.window.end(), 1_002);
         assert_eq!(first.segments.len(), 2);
-        // Поверх справки и в журнале картинок нет.
+        // No images over the help or in the journal.
         app.mode = Mode::Help;
         screen(&mut app, 80, 20);
         assert!(app.lanes.is_empty());
@@ -1899,7 +1908,7 @@ mod tests {
         let mut rows = app().rows;
         rows[0].session.branch = "perf/hourly-recover".to_string();
         assert_eq!(rows[0].session.label().chars().count(), 27);
-        // 78 знакомест: имя задачи сжато с 22 до 21, «ID» и «ГДЕ» на месте.
+        // 78 cells: the task name is shrunk from 22 to 21, "ID" and "WHERE" are in place.
         assert!(matches!(
             Shape::pick(78, &rows),
             Shape::Table(Columns {
@@ -1909,8 +1918,8 @@ mod tests {
                 ..
             })
         ));
-        // При 69 задача сжата до наименьшей ширины. При 68 места уже нет: уходят «ID»
-        // и «ГДЕ», зато задача снова помещается целиком.
+        // At 69 the task is shrunk to its smallest width. At 68 there is no room any more:
+        // "ID" and "WHERE" go, but the task fits whole again.
         assert!(matches!(
             Shape::pick(69, &rows),
             Shape::Table(Columns {

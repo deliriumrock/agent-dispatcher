@@ -1,8 +1,8 @@
-//! Графическая оболочка диспетчера сессий AI-агентов.
+//! Graphical shell of the AI agent session dispatcher.
 //!
-//! Обычное окно Wayland: его можно открыть на рабочем столе или показать в панели
-//! терминала через term-everything. Данные и действия — те же, что у `disp watch`:
-//! оболочка читает файлы сессий и пишет в них через ядро диспетчера.
+//! An ordinary Wayland window: it can be opened on the desktop or shown in a terminal
+//! pane through term-everything. The data and actions are the same as in `disp watch`:
+//! the shell reads the session files and writes to them through the dispatcher core.
 
 mod state;
 
@@ -19,7 +19,7 @@ use disp::{t, tr};
 
 slint::include_modules!();
 
-/// Как часто оболочка проверяет файлы сессий.
+/// How often the shell checks the session files.
 const POLL: Duration = Duration::from_millis(250);
 
 fn main() -> ExitCode {
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Размер окна из аргумента `--size ШxВ`.
+/// Window size from the `--size WxH` argument.
 fn window_size(args: &[String]) -> Option<PhysicalSize> {
     let value = args
         .iter()
@@ -64,7 +64,7 @@ fn window_size(args: &[String]) -> Option<PhysicalSize> {
     ))
 }
 
-/// Ставит надписи окна на языке интерфейса.
+/// Sets the window texts in the interface language.
 fn set_texts(texts: &Texts) {
     texts.set_waiting(t!("waiting", "ждут тебя", "чекають на тебе").into());
     texts.set_working(t!("working", "работают", "працюють").into());
@@ -96,7 +96,7 @@ fn set_texts(texts: &Texts) {
     );
 }
 
-/// Создаёт окно, связывает его с состоянием и крутит цикл событий.
+/// Creates the window, binds it to the state and runs the event loop.
 fn run(size: Option<PhysicalSize>) -> Result<(), slint::PlatformError> {
     let app = AppWindow::new()?;
     if let Some(size) = size {
@@ -168,8 +168,8 @@ fn run(size: Option<PhysicalSize>) -> Result<(), slint::PlatformError> {
         }
     });
 
-    // Файлы сессий меняют хуки агентов: перечитываем, когда изменился каталог, и раз
-    // в секунду — чтобы шли возрасты и лента времени.
+    // The agents' hooks change the session files: reread when the directory has changed,
+    // and once a second so that the ages and the timeline move on.
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, POLL, {
         let weak = app.as_weak();
@@ -177,7 +177,7 @@ fn run(size: Option<PhysicalSize>) -> Result<(), slint::PlatformError> {
         let mut width = 0.0;
         move || {
             let Some(app) = weak.upgrade() else { return };
-            // Ширина окна определяет, сколько места отдать лентам и подсказкам.
+            // The window width decides how much room the timelines and hints get.
             let now = logical_width(&app);
             let resized = now != width;
             width = now;
@@ -190,36 +190,36 @@ fn run(size: Option<PhysicalSize>) -> Result<(), slint::PlatformError> {
     app.run()
 }
 
-/// Клавиша, как её понимает оболочка.
+/// A key as the shell understands it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pressed {
-    /// Стрелка вверх.
+    /// Arrow up.
     Up,
-    /// Стрелка вниз.
+    /// Arrow down.
     Down,
-    /// Страница вверх.
+    /// Page up.
     PageUp,
-    /// Страница вниз.
+    /// Page down.
     PageDown,
-    /// В начало списка.
+    /// To the start of the list.
     Home,
-    /// В конец списка.
+    /// To the end of the list.
     End,
     /// Enter.
     Enter,
     /// Tab.
     Tab,
-    /// Буква или знак, как набрано; к латинской раскладке её приводит состояние.
+    /// A letter or sign as typed; the state maps it to the Latin layout.
     Char(char),
 }
 
 impl Pressed {
-    /// Разбирает текст клавиши из события Slint. `None` — клавиша оболочке не нужна.
+    /// Parses the key text from a Slint event. `None`: the shell does not need the key.
     fn from_text(text: &SharedString, ctrl: bool) -> Option<Pressed> {
         let ch = text.chars().next()?;
         let special = |key: Key| SharedString::from(key).starts_with(ch);
         if ctrl {
-            // Ctrl+C закрывает окно, как и в текстовой панели.
+            // Ctrl+C closes the window, as in the text panel.
             return matches!(disp::text::latin_key(ch), 'c' | 'с').then_some(Pressed::Char('q'));
         }
         Some(if special(Key::UpArrow) {
@@ -239,7 +239,7 @@ impl Pressed {
         } else if special(Key::Tab) {
             Pressed::Tab
         } else if ch.is_control() || ('\u{f700}'..='\u{f8ff}').contains(&ch) {
-            // Прочие служебные клавиши (Shift, F-клавиши и т. п.) оболочке не нужны.
+            // The shell does not need other service keys (Shift, F keys and so on).
             return None;
         } else {
             Pressed::Char(ch)
@@ -247,7 +247,7 @@ impl Pressed {
     }
 }
 
-/// Показывает состояние в окне и выполняет то, что нужно сделать с самим окном.
+/// Shows the state in the window and does what has to be done with the window itself.
 fn apply(app: &AppWindow, state: &State, outcome: Outcome) {
     publish(app, state);
     match outcome {
@@ -260,12 +260,12 @@ fn apply(app: &AppWindow, state: &State, outcome: Outcome) {
     }
 }
 
-/// Ширина окна в логических пикселях.
+/// Window width in logical pixels.
 fn logical_width(app: &AppWindow) -> f32 {
     app.window().size().width as f32 / app.window().scale_factor()
 }
 
-/// Переносит состояние в свойства окна.
+/// Copies the state into the window properties.
 fn publish(app: &AppWindow, state: &State) {
     let view = state.view(logical_width(app));
     app.set_lane_width(view.lane_width);
@@ -308,36 +308,36 @@ fn publish(app: &AppWindow, state: &State) {
     app.set_show_version(fit.shown >= 3);
 }
 
-/// Ширины частей верхней полосы окна, логические пиксели.
+/// Widths of the parts of the window's top bar, in logical pixels.
 struct Header {
-    /// Надпись «disp» слева.
+    /// The "disp" text on the left.
     title: f32,
-    /// Четыре счётчика с подписями.
+    /// The four counters with their labels.
     badges: f32,
-    /// Те же счётчики со значками вместо подписей.
+    /// The same counters with symbols instead of labels.
     compact: f32,
-    /// Справа по порядку: сортировка, время, версия.
+    /// On the right, in order: sorting, time, version.
     right: [f32; 3],
 }
 
-/// Что помещается в верхнюю полосу.
+/// What fits in the top bar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Fit {
-    /// Счётчики со значками вместо подписей.
+    /// Counters with symbols instead of labels.
     compact: bool,
-    /// Сколько надписей справа показать: сортировка, время, версия — в этом порядке.
+    /// How many texts on the right to show: sorting, time, version, in this order.
     shown: usize,
 }
 
-/// Поля и промежутки полосы: как в разметке (`padding` 12 + 12, `spacing` 8).
+/// Padding and spacing of the bar: as in the markup (`padding` 12 + 12, `spacing` 8).
 const HEADER_PADDING: f32 = 24.0;
 const HEADER_SPACING: f32 = 8.0;
 
-/// Решает, что поместится в полосу окна шириной `width`. Счётчики важнее всего:
-/// сначала справа налево уходят версия, время и сортировка, а если тесно и без них,
-/// подписи счётчиков сжимаются до значков.
+/// Decides what fits in the bar of a window `width` wide. The counters matter most:
+/// first the version, the time and the sorting go, from right to left, and if it is
+/// still too tight without them, the counter labels shrink to symbols.
 fn header_fit(width: f32, header: &Header) -> Fit {
-    // Части полосы: «disp», счётчики, растяжка и показанные надписи справа.
+    // Parts of the bar: "disp", the counters, the stretch and the shown texts on the right.
     let need = |badges: f32, shown: usize| {
         let right: f32 = header.right[..shown].iter().sum();
         HEADER_PADDING + header.title + badges + right + HEADER_SPACING * (2 + shown) as f32
@@ -358,7 +358,7 @@ fn header_fit(width: f32, header: &Header) -> Fit {
 mod tests {
     use super::*;
 
-    /// Полоса, где «disp» — 35, счётчики — 300 (со значками — 150), справа — 90, 50, 80.
+    /// A bar where "disp" is 35, the counters 300 (150 with symbols), the right 90, 50, 80.
     fn header() -> Header {
         Header {
             title: 35.0,
@@ -371,14 +371,15 @@ mod tests {
     #[test]
     fn counters_outlive_everything_else_in_the_header() {
         let fit = |width| header_fit(width, &header());
-        // Всё: 24 + 35 + 300 + 220 + 8 × 5 = 619.
+        // Everything: 24 + 35 + 300 + 220 + 8 × 5 = 619.
         assert_eq!(fit(619.0), Fit { compact: false, shown: 3 });
-        // Уходят версия, время, сортировка.
+        // The version, the time and the sorting go.
         assert_eq!(fit(618.0), Fit { compact: false, shown: 2 });
         assert_eq!(fit(500.0), Fit { compact: false, shown: 1 });
         assert_eq!(fit(400.0), Fit { compact: false, shown: 0 });
-        // Подписи не помещаются и без надписей справа (24 + 35 + 300 + 16 = 375): значки,
-        // и рядом снова есть место для сортировки (24 + 35 + 150 + 90 + 24 = 323).
+        // The labels do not fit even without the texts on the right
+        // (24 + 35 + 300 + 16 = 375): symbols, and beside them there is room for the
+        // sorting again (24 + 35 + 150 + 90 + 24 = 323).
         assert_eq!(fit(374.0), Fit { compact: true, shown: 1 });
         assert_eq!(fit(240.0), Fit { compact: true, shown: 0 });
         assert_eq!(fit(100.0), Fit { compact: true, shown: 0 });

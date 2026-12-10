@@ -1,25 +1,27 @@
-//! Агенты в контейнерах: их видно без хуков и без настройки самих контейнеров.
+//! Agents in containers: they are seen without hooks and without setting up the containers
+//! themselves.
 //!
-//! Хуки сообщают о сессии изнутри агента. В контейнере их обычно нет, а если и есть, то
-//! пишут в каталог состояния контейнера. Наблюдатель смотрит в контейнер снаружи и по
-//! файлам агента узнаёт, что тот делает:
+//! Hooks report a session from inside the agent. A container usually has none, and if it
+//! does, they write to the state directory of the container. The observer looks into the
+//! container from outside and learns from the files of the agent what it is doing:
 //!
-//! - Claude Code ведёт на каждый процесс `~/.claude/sessions/<pid>.json`: номер сессии,
-//!   каталог и `status` — `busy`, `waiting` (причина — в `waitingFor`) или `idle`;
-//! - Codex пишет журнал сессии `~/.codex/sessions/…/rollout-*.jsonl`: ход начался
-//!   (`task_started`) и закончился (`task_complete`). Запросы разрешения в журнал не
-//!   попадают, поэтому Codex, ждущий разрешения, выглядит работающим.
+//! - Claude Code keeps `~/.claude/sessions/<pid>.json` for each process: the session ID,
+//!   the directory and `status`: `busy`, `waiting` (the reason is in `waitingFor`) or `idle`;
+//! - Codex writes the rollout of the session, `~/.codex/sessions/…/rollout-*.jsonl`: a turn
+//!   started (`task_started`) and ended (`task_complete`). Permission requests do not get
+//!   into the rollout, so a Codex that waits for permission looks like it is working.
 //!
-//! Заглянуть в контейнер можно двумя путями. На Linux ядро у контейнера общее с хостом:
-//! его процессы видны в `/proc`, а файлы — через `/proc/<pid>/root`, если агент запущен
-//! от того же пользователя (dev-контейнеры так и делают). Контейнер узнаётся по cgroup
-//! движка (Docker, Podman, containerd, CRI-O), так что агенты в песочницах вроде snap
-//! и flatpak, у которых свои хуки, сюда не попадают. Где так не видно — на macOS, где
-//! контейнеры живут в виртуальной машине, или в контейнере под другим пользователем, —
-//! смотрит сам движок: `docker exec` (или `podman exec`), см. `exec`.
+//! There are two ways to look into a container. On Linux the container shares the kernel
+//! with the host: its processes are seen in `/proc`, and its files through
+//! `/proc/<pid>/root`, if the agent runs as the same user (dev containers do just that). A
+//! container is recognised by the cgroup of its engine (Docker, Podman, containerd, CRI-O),
+//! so agents in sandboxes such as snap and flatpak, which have hooks of their own, do not
+//! get here. Where it cannot be seen this way (on macOS, where containers live in a virtual
+//! machine, or in a container under another user), the engine itself looks: `docker exec`
+//! (or `podman exec`), see `exec`.
 //!
-//! Замеченные перемены становятся теми же событиями, что присылают хуки (`hook::step`):
-//! уведомления, журнал смен статуса и приёмка работают как обычно.
+//! The changes it notices become the same events the hooks send (`hook::step`):
+//! notifications, the journal of status changes and acceptance work as usual.
 
 mod exec;
 
@@ -45,107 +47,111 @@ use crate::store::{self, Store};
 use crate::text::oneline;
 use crate::tr;
 
-/// Как часто смотреть в контейнеры через `/proc` из одного процесса.
+/// How often to look into the containers through `/proc` from one process.
 const EVERY: Duration = Duration::from_secs(2);
-/// Как часто смотреть командой движка: каждый взгляд — запуск `docker exec`.
+/// How often to look with the command of the engine: each look runs `docker exec`.
 const EXEC_EVERY: Duration = Duration::from_secs(5);
-/// Раз в сколько секунд обновлять время у сессии, которая всё ещё работает: иначе через
-/// `DISP_STALE_MIN` минут без событий она числилась бы молчащей.
+/// Every how many seconds to update the time of a session that is still working: otherwise,
+/// after `DISP_STALE_MIN` minutes without events, it would count as silent.
 const TOUCH_SEC: i64 = 60;
-/// Сколько байт с конца журнала читать в поисках промпта, ответа и смены хода.
+/// How many bytes from the end of the log to read in search of the prompt, the answer and a
+/// change of turn.
 const TAIL_BYTES: u64 = 2 * 1024 * 1024;
-/// Сколько байт с конца списка сессий Codex читать в поисках названия.
+/// How many bytes from the end of the list of Codex sessions to read in search of the title.
 const INDEX_BYTES: u64 = 256 * 1024;
-/// События журнала Codex, которые отмечают границы хода.
+/// The events of a Codex rollout that mark the boundaries of a turn.
 const TURN_EVENTS: [&str; 3] = ["task_started", "task_complete", "turn_aborted"];
-/// Префиксы cgroup, по которым узнаётся контейнер: Docker, Podman, containerd, CRI-O.
+/// The cgroup prefixes a container is recognised by: Docker, Podman, containerd, CRI-O.
 const ENGINES: [&str; 4] = ["docker-", "libpod-", "cri-containerd-", "crio-"];
 
-/// Что делает агент, замеченный в контейнере.
+/// What an agent seen in a container is doing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Идёт ход.
+    /// A turn goes on.
     Busy,
-    /// Ждёт человека; причина словами агента (`permission prompt`, `input needed`).
+    /// Waits for a person; the reason in the words of the agent (`permission prompt`,
+    /// `input needed`).
     Waiting(String),
-    /// Хода нет: закончен или ещё не начинался.
+    /// No turn: it is over or has not started yet.
     Idle,
 }
 
-/// Что агент пишет о сессии; пути — внутри контейнера.
+/// What the agent writes about the session; the paths are inside the container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Log {
-    /// Транскрипт Claude Code.
+    /// The transcript of Claude Code.
     Claude { transcript: String },
-    /// Журнал сессии Codex и список названий его сессий.
+    /// The rollout of the Codex session and the list of the titles of its sessions.
     Codex { rollout: String, index: String },
 }
 
-/// Как добраться до файлов контейнера.
+/// How to get to the files of the container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Access {
-    /// Напрямую: корень файловой системы контейнера, как его видно с хоста
+    /// Directly: the root of the file system of the container, as the host sees it
     /// (`/proc/<pid>/root`).
     Root(PathBuf),
-    /// Командой движка: программа `docker` или `podman`.
+    /// With the command of the engine: the program `docker` or `podman`.
     Exec(PathBuf),
 }
 
-/// Сессия агента в контейнере.
+/// A session of an agent in a container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
-    /// Агент: `claude` или `codex`.
+    /// The agent: `claude` or `codex`.
     pub agent: &'static str,
-    /// Идентификатор сессии.
+    /// The ID of the session.
     pub sid: String,
-    /// Каталог сессии внутри контейнера.
+    /// The directory of the session inside the container.
     pub cwd: String,
-    /// Контейнер: первые 12 знаков его идентификатора, как в `docker ps`.
+    /// The container: the first 12 characters of its ID, as in `docker ps`.
     pub container: String,
-    /// Что агент делает.
+    /// What the agent is doing.
     pub state: State,
-    /// Когда агент последний раз писал журнал сессии, unix-секунды. У Codex только это
-    /// и говорит, что ход ещё идёт: журнал не связан с процессом. `None` — за сессией
-    /// стоит проверенный процесс (Claude Code).
+    /// When the agent last wrote the log of the session, in unix seconds. For Codex only
+    /// this tells that the turn still goes on: the rollout is not tied to a process. `None`:
+    /// a checked process stands behind the session (Claude Code).
     pub activity: Option<i64>,
     access: Access,
     log: Log,
 }
 
-/// Промпт, ответ, название сессии и задача: их читаем, только когда что-то изменилось.
+/// The prompt, the answer, the title of the session and the task: they are read only when
+/// something changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Details {
     prompt: Option<String>,
     reply: Option<String>,
     title: Option<String>,
-    /// Задача и ветка git по каталогу сессии.
+    /// The task and the git branch by the directory of the session.
     project: Option<(String, String)>,
 }
 
-/// Что удалось увидеть за один взгляд в контейнеры.
+/// What one look into the containers saw.
 #[derive(Clone, Debug, Default)]
 pub struct Look {
-    /// Замеченные сессии.
+    /// The sessions seen.
     pub seen: Vec<Seen>,
-    /// Смотрели во все контейнеры, кроме `blind`; иначе — только в `inspected`.
+    /// The look went into all containers except `blind`; otherwise only into `inspected`.
     pub everywhere: bool,
-    /// Контейнеры с агентами, в которые заглянуть не удалось.
+    /// The containers with agents that could not be looked into.
     pub blind: HashSet<String>,
-    /// Контейнеры, в которые заглянули командой движка.
+    /// The containers looked into with the command of the engine.
     pub inspected: HashSet<String>,
 }
 
 impl Look {
-    /// Известно ли о контейнере всё: тогда его сессия, которой нет среди замеченных,
-    /// закончилась — агент вышел или контейнер остановлен.
+    /// Whether everything is known about the container. Then a session of it that is not
+    /// among those seen has ended: the agent exited or the container was stopped.
     fn covers(&self, container: &str) -> bool {
         self.inspected.contains(container) || (self.everywhere && !self.blind.contains(container))
     }
 }
 
-/// Смотрит в контейнеры в фоновом потоке, пока жив процесс: значок, панель и окно
-/// не ждут `docker exec`, а перемены видят по файлам сессий, как от хуков. Поток один
-/// на процесс, повторные вызовы ничего не делают.
+/// Looks into the containers in a background thread while the process lives: the icon, the
+/// panel and the window do not wait for `docker exec`, and they see the changes in the files
+/// of the sessions, as from the hooks. There is one thread per process; repeated calls do
+/// nothing.
 pub fn watch(store: Store) {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.set(()).is_err() {
@@ -161,12 +167,13 @@ pub fn watch(store: Store) {
         });
 }
 
-/// Сверяет сессии в контейнерах с файлами диспетчера: перемены записывает и рассылает
-/// о них уведомления, как хук. Из одного процесса — не чаще раза в `EVERY` (командой
-/// движка — раз в `EXEC_EVERY`). `DISP_CONTAINERS=0` выключает наблюдение, `exec` —
-/// смотрит только командой движка. Перед этим закрывает сессии Claude Code, ушедшие
-/// в фон (`crate::handover`), и обновляет списки агентов, которых запустили сессии
-/// (`crate::agents`): об этом хуки тоже не сообщают.
+/// Checks the sessions in the containers against the files of the dispatcher: writes the
+/// changes and sends notifications about them, as the hook does. From one process, at most
+/// once per `EVERY` (with the command of the engine, once per `EXEC_EVERY`).
+/// `DISP_CONTAINERS=0` turns the observer off, `exec` makes it look only with the command of
+/// the engine. Before that, closes the Claude Code sessions that went to the background
+/// (`crate::handover`) and updates the lists of the agents the sessions started
+/// (`crate::agents`): the hooks do not report this either.
 pub fn sync(store: &Store) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     static LAST_EXEC: Mutex<Option<Instant>> = Mutex::new(None);
@@ -186,7 +193,8 @@ pub fn sync(store: &Store) {
     let look = match own {
         Some(own) => {
             let mut look = scan(&Procs::scan(), &own.to_string_lossy());
-            // Агенты, запущенные в контейнере другим пользователем: туда — командой движка.
+            // Agents started in a container by another user: the command of the engine
+            // looks there.
             if !look.blind.is_empty()
                 && due(&LAST_EXEC, EXEC_EVERY)
                 && let Some(engine) = exec::engine()
@@ -202,7 +210,8 @@ pub fn sync(store: &Store) {
             }
             look
         }
-        // macOS: контейнеры в виртуальной машине, их процессов на хосте нет.
+        // macOS: the containers are in a virtual machine, and their processes are not on
+        // the host.
         None => {
             if !due(&LAST_EXEC, EXEC_EVERY) {
                 return;
@@ -216,7 +225,7 @@ pub fn sync(store: &Store) {
     apply(store, &settings, &look, config::now());
 }
 
-/// Прошло ли с прошлого раза `every`; если да, отмечает этот раз.
+/// Whether `every` has passed since the last time; if so, marks this time.
 fn due(last: &Mutex<Option<Instant>>, every: Duration) -> bool {
     let Ok(mut last) = last.lock() else {
         return true;
@@ -228,22 +237,22 @@ fn due(last: &Mutex<Option<Instant>>, every: Duration) -> bool {
     true
 }
 
-/// Сессии агентов во всех контейнерах снимка `procs`. `own_mnt` — своё пространство
-/// имён файловой системы (`mnt:[…]`): процессы в нём — не в контейнере.
+/// The sessions of agents in all containers of the snapshot `procs`. `own_mnt` is our own
+/// file system namespace (`mnt:[…]`): the processes in it are not in a container.
 pub fn scan(procs: &Procs, own_mnt: &str) -> Look {
     let mut look = Look {
         everywhere: true,
         ..Look::default()
     };
-    // Процессы Codex одного контейнера с общим каталогом Codex: сессии у них общие,
-    // а смотреть их стоит с запуска самого раннего.
+    // The Codex processes of one container with a shared Codex directory: they share the
+    // sessions, and those are worth looking at from the start of the earliest process.
     let mut codex: HashMap<(String, String), (i64, PathBuf)> = HashMap::new();
     for proc in procs.list() {
         if proc.comm != "claude" && proc.comm != "codex" {
             continue;
         }
         let dir = procs.dir(proc.pid);
-        // cgroup читается у любого процесса, поэтому контейнер узнаём по ней первой.
+        // The cgroup of any process can be read, so the container is recognised by it first.
         let Some(container) = fs::read_to_string(dir.join("cgroup"))
             .ok()
             .as_deref()
@@ -254,12 +263,12 @@ pub fn scan(procs: &Procs, own_mnt: &str) -> Look {
         match fs::read_link(dir.join("ns/mnt")) {
             Ok(mnt) if mnt.as_os_str() == own_mnt => continue,
             Ok(_) => {}
-            // Агент другого пользователя: о нём ничего не известно, но он есть.
+            // An agent of another user: nothing is known about it, but it is there.
             Err(err) if err.kind() == ErrorKind::PermissionDenied => {
                 look.blind.insert(container);
                 continue;
             }
-            // Процесс успел завершиться.
+            // The process has exited in the meantime.
             Err(_) => continue,
         }
         let root = dir.join("root");
@@ -310,8 +319,8 @@ pub fn scan(procs: &Procs, own_mnt: &str) -> Look {
     look
 }
 
-/// Контейнер процесса по его cgroup: первые 12 знаков идентификатора. `None` — процесс
-/// не в контейнере известного движка.
+/// The container of a process by its cgroup: the first 12 characters of its ID. `None`: the
+/// process is not in a container of a known engine.
 fn container_id(cgroup: &str) -> Option<String> {
     cgroup.lines().find_map(|line| {
         let path = line.splitn(3, ':').nth(2)?;
@@ -327,26 +336,26 @@ fn container_id(cgroup: &str) -> Option<String> {
     })
 }
 
-/// 64 шестнадцатеричных знака: так выглядит идентификатор контейнера.
+/// 64 hexadecimal characters: this is what the ID of a container looks like.
 fn is_container_id(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// Путь внутри контейнера, как его видно с хоста.
+/// A path inside the container, as the host sees it.
 fn inside(root: &Path, path: &str) -> PathBuf {
     root.join(path.trim_start_matches('/'))
 }
 
-/// Номер процесса в его собственном пространстве имён: последний в строке `NSpid`.
+/// The pid of the process in its own namespace: the last one on the `NSpid` line.
 fn ns_pid(proc_dir: &Path) -> Option<u32> {
     let status = fs::read_to_string(proc_dir.join("status")).ok()?;
     let line = status.lines().find(|line| line.starts_with("NSpid:"))?;
     line.split_whitespace().last()?.parse().ok()
 }
 
-/// Номер, каталог и состояние сессии из файла Claude Code `sessions/<pid>.json`.
-/// `start` — время запуска процесса в тиках: файл мог остаться от прежнего процесса
-/// с тем же номером.
+/// The ID, the directory and the state of the session from the Claude Code file
+/// `sessions/<pid>.json`. `start` is the start time of the process in ticks: the file may be
+/// left over from an earlier process with the same pid.
 fn claude_file(text: &str, start: u64) -> Option<(String, String, State)> {
     let file: Map<String, Value> = serde_json::from_str(text).ok()?;
     let recorded = file.get("procStart").and_then(|start| match start {
@@ -378,8 +387,8 @@ fn claude_file(text: &str, start: u64) -> Option<(String, String, State)> {
     Some((sid, cwd, state))
 }
 
-/// Транскрипт сессии Claude Code: `<config>/projects/<каталог>/<сессия>.jsonl`, где
-/// в каталоге всё, кроме латинских букв и цифр, заменено дефисом.
+/// The transcript of a Claude Code session: `<config>/projects/<directory>/<session>.jsonl`,
+/// where everything in the directory but Latin letters and digits is replaced by a hyphen.
 fn claude_log(config: &str, cwd: &str, sid: &str) -> Log {
     let slug: String = cwd
         .chars()
@@ -390,8 +399,8 @@ fn claude_log(config: &str, cwd: &str, sid: &str) -> Log {
     }
 }
 
-/// Сессии Codex с каталогом `home` (путь внутри контейнера с корнем `root`), чьи журналы
-/// менялись с момента `since`.
+/// The Codex sessions with the directory `home` (a path inside the container with the root
+/// `root`) whose rollouts changed since `since`.
 fn codex_sessions(root: &Path, home: &str, since: i64, container: &str) -> Vec<Seen> {
     let index = format!("{home}/session_index.jsonl");
     rollouts(&inside(root, &format!("{home}/sessions")), since)
@@ -417,9 +426,9 @@ fn codex_sessions(root: &Path, home: &str, since: i64, container: &str) -> Vec<S
         .collect()
 }
 
-/// Журналы сессий Codex (`<sessions>/ГГГГ/ММ/ДД/rollout-*.jsonl`), изменённые с `since`.
-/// Смотрятся все дни: каталог назван по дню создания сессии, а продолжить можно и
-/// давнюю.
+/// The rollouts of Codex sessions (`<sessions>/YYYY/MM/DD/rollout-*.jsonl`) changed since
+/// `since`. All days are looked at: the directory is named after the day the session was
+/// created, and an old session can be continued too.
 fn rollouts(sessions: &Path, since: i64) -> Vec<PathBuf> {
     let since_time = UNIX_EPOCH + Duration::from_secs(u64::try_from(since).unwrap_or(0));
     let numbered = |dir: &Path| -> Vec<(u32, PathBuf)> {
@@ -948,22 +957,22 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + of_cycle - 719_468
 }
 
-/// Время изменения файла, unix-секунды.
+/// The time the file was modified, in unix seconds.
 fn modified(path: &Path) -> Option<i64> {
     let time = fs::metadata(path).ok()?.modified().ok()?;
     i64::try_from(time.duration_since(UNIX_EPOCH).ok()?.as_secs()).ok()
 }
 
-/// Первая строка журнала Codex: номер и каталог сессии.
+/// The first line of a Codex rollout: the ID and the directory of the session.
 #[derive(Clone, Debug)]
 struct Meta {
     sid: String,
     cwd: String,
 }
 
-/// Номер и каталог сессии Codex из первой строки журнала. `None` — не журнал сессии или
-/// служебный поток (проверка Guardian, субагент): у них источник — объект, у сессий
-/// человека — строка (`vscode`, `cli`).
+/// The ID and the directory of a Codex session from the first line of its rollout. `None`:
+/// not the rollout of a session, or a service thread (a Guardian check, a subagent): their
+/// source is an object, while that of the sessions of a person is a string (`vscode`, `cli`).
 fn codex_meta(rollout: &Path) -> Option<Meta> {
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<Meta>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -974,7 +983,8 @@ fn codex_meta(rollout: &Path) -> Option<Meta> {
     BufReader::new(File::open(rollout).ok()?)
         .read_line(&mut line)
         .ok()?;
-    // Первая строка ещё не дописана: сессия только создаётся, посмотрим в следующий раз.
+    // The first line is not written in full yet: the session is only being created, so it
+    // is looked at again the next time.
     let first = serde_json::from_str::<Value>(&line).ok()?;
     let meta = (|| {
         let payload = first.get("payload")?;
@@ -995,7 +1005,7 @@ fn codex_meta(rollout: &Path) -> Option<Meta> {
     meta
 }
 
-/// Дочерний агент Codex: первая строка его журнала.
+/// A child agent of Codex: the first line of its rollout.
 #[derive(Clone, Debug)]
 struct Child {
     id: String,
@@ -1005,11 +1015,11 @@ struct Child {
     started: i64,
 }
 
-/// Дочерние агенты сессий Codex `parents` (номер сессии → начало её хода) по
-/// журналам в каталоге `sessions`. Первая строка журнала агента ссылается на родительскую
-/// сессию: `source.subagent.thread_spawn.parent_thread_id`. Служебные потоки Codex
-/// (проверки Guardian) агентами сессии не считаются. Агент работает, пока в его журнале
-/// идёт ход и журнал менялся не дольше `stale` секунд назад.
+/// The child agents of the Codex sessions `parents` (session ID → the start of its turn) by
+/// the rollouts in the directory `sessions`. The first line of the rollout of an agent refers
+/// to the parent session: `source.subagent.thread_spawn.parent_thread_id`. The service threads
+/// of Codex (Guardian checks) do not count as agents of the session. An agent works while a
+/// turn goes on in its rollout and the rollout changed no more than `stale` seconds ago.
 pub(crate) fn codex_children(
     sessions: &Path,
     parents: &HashMap<String, i64>,
@@ -1017,8 +1027,8 @@ pub(crate) fn codex_children(
     stale: i64,
 ) -> HashMap<String, Vec<SubAgent>> {
     let mut out: HashMap<String, Vec<SubAgent>> = HashMap::new();
-    // Работающий агент мог начаться и до нынешнего хода родителя: смотрим и всё окно,
-    // в котором он ещё может считаться работающим.
+    // A working agent may have started before the current turn of the parent too: the whole
+    // window in which it may still count as working is looked at as well.
     let Some(since) = parents.values().min().map(|&turn| turn.min(now - stale)) else {
         return out;
     };
@@ -1049,7 +1059,8 @@ pub(crate) fn codex_children(
     out
 }
 
-/// Дочерний агент Codex по первой строке журнала; `None` — журнал не дочернего агента.
+/// A child agent of Codex by the first line of its rollout; `None`: not the rollout of a
+/// child agent.
 fn codex_child(rollout: &Path) -> Option<Child> {
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<Child>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -1064,7 +1075,7 @@ fn codex_child(rollout: &Path) -> Option<Child> {
     BufReader::new(File::open(rollout).ok()?)
         .read_line(&mut line)
         .ok()?;
-    // Первая строка ещё не дописана: посмотрим в следующий раз.
+    // The first line is not written in full yet: it is looked at again the next time.
     let first = serde_json::from_str::<Value>(&line).ok()?;
     let child = (|| {
         if first.get("type")? != "session_meta" {
@@ -1082,7 +1093,8 @@ fn codex_child(rollout: &Path) -> Option<Child> {
                 .unwrap_or_default()
                 .to_string()
         };
-        // Путь агента в дереве: `/root` — сама сессия, `/root/errors` — агент «errors».
+        // The path of the agent in the tree: `/root` is the session itself, `/root/errors`
+        // the agent "errors".
         let path = text(spawn, "agent_path");
         let task = path.strip_prefix("/root/").unwrap_or(&path).to_string();
         let name = [text(spawn, "agent_nickname"), text(spawn, "agent_role")]
@@ -1108,8 +1120,9 @@ fn codex_child(rollout: &Path) -> Option<Child> {
     child
 }
 
-/// Идёт ли ход в сессии Codex: последнее из `task_started`, `task_complete`,
-/// `turn_aborted` в журнале. Пока журнал не менялся, ответ берётся из памяти.
+/// Whether a turn goes on in a Codex session: the last of `task_started`, `task_complete`,
+/// `turn_aborted` in the rollout. While the rollout has not changed, the answer is taken
+/// from memory.
 fn codex_state(rollout: &Path) -> State {
     type Stamp = (u64, SystemTime);
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, (Stamp, State)>>> =
@@ -1127,7 +1140,7 @@ fn codex_state(rollout: &Path) -> State {
         return state;
     }
     let (lines, whole) = tail_lines(rollout, TAIL_BYTES);
-    // Слова могут встретиться и в тексте сообщения: событием считается только тип.
+    // The words may also occur in the text of a message: only the type counts as an event.
     let last = lines.iter().rev().find_map(|line| {
         TURN_EVENTS
             .iter()
@@ -1143,19 +1156,21 @@ fn codex_state(rollout: &Path) -> State {
     state
 }
 
-/// Состояние сессии Codex по последнему событию хода; `whole` — журнал прочитан целиком.
+/// The state of a Codex session by the last turn event; `whole`: the rollout was read in
+/// full.
 fn turn_state(last: Option<&str>, whole: bool) -> State {
     match last {
         Some("task_started") => State::Busy,
         Some(_) => State::Idle,
-        // Хвост журнала без смены хода: ход идёт так долго, что журнал вырос дальше
-        // прочитанного. Журнал без единого хода — сессия только открыта.
+        // The tail of the rollout has no change of turn: the turn goes on so long that the
+        // rollout grew past what was read. A rollout without a single turn: the session has
+        // just opened.
         None if !whole => State::Busy,
         None => State::Idle,
     }
 }
 
-/// Тип события Codex в строке журнала (`event_msg` с `payload.type`).
+/// The type of the Codex event in a line of the rollout (`event_msg` with `payload.type`).
 fn event_kind(line: &str) -> Option<String> {
     let record: Value = serde_json::from_str(line).ok()?;
     if record.get("type")? != "event_msg" {
@@ -1164,8 +1179,8 @@ fn event_kind(line: &str) -> Option<String> {
     Some(record.get("payload")?.get("type")?.as_str()?.to_string())
 }
 
-/// Строки из последних `bytes` байт файла, без первой неполной; и прочитан ли файл
-/// целиком.
+/// The lines from the last `bytes` bytes of the file, without the first incomplete one; and
+/// whether the file was read in full.
 pub(crate) fn tail_lines(path: &Path, bytes: u64) -> (Vec<String>, bool) {
     let Ok(mut file) = File::open(path) else {
         return (Vec::new(), true);
@@ -1190,7 +1205,8 @@ pub(crate) fn tail_lines(path: &Path, bytes: u64) -> (Vec<String>, bool) {
 }
 
 impl Seen {
-    /// Промпт, ответ, название и задача сессии из того, что пишет агент.
+    /// The prompt, the answer, the title and the task of the session from what the agent
+    /// writes.
     fn details(&self) -> Details {
         match &self.access {
             Access::Root(root) => {
@@ -1209,8 +1225,8 @@ impl Seen {
 }
 
 impl Log {
-    /// Промпт, ответ и название сессии; `read` отдаёт строки из конца файла контейнера,
-    /// не больше заданного числа байт.
+    /// The prompt, the answer and the title of the session; `read` gives the lines from the
+    /// end of a file of the container, no more than the given number of bytes.
     fn details(&self, sid: &str, read: impl Fn(&str, u64) -> Vec<String>) -> Details {
         match self {
             Log::Claude { transcript } => claude_details(&read(transcript, TAIL_BYTES)),
@@ -1223,8 +1239,8 @@ impl Log {
     }
 }
 
-/// Последний промпт, последний ответ и название из строк транскрипта Claude Code:
-/// записи `last-prompt`, `assistant` и `ai-title`.
+/// The last prompt, the last answer and the title from the lines of a Claude Code
+/// transcript: the records `last-prompt`, `assistant` and `ai-title`.
 fn claude_details(lines: &[String]) -> Details {
     let mut details = Details::default();
     for line in lines.iter().rev() {
@@ -1259,8 +1275,8 @@ fn claude_details(lines: &[String]) -> Details {
     details
 }
 
-/// Последний промпт и последний ответ из строк журнала Codex, название — из строк списка
-/// его сессий.
+/// The last prompt and the last answer from the lines of a Codex rollout, the title from the
+/// lines of the list of its sessions.
 fn codex_details(rollout: &[String], index: &[String], sid: &str) -> Details {
     let mut details = Details::default();
     for line in rollout.iter().rev() {
@@ -1279,8 +1295,8 @@ fn codex_details(rollout: &[String], index: &[String], sid: &str) -> Details {
             Some("task_complete") if details.reply.is_none() => {
                 details.reply = text_field(&payload, "last_agent_message");
             }
-            // Сообщения от имени человека, которые подставляет сам Codex (окружение,
-            // AGENTS.md), начинаются с разметки — их пропускаем.
+            // The messages on behalf of the person that Codex itself puts in (the
+            // environment, AGENTS.md) start with markup: they are skipped.
             Some("message")
                 if details.prompt.is_none()
                     && payload.get("role").and_then(Value::as_str) == Some("user") =>
@@ -1305,7 +1321,7 @@ fn codex_details(rollout: &[String], index: &[String], sid: &str) -> Details {
     details
 }
 
-/// Непустое строковое поле одной строкой.
+/// A non-empty string field, as one line.
 fn text_field(record: &Value, key: &str) -> Option<String> {
     record
         .get(key)
@@ -1314,7 +1330,7 @@ fn text_field(record: &Value, key: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
-/// Текст сообщения: строка или текстовые части списка.
+/// The text of a message: a string, or the text parts of a list.
 fn texts(content: &Value) -> Option<String> {
     let text = match content {
         Value::String(text) => text.clone(),
@@ -1328,10 +1344,10 @@ fn texts(content: &Value) -> Option<String> {
     Some(oneline(&text)).filter(|text| !text.is_empty())
 }
 
-/// Применяет взгляд в контейнеры к хранилищу: перемены записывает как события хуков,
-/// сессии, которых больше нет, закрывает. Возвращает, сколько записей изменилось.
+/// Applies a look into the containers to the store: writes the changes as hook events and
+/// closes the sessions that are gone. Returns how many records changed.
 pub fn apply(store: &Store, settings: &Settings, look: &Look, now: i64) -> usize {
-    // Одна сессия в двух процессах (окно VS Code открыли заново) учитывается раз.
+    // One session in two processes (the VS Code window was opened again) counts once.
     let mut known = HashSet::new();
     let seen: Vec<&Seen> = look
         .seen
@@ -1361,8 +1377,8 @@ pub fn apply(store: &Store, settings: &Settings, look: &Look, now: i64) -> usize
     changed
 }
 
-/// Какое событие хука означает перемену от записи `old` к состоянию `state`.
-/// `None` — перемены нет.
+/// Which hook event means the change from the record `old` to the state `state`.
+/// `None`: there is no change.
 fn action_for(old: Option<&Session>, state: &State) -> Option<Action> {
     let Some(old) = old else {
         return Some(match state {
@@ -1372,7 +1388,7 @@ fn action_for(old: Option<&Session>, state: &State) -> Option<Action> {
         });
     };
     match state {
-        // Ожидание кончилось — ход идёт дальше; иначе это новый ход.
+        // The wait is over: the turn goes on; otherwise this is a new turn.
         State::Busy => match old.status {
             Status::Working if !old.ended => None,
             Status::Waiting | Status::Working => Some(Action::Tool),
@@ -1381,13 +1397,13 @@ fn action_for(old: Option<&Session>, state: &State) -> Option<Action> {
         State::Waiting(_) => (old.status != Status::Waiting || old.ended).then_some(Action::Notice),
         State::Idle => match old.status {
             Status::Working | Status::Waiting => Some(Action::Stop),
-            // Сессию открыли снова (окно перезагрузили): она снова на виду.
+            // The session was opened again (the window was reloaded): it is in sight again.
             _ => old.ended.then_some(Action::Start),
         },
     }
 }
 
-/// Данные события, как их прислал бы хук.
+/// The data of the event, as a hook would send them.
 fn payload(action: Action, state: &State, details: &Details) -> Map<String, Value> {
     let mut payload = Map::new();
     let mut put = |key: &str, value: &str| {
@@ -1414,7 +1430,7 @@ fn payload(action: Action, state: &State, details: &Details) -> Map<String, Valu
     payload
 }
 
-/// Чего ждёт агент, для колонки «ЧТО».
+/// What the agent waits for, for the WHAT column.
 fn waiting_detail(reason: &str) -> String {
     match reason {
         "permission prompt" | "" => tr!("permission", "разрешение", "дозвіл"),
@@ -1424,24 +1440,25 @@ fn waiting_detail(reason: &str) -> String {
     }
 }
 
-/// Где идёт сессия: контейнер по первым восьми знакам идентификатора.
+/// Where the session runs: the container, by the first eight characters of its ID.
 fn place(container: &str) -> String {
     let id = container.get(..8).unwrap_or(container);
     tr!("container {id}", "контейнер {id}", "контейнер {id}")
 }
 
-/// Записывает перемену в сессии `seen`, если она есть.
+/// Writes the change in the session `seen`, if there is one.
 fn update(store: &Store, settings: &Settings, seen: &Seen, now: i64) -> Result<bool> {
     let file = store.session_file(seen.agent, &seen.sid);
     let before = store::read_session(&file);
-    // Сессию уже ведут хуки (у контейнера общий с хостом каталог состояния): не вмешиваемся.
+    // The hooks already keep the session (the container shares the state directory with the
+    // host): it is left alone.
     if before.as_ref().is_some_and(|old| old.container.is_none()) {
         return Ok(false);
     }
     let Some(planned) = action_for(before.as_ref(), &seen.state) else {
         return touch(store, &file, before.as_ref(), seen, now);
     };
-    // Транскрипт и git читаем до блокировки: это самое долгое.
+    // The transcript and git are read before the lock: this takes the longest.
     let details = seen.details();
     let fresh = before.is_none() || matches!(planned, Action::Start | Action::Prompt);
     let (task, branch) = if fresh {
@@ -1467,12 +1484,14 @@ fn update(store: &Store, settings: &Settings, seen: &Seen, now: i64) -> Result<b
         auto_ok_on_exit: false,
         agent_title: details.title.clone(),
         process: None,
-        // Транскрипт лежит внутри контейнера: передачу в фон там не отслеживаем.
+        // The transcript is inside the container: a hand-over to the background is not
+        // tracked there.
         transcript: String::new(),
         waiting_agents: 0,
     };
     let lock = store.lock();
-    // Перемену мог уже записать другой процесс: значок и панель смотрят независимо.
+    // Another process may have written the change already: the icon and the panel look on
+    // their own.
     let old = store::read_session(&file);
     let Some(action) = action_for(old.as_ref(), &seen.state) else {
         return Ok(false);
@@ -1495,9 +1514,10 @@ fn update(store: &Store, settings: &Settings, seen: &Seen, now: i64) -> Result<b
     Ok(true)
 }
 
-/// Работающей сессии обновляет время раз в `TOUCH_SEC`: агент занят, хотя перемен нет.
-/// Сессия Codex живёт, пока пишется её журнал: время берётся по нему, и сессия, чей
-/// агент пропал, со временем становится молчащей, а не работает вечно.
+/// Updates the time of a working session once per `TOUCH_SEC`: the agent is busy, though
+/// nothing changes. A Codex session lives while its rollout is being written: the time is
+/// taken from it, and a session whose agent is gone becomes silent in time rather than
+/// working forever.
 fn touch(
     store: &Store,
     file: &Path,
@@ -1521,8 +1541,8 @@ fn touch(
     Ok(true)
 }
 
-/// Закрывает сессию из контейнера, которой больше не видно: процесс агента завершился
-/// или контейнер остановлен.
+/// Closes a session from a container that is no longer seen: the process of the agent
+/// exited or the container was stopped.
 fn end(store: &Store, settings: &Settings, file: &Path, now: i64) -> Result<bool> {
     let lock = store.lock();
     let Some(old) = store::read_session(file).filter(|old| !old.ended && old.container.is_some())

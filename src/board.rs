@@ -1,7 +1,7 @@
-//! Доска: сессии, подготовленные к показу, и действия человека над ними.
+//! The board: sessions prepared for display, and what a person does with them.
 //!
-//! Этим пользуются и команды (`disp ls`, `disp ok`), и живая панель (`disp watch`),
-//! поэтому правила отбора, сортировки и приёмки записаны один раз.
+//! Both the commands (`disp ls`, `disp ok`) and the live panel (`disp watch`) use it,
+//! so the rules of filtering, sorting and acceptance are written once.
 
 use std::cmp::Ordering;
 use std::fs::{self, File};
@@ -17,11 +17,11 @@ use crate::store::{self, JournalEvent, Store};
 use crate::text::{age, dur, home_relative, local_time, unmarked};
 use crate::{t, tr};
 
-/// Сколько секунд простаивающая сессия остаётся в таблице.
+/// How many seconds an idle session stays in the table.
 const IDLE_VISIBLE_SEC: i64 = 43_200;
 
-/// Уточняет по процессам агентов молчащие строки и те, что ждут фоновой работы.
-/// `/proc` смотрится, только если такие строки есть.
+/// Settles the quiet rows and the rows that wait for background work by the processes of
+/// their agents. `/proc` is looked at only if there are such rows.
 fn settle_quiet(rows: &mut [Row], now: i64) {
     let quiet: Vec<usize> = (0..rows.len())
         .filter(|index| matches!(rows[*index].view, View::Quiet | View::Background))
@@ -36,23 +36,23 @@ fn settle_quiet(rows: &mut [Row], now: i64) {
     }
 }
 
-/// Сессия вместе с тем, что вычисляется для показа.
+/// A session together with what is computed for display.
 #[derive(Clone, Debug)]
 pub struct Row {
-    /// Файл сессии.
+    /// The session file.
     pub path: PathBuf,
-    /// Запись о сессии.
+    /// The session record.
     pub session: Session,
-    /// Короткий идентификатор.
+    /// The short id.
     pub sid: String,
-    /// Вид на доске.
+    /// The view on the board.
     pub view: View,
-    /// Что показала проверка процессов молчащей сессии: идущая команда или закрытый агент.
+    /// What the process check of a quiet session showed: a running command or a closed agent.
     pub note: Option<String>,
 }
 
 impl Row {
-    /// Готовит сессию к показу в момент `now`.
+    /// Prepares a session for display at the moment `now`.
     pub fn new(path: PathBuf, session: Session, now: i64, stale_min: i64) -> Self {
         let sid = session.short_id();
         let view = session.view(now, stale_min);
@@ -65,11 +65,12 @@ impl Row {
         }
     }
 
-    /// Уточняет вид сессии по её процессам (`procs::Activity`).
+    /// Settles the view of the session by its processes (`procs::Activity`).
     ///
-    /// Молчащая: идёт команда — сессия работает, агента нет — прервана, агент жив без
-    /// команд — завис. Ждущая фоновой работы: идёт команда — это она, видно какая; агента
-    /// нет — прервана. Жив без команд — значит, ждёт не команду, а агентов или монитор.
+    /// Quiet: a command is running, so the session works; no agent, so it is lost; the agent
+    /// is alive with no commands, so it is stuck. Waiting for background work: a command is
+    /// running, so that is the work, and it shows which; no agent, so it is lost. Alive with
+    /// no commands means it waits not for a command but for agents or a monitor.
     pub fn settle(&mut self, activity: &Activity, now: i64) {
         if self.view == View::Background {
             match activity {
@@ -107,12 +108,13 @@ impl Row {
         }
     }
 
-    /// Ключ строки, не меняющийся при пересортировке: агент и полный id сессии.
+    /// The key of the row, which does not change on re-sorting: the agent and the full
+    /// session id.
     pub fn key(&self) -> String {
         format!("{}-{}", self.session.agent, self.session.session_id)
     }
 
-    /// Колонка «ГДЕ»: место сессии, а для закрытой — пометка об этом.
+    /// The WHERE column: the place of the session, or a mark for a closed one.
     pub fn place(&self) -> &str {
         if self.session.ended {
             t!("closed", "закрыта", "закрита")
@@ -121,7 +123,7 @@ impl Row {
         }
     }
 
-    /// Колонка «ЧТО»: уточнение к статусу и название.
+    /// The WHAT column: the status detail and the title.
     pub fn what(&self) -> String {
         let s = &self.session;
         let detail = [self.note.as_deref().unwrap_or_default(), s.detail.as_str()]
@@ -136,7 +138,7 @@ impl Row {
         }
     }
 
-    /// Колонка «ПОДЗ»: `1/3` — подзадачи, `а2` — работающие агенты, `ф1` — фоновые задачи.
+    /// The SUB column: `1/3` subtasks, `a2` running agents, `b1` background tasks.
     pub fn subtasks(&self) -> String {
         let s = &self.session;
         let mut out = if s.subtasks.is_empty() {
@@ -145,13 +147,13 @@ impl Row {
             let done = s.subtasks.values().filter(|task| task.d).count();
             format!("{done}/{}", s.subtasks.len())
         };
-        // Агентов видно по их файлам, а начатых и законченных — ещё и по событиям хука.
+        // Agents show in their files, and the started and finished ones in hook events too.
         let running = s.agents.iter().filter(|agent| agent.running).count();
         let count = running.max(usize::try_from(s.subagents).unwrap_or(0));
         if count > 0 {
             out.push_str(&tr!(" a{count}", " а{count}", " а{count}"));
         }
-        // Фоновые агенты уже посчитаны выше: фоновые задачи тогда — они же.
+        // Background agents are already counted above: the background tasks are then the same.
         let background_agents = s.agents.iter().any(|agent| agent.background);
         if s.bg > 0 && !background_agents {
             let count = s.bg;
@@ -160,8 +162,8 @@ impl Row {
         out
     }
 
-    /// Строки работающих агентов сессии для показа под её строкой: не больше
-    /// `AGENT_LINES`; если агентов больше, последняя строка говорит, сколько ещё.
+    /// Lines of the running agents of the session to show under its row: at most
+    /// `AGENT_LINES`; if there are more agents, the last line says how many more.
     pub fn agent_lines(&self, now: i64) -> Vec<String> {
         let running: Vec<&SubAgent> = self
             .session
@@ -185,8 +187,8 @@ impl Row {
         lines
     }
 
-    /// Колонка «ЧТО» для панели, с пометкой о приёмке. У сессии без названия показывается
-    /// последний промпт, а если и его нет — начало последнего ответа.
+    /// The WHAT column for the panel, with a mark of acceptance. A session without a title
+    /// shows its last prompt, or, if there is none either, the start of its last reply.
     pub fn headline(&self) -> String {
         let s = &self.session;
         let filled = |text: &Option<String>| text.clone().filter(|text| !text.is_empty());
@@ -207,7 +209,7 @@ impl Row {
         }
     }
 
-    /// Строка для сообщений о приёмке: задача, агент и название.
+    /// A line for acceptance messages: the task, the agent and the title.
     pub fn summary(&self) -> String {
         let s = &self.session;
         format!(
@@ -218,43 +220,45 @@ impl Row {
         )
     }
 
-    /// Идёт ли в сессии работа: такую нельзя убрать из списка без явного подтверждения.
-    /// Сессия, агента которой больше нет (проверка процессов), не работает.
+    /// Whether work is going on in the session: such a session cannot be removed from the
+    /// list without explicit confirmation. A session whose agent is gone (the process check)
+    /// is not working.
     pub fn is_active(&self) -> bool {
         let s = &self.session;
         matches!(s.status, Status::Working | Status::Waiting) && !s.ended && self.view != View::Lost
     }
 }
 
-/// Место без слова `zellij:`: в узкой колонке важны сессия и номер панели.
+/// The place without the word `zellij:`: in a narrow column the session and the pane number
+/// matter.
 pub fn short_place(place: &str) -> &str {
     place.strip_prefix("zellij:").unwrap_or(place)
 }
 
-/// Чем выделить поле подробностей сессии.
+/// How to highlight a field of the session details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
-    /// Обычный текст.
+    /// Plain text.
     Plain,
-    /// Цветом статуса сессии.
+    /// In the colour of the session status.
     Status,
-    /// Приглушённо: служебное или уже сделанное.
+    /// Muted: auxiliary or already done.
     Muted,
 }
 
-/// Поле подробностей сессии: название и значение.
+/// A field of the session details: a name and a value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Detail {
-    /// Название поля; пусто у продолжения предыдущего (строки подзадач).
+    /// The name of the field; empty for a continuation of the previous one (subtask lines).
     pub key: &'static str,
-    /// Значение.
+    /// The value.
     pub value: String,
-    /// Как выделить значение.
+    /// How to highlight the value.
     pub tone: Tone,
 }
 
-/// Подробности сессии для показа: статус, название, промпт, ответ, каталоги, времена,
-/// подзадачи. Пустые поля пропущены.
+/// The session details for display: status, title, prompt, reply, directories, times,
+/// subtasks. Empty fields are left out.
 pub fn details(row: &Row, now: i64) -> Vec<Detail> {
     let s = &row.session;
     let mut out = Vec::new();
@@ -286,8 +290,8 @@ pub fn details(row: &Row, now: i64) -> Vec<Detail> {
         field(t!("reply", "ответ", "відповідь"), reply.to_string(), Tone::Plain);
     }
     field(t!("where", "где", "де"), or_question(&s.place).to_string(), Tone::Plain);
-    // «Каталог» — тот, по которому названа задача: проект, над которым агент работает,
-    // а если отдельного проекта нет — каталог запуска. Остальное показываем, когда отличается.
+    // "directory" is the one the task is named after: the project the agent works on, or
+    // the launch directory if there is no separate project. The others show when they differ.
     let root = s.root.as_deref().unwrap_or(&s.cwd);
     let home = s.project.as_deref().unwrap_or(root);
     field(t!("directory", "каталог", "каталог"), home_relative(home), Tone::Plain);
@@ -363,11 +367,11 @@ pub fn details(row: &Row, now: i64) -> Vec<Detail> {
     out
 }
 
-/// Сколько работающих агентов показывать строками под сессией.
+/// How many running agents to show as lines under the session.
 pub const AGENT_LINES: usize = 4;
 
-/// Агент одной строкой: `● general-purpose: Survey wiki · 7м`. У работающего — сколько он
-/// работает, у закончившего — сколько работал.
+/// An agent in one line: `● general-purpose: Survey wiki · 7m`. For a running agent, how
+/// long it has been working; for a finished one, how long it worked.
 pub fn agent_text(agent: &SubAgent, now: i64) -> String {
     let mark = if agent.running { "●" } else { "✓" };
     let kind = if agent.kind.is_empty() {
@@ -384,29 +388,29 @@ pub fn agent_text(agent: &SubAgent, now: i64) -> String {
     }
 }
 
-/// Текст или знак вопроса, если текста нет.
+/// The text, or a question mark if there is no text.
 pub fn or_question(text: &str) -> &str {
     if text.is_empty() { "?" } else { text }
 }
 
-/// Поле, по которому отсортирован список сессий.
+/// The field the session list is sorted by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SortKey {
-    /// По статусу: требующие человека, работающие, простаивающие, готовые.
+    /// By status: those that need a person, working, idle, done.
     #[default]
     Status,
-    /// По имени агента.
+    /// By agent name.
     Agent,
-    /// По имени задачи.
+    /// By task name.
     Task,
-    /// По месту: сессия zellij и номер панели.
+    /// By place: the zellij session and the pane number.
     Place,
-    /// По возрасту: сначала те, у кого событие было недавно.
+    /// By age: those with a recent event first.
     Age,
 }
 
 impl SortKey {
-    /// Следующее поле по кругу, в порядке колонок таблицы.
+    /// The next field in a cycle, in the order of the table columns.
     pub fn next(self) -> SortKey {
         match self {
             SortKey::Status => SortKey::Agent,
@@ -417,7 +421,7 @@ impl SortKey {
         }
     }
 
-    /// Название поля для сообщений.
+    /// The name of the field for messages.
     pub fn title(self) -> &'static str {
         match self {
             SortKey::Status => t!("status", "статус", "статус"),
@@ -429,29 +433,29 @@ impl SortKey {
     }
 }
 
-/// Порядок строк списка: поле и направление.
+/// The order of the list rows: a field and a direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sort {
-    /// Поле сортировки.
+    /// The sort field.
     pub key: SortKey,
-    /// Обратный порядок.
+    /// Reverse order.
     pub reversed: bool,
 }
 
 impl Sort {
-    /// Поле и направление словами: `задача ▲`, `возраст ▼`.
+    /// The field and the direction in words: `task ▲`, `age ▼`.
     pub fn label(self) -> String {
         format!("{} {}", self.key.title(), self.arrow())
     }
 
-    /// Стрелка направления: `▲` — прямой порядок, `▼` — обратный.
+    /// The arrow of the direction: `▲` for normal order, `▼` for reverse.
     pub fn arrow(self) -> char {
         if self.reversed { '▼' } else { '▲' }
     }
 }
 
-/// Сортирует строки. При равенстве по выбранному полю строки идут по статусу,
-/// а внутри статуса — самое давнее выше.
+/// Sorts the rows. Rows equal by the chosen field go by status, and within a status the
+/// oldest is higher.
 pub fn sort_rows(rows: &mut [Row], sort: Sort) {
     rows.sort_by(|a, b| {
         let primary = match sort.key {
@@ -472,8 +476,8 @@ fn lowercase(text: &str) -> String {
     text.to_lowercase()
 }
 
-/// Ключ сортировки по месту: панели zellij по сессии и номеру (номер — как число,
-/// чтобы `#10` шла после `#9`), затем прочие места по алфавиту, в конце закрытые сессии.
+/// The sort key by place: zellij panes by session and number (the number as a number, so
+/// that `#10` comes after `#9`), then other places alphabetically, closed sessions last.
 fn place_key(row: &Row) -> (u8, String, u64, String) {
     if row.session.ended {
         return (2, String::new(), 0, String::new());
@@ -489,21 +493,21 @@ fn place_key(row: &Row) -> (u8, String, u64, String) {
     }
 }
 
-/// Сводка по строкам доски для верхней строки.
+/// A summary of the board rows for the top line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
-    /// Требуют человека: ждут, сбой, прерваны, зависли.
+    /// Need a person: waiting, failed, lost, stuck.
     pub attention: usize,
-    /// Закончены, но ещё не убраны из списка.
+    /// Done, but not yet removed from the list.
     pub done: usize,
-    /// Работают.
+    /// Working.
     pub working: usize,
-    /// Числятся работающими, давно молчат, и проверить, что с ними, нельзя.
+    /// Listed as working and silent for a long time, with no way to check what is with them.
     pub quiet: usize,
 }
 
 impl Counts {
-    /// Считает сводку по строкам.
+    /// Counts the summary of the rows.
     pub fn of<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Self {
         let views: Vec<View> = rows.into_iter().map(|row| row.view).collect();
         let count = |wanted: &[View]| views.iter().filter(|view| wanted.contains(view)).count();
@@ -515,13 +519,14 @@ impl Counts {
         }
     }
 
-    /// Сводка одной строкой, в порядке таблицы: ждут тебя, работают, молчат, готово.
+    /// The summary in one line, in the order of the table: waiting for you, working, quiet,
+    /// done.
     pub fn line(&self) -> String {
         self.line_with_idle(0)
     }
 
-    /// Сводка одной строкой, и с простаивающими, если они есть: между молчащими
-    /// и готовыми, где они стоят и в таблице.
+    /// The summary in one line, with the idle ones if there are any: between quiet and done,
+    /// where they also stand in the table.
     pub fn line_with_idle(&self, idle: usize) -> String {
         let idle = if idle > 0 {
             tr!(" · idle: {idle}", " · простой: {idle}", " · простій: {idle}")
@@ -542,19 +547,19 @@ impl Counts {
     }
 }
 
-/// Открытое хранилище, настройки и текущее время: то, с чего начинает каждая команда.
+/// The open store, the settings and the current time: what every command starts with.
 #[derive(Clone, Debug)]
 pub struct Board {
-    /// Файлы состояния.
+    /// The state files.
     pub store: Store,
-    /// Настройки.
+    /// The settings.
     pub settings: Settings,
-    /// Текущее время в unix-секундах.
+    /// The current time in unix seconds.
     pub now: i64,
 }
 
 impl Board {
-    /// Открывает хранилище по переменным окружения и читает настройки.
+    /// Opens the store from the environment variables and reads the settings.
     pub fn load() -> Self {
         let store = Store::new(Paths::from_env());
         let settings = Settings::load(&store.paths.conf_file);
@@ -565,19 +570,19 @@ impl Board {
         }
     }
 
-    /// Через сколько минут молчания работающая сессия считается молчащей.
+    /// After how many minutes of silence a working session counts as quiet.
     pub fn stale_min(&self) -> i64 {
         self.settings.int("DISP_STALE_MIN", 30)
     }
 
-    /// Готовит одну сессию к показу.
+    /// Prepares one session for display.
     pub fn row(&self, path: PathBuf, session: Session) -> Row {
         Row::new(path, session, self.now, self.stale_min())
     }
 
-    /// Сессия из файла `path`, заново прочитанная под блокировкой хранилища: между показом
-    /// и действием человека файл мог изменить хук. Блокировка держится, пока жив первый
-    /// элемент результата. `None`, если файла уже нет.
+    /// The session from the file `path`, read again under the store lock: between the display
+    /// and the person's action the hook may have changed the file. The lock is held while the
+    /// first element of the result lives. `None` if the file is gone.
     pub fn fresh(&self, path: &Path) -> Option<(Option<File>, Row)> {
         let lock = self.store.lock();
         let session = store::read_session(path)?;
@@ -586,7 +591,7 @@ impl Board {
         Some((lock, row))
     }
 
-    /// Все сессии в порядке имён файлов; молчащие уточнены по процессам.
+    /// All sessions in the order of file names; quiet ones settled by their processes.
     pub fn rows(&self) -> Vec<Row> {
         let mut rows: Vec<Row> = self
             .store
@@ -598,9 +603,9 @@ impl Board {
         rows
     }
 
-    /// Строки доски, отсортированные по статусу: сверху то, что требует человека,
-    /// затем работающие, в конце готовые; внутри группы — самое давнее.
-    /// Без `all` скрыты убранные сессии и давно простаивающие.
+    /// The board rows sorted by status: on top what needs a person, then the working ones,
+    /// done ones last; within a group, the oldest first.
+    /// Without `all`, removed sessions and those idle for a long time are hidden.
     pub fn visible(&self, all: bool) -> Vec<Row> {
         let mut rows = self.rows();
         if !all {
@@ -616,19 +621,21 @@ impl Board {
     }
 }
 
-/// Чем закончилась попытка принять результат.
+/// How an attempt to accept the result ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Accepted {
-    /// Сессия убрана из списка, запись сохранена.
+    /// The session is removed from the list and the record is saved.
     Yes,
-    /// Сессия ещё работает или ждёт человека; без `force` она не принимается.
+    /// The session is still working or waiting for a person; without `force` it is not
+    /// accepted.
     StillActive,
 }
 
-/// Принимает результат сессии. Активную сессию принять нельзя: она исчезла бы из списка,
-/// пока ещё работает или ждёт человека; `force` снимает это ограничение.
+/// Accepts the result of a session. An active session cannot be accepted: it would vanish
+/// from the list while it is still working or waiting for a person; `force` lifts this
+/// restriction.
 ///
-/// Вызывающий держит блокировку хранилища и передаёт только что прочитанную строку.
+/// The caller holds the store lock and passes a row it has just read.
 pub fn accept(row: &mut Row, now: i64, force: bool) -> Result<Accepted> {
     if !force && row.is_active() {
         return Ok(Accepted::StillActive);
@@ -639,43 +646,44 @@ pub fn accept(row: &mut Row, now: i64, force: bool) -> Result<Accepted> {
     Ok(Accepted::Yes)
 }
 
-/// Возвращает принятую сессию в список.
+/// Returns an accepted session to the list.
 ///
-/// Вызывающий держит блокировку хранилища и передаёт только что прочитанную строку.
+/// The caller holds the store lock and passes a row it has just read.
 pub fn unaccept(row: &mut Row) -> Result<()> {
     row.session.accepted = false;
     row.session.accepted_at = None;
     store::write_session(&row.path, &row.session)
 }
 
-/// Даёт строке название, которое события агента уже не перезапишут.
+/// Gives the row a title that events of the agent will no longer overwrite.
 ///
-/// Вызывающий держит блокировку хранилища и передаёт только что прочитанную строку.
+/// The caller holds the store lock and passes a row it has just read.
 pub fn rename(row: &mut Row, title: &str) -> Result<()> {
     row.session.title = title.to_string();
     row.session.tsrc = Some("name".to_string());
     store::write_session(&row.path, &row.session)
 }
 
-/// Что нужно дописать в запись сессии, сделанную прежней версией.
+/// What to add to a session record written by an earlier version.
 struct Repair {
-    /// Файл сессии.
+    /// The session file.
     path: PathBuf,
-    /// Каталог запуска, если в записи его нет.
+    /// The launch directory, if the record has none.
     root: Option<String>,
-    /// Проект, над которым работает агент, если он не определён.
+    /// The project the agent works on, if it has not been determined.
     project: Option<String>,
-    /// Каталог, по которому нужно заново назвать задачу.
+    /// The directory to name the task by again.
     rename_by: Option<String>,
 }
 
-/// Дополняет записи прежних версий каталогом запуска агента и проектом, над которым
-/// он работает, и исправляет по ним задачу. Возвращает, сколько записей изменено.
+/// Adds the launch directory of the agent and the project it works on to records of earlier
+/// versions, and corrects the task by them. Returns how many records changed.
 ///
-/// Хук делает то же самое на событиях сессии, но сессия, в которой ничего не происходит,
-/// так и показывала бы задачу по временному каталогу.
+/// The hook does the same on session events, but a session in which nothing happens would
+/// keep showing the task by a temporary directory.
 pub fn repair_roots(board: &Board) -> usize {
-    // Каталоги ищем без блокировки: для Claude Code это чтение его транскрипта.
+    // The directories are looked up without the lock: for Claude Code this reads its
+    // transcript.
     let repairs: Vec<Repair> = board
         .rows()
         .into_iter()
@@ -684,16 +692,17 @@ pub fn repair_roots(board: &Board) -> usize {
             let launched = (s.root.is_none() && s.agent == "claude")
                 .then(|| detect::claude_launch_dir(&s.session_id))
                 .flatten();
-            // Задачу меняем, только когда каталог запуска известен точно: у остальных
-            // сессий запоминаем текущий каталог, а имя, возможно заданное вручную, не трогаем.
+            // The task changes only when the launch directory is known exactly: for other
+            // sessions the current directory is kept, and the name, which may have been set
+            // by hand, is left alone.
             let exact = launched.is_some();
             let new_root = match &s.root {
                 Some(_) => None,
                 None => launched.or_else(|| (!s.cwd.is_empty()).then(|| s.cwd.clone())),
             };
             let root = s.root.clone().or_else(|| new_root.clone())?;
-            // Проект ещё не определён, а последний известный каталог агента — глубже
-            // каталога запуска: вероятно, там он и работает.
+            // The project is not determined yet, and the last known directory of the agent
+            // is deeper than the launch directory: it probably works there.
             let project = (s.project.is_none() && s.cwd != root)
                 .then(|| detect::project_dir(&root, Path::new(&s.cwd), true, None))
                 .flatten();
@@ -715,7 +724,8 @@ pub fn repair_roots(board: &Board) -> usize {
         let Some(mut session) = store::read_session(&repair.path) else {
             continue;
         };
-        // Пока искали каталоги, запись мог дополнить хук: его данные точнее.
+        // While the directories were looked up, the hook may have filled in the record: its
+        // data is more exact.
         let mut changed = false;
         if session.root.is_none() && repair.root.is_some() {
             session.root = repair.root;
@@ -740,7 +750,7 @@ pub fn repair_roots(board: &Board) -> usize {
     repaired
 }
 
-/// Последние `limit` записей журнала смен статуса, от старых к новым.
+/// The last `limit` entries of the journal of status changes, oldest first.
 pub fn journal(paths: &Paths, limit: usize) -> Vec<JournalEvent> {
     let bytes = fs::read(paths.events()).unwrap_or_default();
     let text = String::from_utf8_lossy(&bytes);
@@ -751,7 +761,7 @@ pub fn journal(paths: &Paths, limit: usize) -> Vec<JournalEvent> {
         .collect()
 }
 
-/// Имя статуса в журнале, как его видит человек.
+/// The name of a journal status as a person sees it.
 pub fn status_name(status: &str) -> &str {
     match status {
         "new" => t!("new", "новая", "нова"),
@@ -829,7 +839,7 @@ mod tests {
         };
         let mut working = row(Status::Working, false);
         working.session.bg = 2;
-        // По событиям хука работает один агент, а по файлам видно уже трёх.
+        // By hook events one agent is running, but the files already show three.
         working.session.subagents = 1;
         working.session.agents = (1..=6)
             .map(|n| agent(&n.to_string(), n != 2, true))
@@ -845,7 +855,7 @@ mod tests {
             "✓ general-purpose: Задача x · 8м"
         );
 
-        // Без фоновых агентов фоновые задачи — что-то другое, их видно отдельно.
+        // Without background agents the background tasks are something else, shown apart.
         working.session.agents = vec![agent("f", true, false)];
         assert_eq!(working.subtasks(), "— а1 ф2");
         let fields = details(&working, 1000);
@@ -868,7 +878,8 @@ mod tests {
             Some(Accepted::StillActive)
         );
         assert!(!working.session.accepted);
-        // Закрытая посреди работы сессия уже не активна: её принимают без подтверждения.
+        // A session closed in the middle of work is no longer active: it is accepted without
+        // confirmation.
         assert!(!row(Status::Working, true).is_active());
         assert!(!row(Status::Done, false).is_active());
     }
@@ -923,7 +934,7 @@ mod tests {
                 "site-31@zellij:dev#9"
             ]
         );
-        // По агенту; у одного агента — по статусу.
+        // By agent; within one agent, by status.
         assert_eq!(
             tasks(SortKey::Agent, false),
             [
@@ -933,7 +944,7 @@ mod tests {
                 "site-31@zellij:dev#2"
             ]
         );
-        // По задаче без учёта регистра.
+        // By task, ignoring case.
         assert_eq!(
             tasks(SortKey::Task, false),
             [
@@ -943,7 +954,7 @@ mod tests {
                 "trading@zellij:dev#10"
             ]
         );
-        // По месту: номера панелей как числа, не в zellij — после.
+        // By place: pane numbers as numbers, places outside zellij after them.
         assert_eq!(
             tasks(SortKey::Place, false),
             [
@@ -953,7 +964,7 @@ mod tests {
                 "Nbx-142@vscode"
             ]
         );
-        // По возрасту: сначала самое свежее событие; в обратном порядке — самое давнее.
+        // By age: the most recent event first; in reverse order, the oldest.
         assert_eq!(tasks(SortKey::Age, false)[0], "Nbx-142@vscode");
         assert_eq!(tasks(SortKey::Age, true)[0], "site-31@zellij:dev#9");
         assert_eq!(
@@ -969,7 +980,7 @@ mod tests {
 
     #[test]
     fn quiet_row_is_settled_by_its_processes() {
-        // Работала и замолчала 40 минут назад.
+        // It was working and went silent 40 minutes ago.
         let quiet = || {
             let mut row = row(Status::Working, false);
             row.session.updated = 1000;
@@ -1017,7 +1028,7 @@ mod tests {
             "ждут тебя: 2 · работают: 1 · молчат: 1 · готово: 0"
         );
 
-        // Проверка не трогает строки, которые не молчат.
+        // The check leaves rows that are not quiet alone.
         let mut working = row(Status::Working, false);
         working.settle(&Activity::Gone, now);
         assert_eq!(working.view, View::Work);
@@ -1025,7 +1036,7 @@ mod tests {
 
     #[test]
     fn row_waiting_for_background_work_shows_it() {
-        // Закончил ответ, ход ждёт фоновую команду.
+        // The reply is finished, and the turn waits for a background command.
         let paused = || {
             let mut row = row(Status::Working, false);
             row.session.awaiting = Some(1000);
@@ -1053,7 +1064,8 @@ mod tests {
         gone.settle(&Activity::Gone, now);
         assert_eq!(gone.view, View::Lost);
 
-        // Агент жив, а команд нет: ход ждёт агентов или монитор — так и остаётся.
+        // The agent is alive with no commands: the turn waits for agents or a monitor, and
+        // stays so.
         let mut other = paused();
         other.settle(&Activity::Stuck, now);
         assert_eq!(other.view, View::Background);

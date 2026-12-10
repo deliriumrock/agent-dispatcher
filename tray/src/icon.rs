@@ -1,22 +1,23 @@
-//! Картинка значка: плашка цвета срочности — квадрат со скруглёнными углами — и число
-//! на ней. Рисуется в памяти, без файлов и шрифтов: цифры — точечный шрифт 5×7.
+//! The icon picture: a tile in the colour of the urgency (a square with rounded corners)
+//! and a number on it. It is drawn in memory, without files or fonts: the digits are a
+//! 5×7 dot font.
 
 use crate::model::Level;
 
-/// Сторона значка в пикселях. Панель GNOME и строка меню macOS сами уменьшают его до
-/// своего размера; 44 — это 22 точки строки меню на экране Retina.
+/// The side of the icon in pixels. The GNOME panel and the macOS menu bar scale it down
+/// to their own size; 44 is the 22 points of the menu bar on a Retina screen.
 pub const SIZE: u32 = 44;
 
-/// Цвет плашки и цифр.
+/// Colour of the tile and the digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Paint {
-    /// Цвет плашки.
+    /// Colour of the tile.
     fill: [u8; 3],
-    /// Цвет цифр. Подобран так, чтобы цифры читались на плашке и в 16 пикселях.
+    /// Colour of the digits. Chosen so that the digits read on the tile even at 16 pixels.
     ink: [u8; 3],
 }
 
-/// Цвета значка для уровня срочности.
+/// Colours of the icon for an urgency level.
 fn paint(level: Level) -> Paint {
     const WHITE: [u8; 3] = [255, 255, 255];
     match level {
@@ -43,7 +44,7 @@ fn paint(level: Level) -> Paint {
     }
 }
 
-/// Цифры 0–9 и знак «+», 5×7 точек; старший бит строки — левый столбец.
+/// Digits 0–9 and the "+" sign, 5×7 dots; the high bit of a row is the left column.
 const GLYPHS: [[u8; 7]; 11] = [
     [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
     [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
@@ -57,28 +58,28 @@ const GLYPHS: [[u8; 7]; 11] = [
     [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
     [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
 ];
-/// Номер знака «+» в `GLYPHS`.
+/// Index of the "+" sign in `GLYPHS`.
 const PLUS: usize = 10;
 const GLYPH_W: u32 = 5;
 const GLYPH_H: u32 = 7;
 
-/// Радиус скругления углов плашки в пикселях: четверть стороны, в панели GNOME — 4 точки
-/// из 16. Цветного места так примерно на 20% больше, чем у круга во весь значок.
+/// Corner radius of the tile in pixels: a quarter of the side, 4 points of 16 in the GNOME
+/// panel. This gives about 20% more coloured area than a circle over the whole icon.
 const CORNER: f32 = SIZE as f32 / 4.0;
-/// Толщина рамки пустого значка в пикселях.
+/// Frame thickness of the empty icon in pixels.
 const FRAME: f32 = 4.5;
-/// Размер точки шрифта в пикселях: для одной цифры и для двух знаков («9+»). Подобраны
-/// так, чтобы цифры были крупными и не задевали край плашки.
+/// Size of a font dot in pixels: for one digit and for two glyphs ("9+"). Chosen so that
+/// the digits are large and do not touch the edge of the tile.
 const DOT_ONE: f32 = 4.6;
 const DOT_TWO: f32 = 3.3;
 
-/// Значок: `SIZE`×`SIZE` пикселей RGBA, построчно сверху вниз. С числом — залитая
-/// плашка во весь значок с цифрами (больше девяти — «9+»), без числа — пустая рамка той
-/// же формы.
+/// The icon: `SIZE`×`SIZE` RGBA pixels, row by row from the top. With a number, a filled
+/// tile over the whole icon with the digits (above nine, "9+"); without a number, an empty
+/// frame of the same shape.
 ///
-/// Панель GNOME показывает значки в квадрате 16×16 точек, строка меню macOS — высотой
-/// 18 точек. Круг во весь квадрат оставлял углы пустыми; плашка со скруглёнными углами
-/// закрашивает больше, а крупнее значок делает только сама панель.
+/// The GNOME panel shows icons in a square of 16×16 points, the macOS menu bar at a height
+/// of 18 points. A circle over the whole square left the corners empty; a tile with rounded
+/// corners paints more, and only the panel itself makes the icon larger.
 pub fn render(level: Level, count: usize) -> Vec<u8> {
     let paint = paint(level);
     let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
@@ -101,21 +102,22 @@ pub fn render(level: Level, count: usize) -> Vec<u8> {
     rgba
 }
 
-/// Лежит ли точка (`px`, `py`) внутри квадрата со скруглёнными углами радиуса `radius`,
-/// отстоящего от краёв значка на `inset` пикселей.
+/// Whether the point (`px`, `py`) lies inside a square with corners rounded to `radius`,
+/// set `inset` pixels in from the edges of the icon.
 fn rounded_square(px: f32, py: f32, inset: f32, radius: f32) -> bool {
     let (low, high) = (inset, SIZE as f32 - inset);
     if px < low || px > high || py < low || py > high {
         return false;
     }
-    // Насколько точка зашла за центр ближайшего скругления по каждой оси; вне углов — 0.
+    // How far the point is past the centre of the nearest rounding on each axis; 0 outside
+    // the corners.
     let dx = (low + radius - px).max(px - (high - radius)).max(0.0);
     let dy = (low + radius - py).max(py - (high - radius)).max(0.0);
     dx.hypot(dy) <= radius
 }
 
-/// Доля пикселя (`x`, `y`) внутри фигуры: 16 проб на пиксель сглаживают край.
-/// `inside` получает координаты пробы в пикселях значка.
+/// The share of the pixel (`x`, `y`) inside the shape: 16 samples per pixel smooth the edge.
+/// `inside` gets the coordinates of a sample in icon pixels.
 fn coverage(x: u32, y: u32, inside: impl Fn(f32, f32) -> bool) -> f32 {
     let mut hits = 0;
     for sy in 0..4 {
@@ -130,9 +132,9 @@ fn coverage(x: u32, y: u32, inside: impl Fn(f32, f32) -> bool) -> f32 {
     hits as f32 / 16.0
 }
 
-/// Кладёт цвет `color` с непрозрачностью `amount` (0–1) поверх пикселя: обычное
-/// наложение «поверх» для неумноженной альфы. На прозрачном пикселе цвет остаётся
-/// чистым, меняется только альфа — сглаженный край не темнеет.
+/// Lays the colour `color` with opacity `amount` (0–1) over the pixel: the usual "over"
+/// compositing for non-premultiplied alpha. On a transparent pixel the colour stays pure
+/// and only the alpha changes, so a smoothed edge does not darken.
 fn blend(rgba: &mut [u8], x: u32, y: u32, color: [u8; 3], amount: f32) {
     let at = ((y * SIZE + x) * 4) as usize;
     let under = f32::from(rgba[at + 3]) / 255.0;
@@ -147,8 +149,8 @@ fn blend(rgba: &mut [u8], x: u32, y: u32, color: [u8; 3], amount: f32) {
     rgba[at + 3] = (alpha * 255.0).round() as u8;
 }
 
-/// Рисует строку знаков по центру значка: каждая точка шрифта — квадрат `dot`×`dot`
-/// пикселей, между знаками — одна пустая точка. Край сглажен.
+/// Draws a line of glyphs in the centre of the icon: each font dot is a square of
+/// `dot`×`dot` pixels, with one empty dot between glyphs. The edge is smoothed.
 fn draw_text(rgba: &mut [u8], glyphs: &[usize], dot: f32, ink: [u8; 3]) {
     let cells = glyphs.len() as u32 * (GLYPH_W + 1) - 1;
     let left = (SIZE as f32 - cells as f32 * dot) / 2.0;
@@ -202,9 +204,9 @@ mod tests {
         let rgba = render(Level::Attention, 1);
         assert_eq!(pixel(&rgba, 0, 0)[3], 0);
         assert_eq!(pixel(&rgba, SIZE - 1, SIZE - 1)[3], 0);
-        // Над цифрой — сама плашка.
+        // Above the digit is the tile itself.
         assert_eq!(pixel(&rgba, SIZE / 2, 4), [245, 166, 35, 255]);
-        // Край сглажен: есть полупрозрачные пиксели.
+        // The edge is smoothed: there are semi-transparent pixels.
         assert!(rgba.chunks(4).any(|p| p[3] > 0 && p[3] < 255));
     }
 
@@ -224,7 +226,7 @@ mod tests {
             let frame = render(level, 0);
             assert_eq!(pixel(&frame, SIZE / 2, SIZE / 2)[3], 0, "{level:?}");
             assert_eq!(pixel(&frame, SIZE / 2, 2), [r, g, b, 255], "{level:?}");
-            // Рамка повторяет скругление угла.
+            // The frame follows the rounding of the corner.
             assert_eq!(pixel(&frame, 4, 4), [r, g, b, 255], "{level:?}");
             assert_eq!(pixel(&frame, 9, 9)[3], 0, "{level:?}");
         }
@@ -232,7 +234,8 @@ mod tests {
 
     #[test]
     fn tile_fills_the_whole_icon() {
-        // Плашка доходит до краёв значка: стороны закрашены целиком, кроме скруглений.
+        // The tile reaches the edges of the icon: the sides are painted in full, except for
+        // the roundings.
         let rgba = render(Level::Busy, 3);
         for at in [CORNER as u32, SIZE / 2, SIZE - 1 - CORNER as u32] {
             for (x, y) in [(0, at), (SIZE - 1, at), (at, 0), (at, SIZE - 1)] {
@@ -240,7 +243,8 @@ mod tests {
             }
         }
         assert_eq!(pixel(&rgba, 1, 1)[3], 0);
-        // Углы закрашены дальше, чем у круга во весь значок: этой точки круг не касается.
+        // The corners are painted further out than by a circle over the whole icon: the
+        // circle does not touch this point.
         assert_eq!(pixel(&rgba, 4, 4)[3], 255);
         let painted = rgba.chunks(4).map(|p| f32::from(p[3]) / 255.0).sum::<f32>();
         let circle = std::f32::consts::PI * (SIZE as f32 / 2.0).powi(2);
@@ -252,7 +256,7 @@ mod tests {
         let ink = [32, 32, 32];
         let ink_pixels = |count| opaque_with(&render(Level::Attention, count), ink);
         assert_eq!(ink_pixels(0), 0);
-        // У «8» точек шрифта больше, чем у «1»: 20 против 10.
+        // "8" has more font dots than "1": 20 against 10.
         assert!(ink_pixels(1) > 100);
         assert!(ink_pixels(8) > ink_pixels(1) * 3 / 2);
         assert!(ink_pixels(12) > 0);
@@ -261,7 +265,7 @@ mod tests {
 
     #[test]
     fn digits_take_two_thirds_of_the_icon_height() {
-        // Высота цифры — от первой до последней строки с краской.
+        // The digit height is from the first to the last row with ink.
         let rgba = render(Level::Done, 8);
         let inked: Vec<u32> = (0..SIZE)
             .filter(|&y| (0..SIZE).any(|x| pixel(&rgba, x, y)[..3] == [255, 255, 255]))
@@ -272,7 +276,8 @@ mod tests {
 
     #[test]
     fn digits_stay_inside_the_tile() {
-        // Всё, что не цвет плашки, лежит заметно внутри круга: цифры не задевают край.
+        // Everything not in the tile colour lies well inside the circle: the digits do not
+        // touch the edge.
         for count in [1, 2, 7, 8, 10] {
             let rgba = render(Level::Done, count);
             let fill = [30, 135, 60];

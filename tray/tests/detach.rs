@@ -1,6 +1,6 @@
-//! `disp-tray --detach` с настоящим значком: отвечает успехом, только когда значок
-//! показался. Шина D-Bus — несуществующая или своя, отдельная: значок не появляется в
-//! панели того, кто запускает тесты.
+//! `disp-tray --detach` with a real icon: it answers with success only when the icon is
+//! shown. The D-Bus bus is one that does not exist or a separate one of its own: the icon
+//! does not appear in the panel of whoever runs the tests.
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -8,10 +8,10 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 
-/// Код выхода `--detach`, когда значок уже в трее (`disp::cli::TRAY_RUNNING_EXIT`).
+/// Exit code of `--detach` when the icon is already in the tray (`disp::cli::TRAY_RUNNING_EXIT`).
 const RUNNING_EXIT: i32 = 3;
 
-/// Свой каталог состояния; при выходе останавливает запущенные из него значки.
+/// A state directory of its own; on drop it stops the icons started from it.
 struct Sandbox {
     dir: PathBuf,
 }
@@ -29,11 +29,11 @@ impl Sandbox {
         self.dir.join("state")
     }
 
-    /// `disp-tray --detach` на шине `bus`.
+    /// `disp-tray --detach` on the bus `bus`.
     fn detach(&self, bus: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_disp-tray"))
             .arg("--detach")
-            // Ожидания тестов написаны по-русски.
+            // The test expectations are written in Russian.
             .env("DISP_LANG", "ru")
             .env("DISP_STATE_DIR", self.state())
             .env("DISP_CONFIG", self.dir.join("env"))
@@ -43,7 +43,7 @@ impl Sandbox {
             .expect("disp-tray --detach")
     }
 
-    /// Значки, запущенные с этим каталогом состояния: их узнаём по окружению.
+    /// Icons started with this state directory: they are recognised by their environment.
     fn icons(&self) -> Vec<u32> {
         let marker = format!("DISP_STATE_DIR={}", self.state().display());
         let Ok(procs) = fs::read_dir("/proc") else {
@@ -72,14 +72,14 @@ impl Drop for Sandbox {
     }
 }
 
-/// Своя шина D-Bus на время теста.
+/// A D-Bus bus of its own for the duration of a test.
 struct Bus {
     daemon: Child,
     address: String,
 }
 
 impl Bus {
-    /// Запускает `dbus-daemon`; `None`, если его нет в системе.
+    /// Starts `dbus-daemon`; `None` if the system does not have it.
     fn start() -> Option<Self> {
         let mut daemon = Command::new("dbus-daemon")
             .args(["--session", "--nofork", "--print-address=1"])
@@ -124,7 +124,7 @@ fn icon_that_cannot_reach_dbus_is_a_failure() {
     assert!(err.contains("значок не создан") && err.contains("D-Bus"), "{err}");
     assert!(out.is_empty(), "{out}");
     assert!(sandbox.icons().is_empty(), "значок не должен остаться");
-    // Тот же текст значок оставил в своём журнале.
+    // The icon left the same text in its log.
     let log = fs::read_to_string(sandbox.state().join("tray.log")).unwrap_or_default();
     assert!(log.contains("значок не создан"), "{log}");
 }
@@ -139,7 +139,7 @@ fn icon_on_a_bus_is_shown_and_keeps_running() {
     let output = sandbox.detach(&bus.address);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(sandbox.icons().len(), 1, "значок должен работать после --detach");
-    // Второй запуск видит работающий значок и нового не создаёт.
+    // A second start sees the running icon and does not create a new one.
     let again = sandbox.detach(&bus.address);
     assert_eq!(again.status.code(), Some(RUNNING_EXIT), "{}", text(&again.stderr));
     assert_eq!(sandbox.icons().len(), 1);

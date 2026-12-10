@@ -1,9 +1,9 @@
-//! Как `disp-tray --detach` узнаёт, показался ли значок.
+//! How `disp-tray --detach` learns whether the icon is shown.
 //!
-//! `--detach` запускает значок отдельным процессом с ключом `CHILD` и каналом вместо
-//! stdout. Значок пишет в канал одну строку — `READY`, `RUNNING` или текст ошибки — и
-//! отпускает его: на месте stdout остаётся `/dev/null`. `--detach` читает канал до конца,
-//! но не дольше `TIMEOUT`, и только тогда отвечает `disp`.
+//! `--detach` starts the icon as a separate process with the `CHILD` flag and a pipe in
+//! place of stdout. The icon writes one line to the pipe (`READY`, `RUNNING` or an error
+//! text) and lets go of it: `/dev/null` is left in place of stdout. `--detach` reads the
+//! pipe to its end, but no longer than `TIMEOUT`, and only then answers `disp`.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -15,34 +15,35 @@ use std::time::Duration;
 
 use disp::tr;
 
-/// Ключ, с которым `--detach` запускает сам значок. В справке его нет: человеку он не нужен.
+/// The flag with which `--detach` starts the icon itself. The help does not list it: a
+/// human does not need it.
 pub const CHILD: &str = "--detached-child";
 
-/// Сколько `--detach` ждёт ответа значка. Подключение к D-Bus или к строке меню занимает
-/// доли секунды; значок, который молчит дольше, считается неудавшимся.
+/// How long `--detach` waits for the icon to answer. Connecting to D-Bus or to the menu
+/// bar takes a fraction of a second; an icon that stays silent longer counts as failed.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Строка в канале: значок показан.
+/// The line in the pipe: the icon is shown.
 const READY: &str = "ready";
-/// Строка в канале: значок уже был в трее.
+/// The line in the pipe: the icon was already in the tray.
 const RUNNING: &str = "running";
 
-/// Итог запуска значка.
+/// The result of starting the icon.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Значок показан.
+    /// The icon is shown.
     Shown,
-    /// Значок уже был в трее.
+    /// The icon was already in the tray.
     Running,
-    /// Значок не показан; текст для человека.
+    /// The icon is not shown; a text for a human.
     Failed(String),
 }
 
-/// Сообщает итог запуска в канал `--detach` и отпускает канал.
+/// Tells the start result through the `--detach` pipe and lets go of the pipe.
 ///
-/// Ошибки записи не важны: закрытый канал значит, что `--detach` уже не ждёт. Канал
-/// отпускается, чтобы `--detach` увидел его конец и вышел, пока значок работает дальше,
-/// и чтобы поздняя запись в stdout не упала на закрытом канале.
+/// Write errors do not matter: a closed pipe means that `--detach` no longer waits. The
+/// pipe is let go so that `--detach` sees its end and exits while the icon keeps running,
+/// and so that a late write to stdout does not fail on a closed pipe.
 pub fn report(outcome: &Outcome) {
     let line = match outcome {
         Outcome::Shown => READY,
@@ -59,12 +60,12 @@ pub fn report(outcome: &Outcome) {
     }
 }
 
-/// Ждёт итог от значка `child`, запущенного с каналом вместо stdout: читает канал до
-/// конца, но не дольше `timeout`. `log` — куда значок пишет свои ошибки; на него
-/// ссылается ответ, если значок вышел молча.
+/// Waits for the result from the icon `child`, started with a pipe in place of stdout:
+/// reads the pipe to its end, but no longer than `timeout`. `log` is where the icon writes
+/// its errors; the answer points to it if the icon exited silently.
 ///
-/// Значок, который не ответил вовремя, останавливается: иначе он мог бы появиться
-/// позже, когда `disp` уже сообщил о неудаче.
+/// An icon that did not answer in time is stopped: otherwise it could appear later, when
+/// `disp` has already reported a failure.
 pub fn wait(child: &mut Child, timeout: Duration, log: &Path) -> Outcome {
     let Some(mut pipe) = child.stdout.take() else {
         return Outcome::Failed(tr!(
@@ -74,7 +75,7 @@ pub fn wait(child: &mut Child, timeout: Duration, log: &Path) -> Outcome {
         ));
     };
     let (sender, answer) = mpsc::channel();
-    // Поток не держит выход: если ответа нет, `--detach` выйдет и без него.
+    // The thread does not hold up the exit: if there is no answer, `--detach` exits without it.
     thread::spawn(move || {
         let mut text = String::new();
         let _ = sender.send(pipe.read_to_string(&mut text).map(|_| text));
@@ -84,7 +85,7 @@ pub fn wait(child: &mut Child, timeout: Duration, log: &Path) -> Outcome {
             READY => Outcome::Shown,
             RUNNING => Outcome::Running,
             said => {
-                // Значок не показался и выходит; забрать его — узнать, с чем он вышел.
+                // The icon did not show up and is exiting; reaping it tells what it exited with.
                 let status = child
                     .wait()
                     .map_or_else(|err| err.to_string(), |status| status.to_string());
@@ -124,9 +125,9 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
-    /// Запускает `sh -c script` с каналом вместо stdout, как `--detach` запускает значок.
+    /// Runs `sh -c script` with a pipe in place of stdout, as `--detach` starts the icon.
     fn child(script: &str) -> Child {
-        // Ожидания тестов написаны по-русски.
+        // The test expectations are written in Russian.
         disp::i18n::set(disp::i18n::Lang::Ru);
         Command::new("sh")
             .args(["-c", script])
@@ -143,7 +144,8 @@ mod tests {
 
     #[test]
     fn shown_icon_answers_while_it_keeps_running() {
-        // Ответил, отпустил канал и работает дальше: ответ приходит сразу, без таймаута.
+        // It answered, let go of the pipe and keeps running: the answer comes at once,
+        // without the timeout.
         let mut icon = child("echo ready; exec >/dev/null; exec sleep 30");
         let begun = Instant::now();
         assert_eq!(wait(&mut icon, TIMEOUT, log()), Outcome::Shown);

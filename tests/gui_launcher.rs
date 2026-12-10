@@ -1,7 +1,7 @@
-//! Команда `disp gui`: что и с какими параметрами она запускает.
+//! The `disp gui` command: what it starts and with which parameters.
 //!
-//! Настоящие disp-gui и term-everything заменены скриптами, которые записывают
-//! свои аргументы и нужную переменную окружения в файл.
+//! The real disp-gui and term-everything are replaced by scripts that write their arguments
+//! and the needed environment variable to a file.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -37,7 +37,7 @@ impl Sandbox {
         sandbox
     }
 
-    /// Скрипт, который записывает своё имя, аргументы и подсказку о порядке цветов.
+    /// A script that writes its name, its arguments and the hint about the color order.
     fn script(&self, name: &str) {
         let path = self.dir.join("bin").join(name);
         let body = format!(
@@ -52,13 +52,13 @@ impl Sandbox {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disp"));
         command
             .args(args)
-            // Ожидания тестов написаны по-русски.
+            // The test expectations are written in Russian.
             .env("DISP_LANG", "ru")
             .env("DISP_STATE_DIR", self.dir.join("state"))
             .env("DISP_CONFIG", self.dir.join("env"))
             .env("DISP_GUI_BIN", self.dir.join("bin/disp-gui"))
             .env("DISP_TERM_EVERYTHING", self.dir.join("bin/term-everything"))
-            // Значок в трее здесь не нужен: его проверяет свой тест.
+            // The tray icon is not needed here: a test of its own checks it.
             .env("DISP_TRAY", "0")
             .env("DISP_TRAY_BIN", self.dir.join("bin/disp-tray"))
             .env_remove("DISP_GUI_SIZE")
@@ -103,7 +103,8 @@ fn pane_gets_the_gui_through_term_everything() {
 #[test]
 fn window_flag_and_missing_terminal_open_a_desktop_window() {
     let sandbox = Sandbox::new("window");
-    // Вывод тестов идёт не в терминал: размера панели нет, окно открывается напрямую.
+    // Test output does not go to a terminal: there is no pane size, and the window opens
+    // directly.
     assert!(sandbox.disp(&["gui"]).status().expect("disp gui").success());
     let with_flag = sandbox
         .disp(&["gui", "--window"])
@@ -125,14 +126,14 @@ fn gui_shows_the_tray_icon_too() {
         .status()
         .expect("disp gui");
     assert!(status.success());
-    // Значок запускается до окна, и disp дожидается `disp-tray --detach`.
+    // The icon is started before the window, and disp waits for `disp-tray --detach`.
     assert_eq!(sandbox.calls(), ["disp-tray|--detach|", "disp-gui||"]);
 }
 
 #[test]
 fn tray_icon_stays_off_when_asked_or_remote() {
     let sandbox = Sandbox::new("no-tray");
-    // DISP_TRAY=0 стоит в песочнице по умолчанию.
+    // DISP_TRAY=0 is set in the sandbox by default.
     let off = sandbox
         .disp(&["gui", "--window"])
         .env("WAYLAND_DISPLAY", "wayland-test")
@@ -158,7 +159,7 @@ fn tray_command_starts_one_icon() {
     assert_eq!(sandbox.calls(), ["disp-tray|--detach|"]);
 }
 
-/// `disp tray` с программой значка `program`: код выхода, stdout и stderr.
+/// `disp tray` with the icon program `program`: the exit code, stdout and stderr.
 fn tray_with(sandbox: &Sandbox, program: &std::path::Path) -> (i32, String, String) {
     let output = sandbox
         .disp(&["tray"])
@@ -175,17 +176,17 @@ fn tray_with(sandbox: &Sandbox, program: &std::path::Path) -> (i32, String, Stri
 #[test]
 fn tray_launch_failures_are_reported() {
     let sandbox = Sandbox::new("tray-fail");
-    // Программы нет.
+    // The program does not exist.
     let (code, out, err) = tray_with(&sandbox, &sandbox.dir.join("bin/no-such-program"));
     assert_eq!(code, 1, "{out}{err}");
     assert!(err.contains("не удалось запустить") && err.contains("no-such-program"), "{err}");
-    // Файл есть, но не исполняемый.
+    // The file exists but is not executable.
     let plain = sandbox.dir.join("bin/not-executable");
     fs::write(&plain, "#!/bin/sh\nexit 0\n").expect("файл");
     let (code, out, err) = tray_with(&sandbox, &plain);
     assert_eq!(code, 1, "{out}{err}");
     assert!(!out.contains("запущен"), "{out}");
-    // Программа запустилась, но значок не смогла: её объяснение доходит до человека.
+    // The program started but could not show the icon: its explanation reaches the person.
     let broken = sandbox.dir.join("bin/broken-tray");
     fs::write(&broken, "#!/bin/sh\necho 'disp-tray: нет шины D-Bus' >&2\nexit 1\n")
         .expect("скрипт");
