@@ -1,5 +1,5 @@
-//! Запуск значка при входе в систему: файл `.desktop` в `~/.config/autostart` на Linux,
-//! агент launchd в `~/Library/LaunchAgents` на macOS.
+//! Starting the icon at login: a `.desktop` file in `~/.config/autostart` on Linux, a
+//! launchd agent in `~/Library/LaunchAgents` on macOS.
 
 use std::env;
 use std::fs;
@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 
 use disp::tr;
 
-/// Имя агента launchd и файла `.desktop`.
+/// Name of the launchd agent and of the `.desktop` file.
 const NAME: &str = "disp-tray";
 
-/// Где лежит файл автозапуска на этой системе.
+/// Where the autostart file is on this system.
 fn location() -> io::Result<PathBuf> {
     let home = env::var_os("HOME")
         .filter(|home| !home.is_empty())
@@ -28,14 +28,14 @@ fn location() -> io::Result<PathBuf> {
     })
 }
 
-/// `disp-tray --autostart`: запускать значок при входе в систему.
+/// `disp-tray --autostart`: start the icon at login.
 pub fn enable() -> u8 {
     let result = (|| -> io::Result<PathBuf> {
         let exe = env::current_exe()?.canonicalize()?;
         let path = location()?;
         let text = if cfg!(target_os = "macos") {
-            // У агентов launchd свой короткий PATH, без Homebrew: без нынешнего PATH
-            // значок не нашёл бы zellij.
+            // launchd agents have their own short PATH, without Homebrew: without the
+            // current PATH the icon would not find zellij.
             launch_agent(&exe, &env::var("PATH").unwrap_or_default())
         } else {
             desktop_path_problem(&exe).map_or(Ok(()), |problem| Err(io::Error::other(problem)))?;
@@ -74,7 +74,7 @@ pub fn enable() -> u8 {
     }
 }
 
-/// `disp-tray --no-autostart`: больше не запускать значок при входе.
+/// `disp-tray --no-autostart`: stop starting the icon at login.
 pub fn disable() -> u8 {
     let path = match location() {
         Ok(path) => path,
@@ -122,7 +122,7 @@ pub fn disable() -> u8 {
     }
 }
 
-/// Файл автозапуска рабочего стола Linux.
+/// The autostart file of the Linux desktop.
 fn desktop_entry(exe: &Path) -> String {
     format!(
         "[Desktop Entry]\n\
@@ -138,12 +138,13 @@ fn desktop_entry(exe: &Path) -> String {
     )
 }
 
-/// Почему программу по пути `exe` нельзя запускать из файла `.desktop`.
+/// Why the program at the path `exe` cannot be started from a `.desktop` file.
 ///
-/// Знак `%` начинает полевой код (`%f`, `%u`). По спецификации сам знак пишется `%%`,
-/// но GNOME (Gio) такой файл не загружает вовсе: он проверяет, что программа из `Exec=`
-/// существует, не раскрывая `%%`. А без экранирования Gio вырезает `%f` из пути
-/// и запускает несуществующую программу. Надёжного способа нет — путь отвергается.
+/// The `%` sign starts a field code (`%f`, `%u`). By the specification the sign itself is
+/// written `%%`, but GNOME (Gio) does not load such a file at all: it checks that the
+/// program from `Exec=` exists without expanding `%%`. And without escaping, Gio cuts `%f`
+/// out of the path and starts a program that does not exist. There is no reliable way, so
+/// the path is refused.
 fn desktop_path_problem(exe: &Path) -> Option<String> {
     exe.to_string_lossy().contains('%').then(|| {
         let exe = exe.display();
@@ -158,17 +159,17 @@ fn desktop_path_problem(exe: &Path) -> Option<String> {
     })
 }
 
-/// Путь программы для строки `Exec=`: в кавычках, с экранированием по спецификации
-/// Desktop Entry, если в нём есть пробелы или особые знаки.
+/// The program path for the `Exec=` line: in quotes, escaped by the Desktop Entry
+/// specification, if it has spaces or special characters.
 fn exec_quote(path: &str) -> String {
     let plain = |ch: char| ch.is_alphanumeric() || "/._-+".contains(ch);
     if path.chars().all(plain) {
         return path.to_string();
     }
     let mut out = String::from("\"");
-    // Внутри кавычек знак экранируется обратной косой чертой, а сама черта в значении
-    // файла `.desktop` удваивается ещё раз. `%` начинает полевой код (`%f`, `%u`) даже
-    // в кавычках, поэтому сам знак пишется как `%%`.
+    // Inside quotes a character is escaped with a backslash, and in a value of the
+    // `.desktop` file the backslash itself is doubled once more. `%` starts a field code
+    // (`%f`, `%u`) even inside quotes, so the sign itself is written as `%%`.
     for ch in path.chars() {
         match ch {
             '"' | '`' | '$' => {
@@ -184,7 +185,7 @@ fn exec_quote(path: &str) -> String {
     out
 }
 
-/// Агент launchd: запустить значок при входе, с заданным `PATH`.
+/// The launchd agent: start the icon at login, with the given `PATH`.
 fn launch_agent(exe: &Path, path_var: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -214,7 +215,7 @@ fn launch_agent(exe: &Path, path_var: &str) -> String {
     )
 }
 
-/// Экранирует текст для XML.
+/// Escapes text for XML.
 fn xml_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")

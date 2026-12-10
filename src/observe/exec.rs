@@ -1,11 +1,11 @@
-//! Взгляд в контейнер командой движка: `docker exec` или `podman exec`.
+//! A look into a container with the command of the engine: `docker exec` or `podman exec`.
 //!
-//! Так видно контейнеры, чьи файлы с хоста не прочитать: на macOS они живут в виртуальной
-//! машине Docker Desktop, а на Linux агент мог быть запущен в контейнере другим
-//! пользователем. В контейнер ничего не ставится: короткий сценарий `sh` читает `/proc`
-//! контейнера и файлы агентов и печатает строки, которые разбираются здесь. От контейнера
-//! нужны только `sh` и обычные утилиты (`sed`, `grep`, `tail`, `stat`, `find`) — они есть
-//! и в busybox.
+//! This shows the containers whose files cannot be read from the host: on macOS they live in
+//! the virtual machine of Docker Desktop, and on Linux the agent may have been started in the
+//! container by another user. Nothing is installed in the container: a short `sh` script
+//! reads the `/proc` of the container and the files of the agents and prints lines that are
+//! parsed here. The container needs only `sh` and the usual utilities (`sed`, `grep`, `tail`,
+//! `stat`, `find`): busybox has them too.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,19 +20,20 @@ use super::{
 use crate::detect::{self, which};
 use crate::hook;
 
-/// Сколько ждать ответа движка: контейнер мог зависнуть или стоять на паузе.
+/// How long to wait for the engine to answer: the container may have hung or be paused.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Разделитель частей ответа сценария подробностей (ASCII RS).
+/// The separator of the parts in the answer of the details script (ASCII RS).
 const PART: &str = "\n\u{1e}\n";
 
-/// Сценарий взгляда: агенты в `/proc` контейнера и их файлы. Печатает строки через табуляцию:
+/// The look script: the agents in the `/proc` of the container and their files. Prints lines
+/// of tab-separated fields:
 ///
-/// - `C <время запуска> <каталог Claude> <файл sessions/<pid>.json одной строкой>`;
-/// - `R <каталог Codex> <журнал> <время изменения> <размер> <"id":…> <"cwd":…>
-///   <"source":…> <последнее событие хода>` — для журналов, изменённых с запуска
-///   процесса Codex. Событие ищется как `"type":"…"`: упоминание в тексте сообщения
-///   записано с экранированными кавычками и под образец не подходит.
+/// - `C <start time> <Claude directory> <file sessions/<pid>.json as one line>`;
+/// - `R <Codex directory> <rollout> <modification time> <size> <"id":…> <"cwd":…>
+///   <"source":…> <last turn event>`, for the rollouts changed since the start of the
+///   Codex process. The event is searched for as `"type":"…"`: a mention in the text of a
+///   message is written with escaped quotes and does not match the pattern.
 const SCAN: &str = r#"
 tck=$(getconf CLK_TCK 2>/dev/null) || tck=100
 [ -n "$tck" ] || tck=100
@@ -72,8 +73,9 @@ for d in /proc/[0-9]*; do
 done
 "#;
 
-/// Сценарий подробностей: хвост журнала `$1`, хвост списка сессий `$2` (если задан)
-/// и корень git над каталогом `$3` с первой строкой его `HEAD`, части — через `PART`.
+/// The details script: the tail of the log `$1`, the tail of the list of sessions `$2` (if
+/// given) and the git root above the directory `$3` with the first line of its `HEAD`; the
+/// parts are separated by `PART`.
 const DETAILS: &str = r#"
 tail -c 2097152 "$1" 2>/dev/null
 printf '\n\036\n'
@@ -91,13 +93,13 @@ while [ -n "$d" ]; do
 done
 "#;
 
-/// Программа движка: `docker` или `podman` из `PATH`.
+/// The program of the engine: `docker` or `podman` from `PATH`.
 pub(super) fn engine() -> Option<PathBuf> {
     which("docker").or_else(|| which("podman"))
 }
 
-/// Взгляд во все запущенные контейнеры. Если движок не ответил, о контейнерах ничего не
-/// известно, и ни одна сессия не закрывается.
+/// A look into all running containers. If the engine did not answer, nothing is known about
+/// the containers, and no session is closed.
 pub(super) fn look(engine: &Path) -> Look {
     let Some(running) = run(engine, &["ps", "-q"]) else {
         return Look::default();
@@ -121,13 +123,13 @@ pub(super) fn look(engine: &Path) -> Look {
     look
 }
 
-/// Сессии агентов в контейнере; `None` — заглянуть не удалось.
+/// The sessions of agents in the container; `None`: it could not be looked into.
 pub(super) fn inspect(engine: &Path, container: &str) -> Option<Vec<Seen>> {
     let output = run(engine, &["exec", "-u", "0", container, "sh", "-c", SCAN])?;
     Some(parse_scan(&output, engine, container))
 }
 
-/// Разбирает строки сценария взгляда.
+/// Parses the lines of the look script.
 fn parse_scan(output: &str, engine: &Path, container: &str) -> Vec<Seen> {
     let seen = |agent, sid, cwd, state, activity, log| Seen {
         agent,
@@ -150,7 +152,8 @@ fn parse_scan(output: &str, engine: &Path, container: &str) -> Vec<Seen> {
                     Some(seen("claude", sid, cwd, state, None, log))
                 }
                 ["R", home, rollout, modified, size, id, cwd, source, last] => {
-                    // Служебные потоки (Guardian, субагенты) записаны с источником-объектом.
+                    // Service threads (Guardian, subagents) are written with an object as
+                    // the source.
                     if !source.starts_with(r#""source":""#) {
                         return None;
                     }
@@ -174,14 +177,14 @@ fn parse_scan(output: &str, engine: &Path, container: &str) -> Vec<Seen> {
         .collect()
 }
 
-/// Значение из `"key":"value"`, как его находит `grep -o`.
+/// The value from `"key":"value"`, as `grep -o` finds it.
 fn quoted<'a>(field: &'a str, key: &str) -> Option<&'a str> {
     field
         .strip_prefix(&format!(r#""{key}":""#))?
         .strip_suffix('"')
 }
 
-/// Промпт, ответ, название и задача сессии в контейнере.
+/// The prompt, the answer, the title and the task of a session in the container.
 pub(super) fn details(engine: &Path, container: &str, log: &Log, sid: &str, cwd: &str) -> Details {
     let (journal, index) = match log {
         Log::Claude { transcript } => (transcript.as_str(), ""),
@@ -194,7 +197,7 @@ pub(super) fn details(engine: &Path, container: &str, log: &Log, sid: &str, cwd:
     parse_details(&output, log, sid, cwd)
 }
 
-/// Разбирает ответ сценария подробностей.
+/// Parses the answer of the details script.
 fn parse_details(output: &str, log: &Log, sid: &str, cwd: &str) -> Details {
     let mut parts = output.splitn(3, PART);
     let lines = |part: Option<&str>| -> Vec<String> {
@@ -220,8 +223,8 @@ fn parse_details(output: &str, log: &Log, sid: &str, cwd: &str) -> Details {
     details
 }
 
-/// Запускает движок с аргументами и возвращает его вывод; `None` — ошибка, ненулевой
-/// код выхода или нет ответа за `TIMEOUT`.
+/// Runs the engine with the arguments and returns its output; `None`: an error, a non-zero
+/// exit code or no answer within `TIMEOUT`.
 fn run(engine: &Path, args: &[&str]) -> Option<String> {
     let mut child = Command::new(engine)
         .args(args)
@@ -231,7 +234,8 @@ fn run(engine: &Path, args: &[&str]) -> Option<String> {
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    // Вывод читается в своём потоке: иначе большой ответ заполнил бы канал и движок ждал бы.
+    // The output is read in a thread of its own: otherwise a large answer would fill the pipe
+    // and the engine would wait.
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
@@ -345,7 +349,7 @@ mod tests {
             details.project,
             Some(("nebularix".to_string(), "docs/check".to_string()))
         );
-        // Без git задача — имя каталога сессии.
+        // Without git, the task is the name of the directory of the session.
         let bare = parse_details(&["", "", ""].join(PART), &log, "s1", "/work/app");
         assert_eq!(bare.project, Some(("app".to_string(), String::new())));
     }

@@ -1,17 +1,17 @@
-//! Поддельный `/proc` для тестов: процессы с родителем, именем, временем запуска,
-//! командной строкой, каталогом и окружением.
+//! A fake `/proc` for tests: processes with a parent, a name, a start time, a command
+//! line, a directory and an environment.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Каталог во временном каталоге системы, устроенный как `/proc`. Удаляется в `Drop`.
+/// A directory in the system temporary directory, laid out like `/proc`. Removed in `Drop`.
 pub struct FakeProc {
-    /// Корень: то, что в настоящей системе `/proc`.
+    /// The root: what `/proc` is in a real system.
     pub root: PathBuf,
 }
 
 impl FakeProc {
-    /// Пустой `/proc`; время загрузки системы в `/proc/stat` — 1 000 000 секунд.
+    /// An empty `/proc`; the system boot time in `/proc/stat` is 1 000 000 seconds.
     pub fn new(name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("disp-proc-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -20,13 +20,13 @@ impl FakeProc {
         FakeProc { root }
     }
 
-    /// Процесс, запущенный в момент загрузки системы.
+    /// A process started at system boot.
     pub fn add(&self, pid: u32, parent: u32, args: &[&str], cwd: &str, env: &[&str]) {
         self.add_at(pid, parent, args, cwd, env, 0);
     }
 
-    /// Процесс, запущенный через `start` тиков после загрузки. Имя процесса — имя файла
-    /// программы, обрезанное до 15 байт, как у ядра.
+    /// A process started `start` ticks after boot. The process name is the file name of
+    /// the program cut to 15 bytes, as the kernel does.
     pub fn add_at(
         &self,
         pid: u32,
@@ -46,7 +46,7 @@ impl FakeProc {
             .chars()
             .take(15)
             .collect();
-        // Поля после имени: состояние, родитель, ещё 17 полей и время запуска (поле 22).
+        // Fields after the name: state, parent, 17 more fields and the start time (field 22).
         let middle = ["0"; 17].join(" ");
         let stat = format!("{pid} ({comm}) S {parent} {middle} {start} 0 0\n");
         assert!(fs::write(dir.join("stat"), stat).is_ok());
@@ -55,9 +55,9 @@ impl FakeProc {
         assert!(std::os::unix::fs::symlink(cwd, dir.join("cwd")).is_ok());
     }
 
-    /// Помещает процесс `pid` в контейнер: своё пространство имён файловой системы `mnt`
-    /// (`mnt:[…]`), cgroup `cgroup`, номер `ns_pid` внутри контейнера и корень его
-    /// файловой системы `fs_root`.
+    /// Puts process `pid` into a container: its own file system namespace `mnt`
+    /// (`mnt:[…]`), cgroup `cgroup`, number `ns_pid` inside the container and the root of
+    /// its file system `fs_root`.
     pub fn contain(&self, pid: u32, mnt: &str, cgroup: &str, ns_pid: u32, fs_root: &Path) {
         let dir = self.root.join(pid.to_string());
         assert!(fs::create_dir_all(dir.join("ns")).is_ok());

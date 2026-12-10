@@ -1,4 +1,4 @@
-//! Программа `disp`: разбирает команду и передаёт её ядру диспетчера.
+//! The `disp` program: parses the command and passes it to the core of the dispatcher.
 
 use std::process::ExitCode;
 

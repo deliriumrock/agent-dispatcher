@@ -1,5 +1,5 @@
-//! Имя задачи: определяется по каталогу, где агент запущен, и не меняется,
-//! когда агент переходит в другие каталоги.
+//! The task name: found from the directory the agent was started in, and does not change
+//! when the agent moves to other directories.
 
 use std::fs;
 use std::io::Write;
@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-/// Отдельный каталог со своим состоянием диспетчера и «проектами».
+/// A separate directory with its own dispatcher state and "projects".
 struct Sandbox {
     dir: PathBuf,
 }
@@ -22,8 +22,8 @@ impl Sandbox {
         Sandbox { dir }
     }
 
-    /// Каталог проекта — репозиторий git: так имя задачи не зависит от того,
-    /// что лежит выше временного каталога.
+    /// The project directory is a git repository: this way the task name does not depend on
+    /// what lies above the temporary directory.
     fn project(&self, name: &str) -> String {
         let project = self.dir.join(name);
         fs::create_dir_all(project.join(".git")).expect("каталог проекта");
@@ -31,18 +31,18 @@ impl Sandbox {
         project.to_string_lossy().into_owned()
     }
 
-    /// Команда disp в песочнице: своё состояние, никаких настроек пользователя.
+    /// The disp command in the sandbox: its own state, no user settings.
     fn disp(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disp"));
         command
             .args(args)
-            // Ожидания тестов написаны по-русски.
+            // The test expectations are written in Russian.
             .env("DISP_LANG", "ru")
             .env("DISP_STATE_DIR", self.dir.join("state"))
             .env("DISP_CONFIG", self.dir.join("env"))
             .env("DISP_CODEX_INDEX", self.dir.join("codex-index.jsonl"))
             .env("DISP_DESKTOP", "0")
-            // Как у git: репозитории выше песочницы не в счёт.
+            // As with git: repositories above the sandbox do not count.
             .env("GIT_CEILING_DIRECTORIES", &self.dir)
             .env_remove("DISP_TASK")
             .env_remove("DISP_PANE_LABEL")
@@ -55,14 +55,15 @@ impl Sandbox {
         command
     }
 
-    /// Общий каталог без признаков проекта: в таком запускают агента «для всего».
+    /// A shared directory with no signs of a project: an agent "for everything" is started
+    /// in one like this.
     fn plain(&self, name: &str) -> String {
         let dir = self.dir.join(name);
         fs::create_dir_all(&dir).expect("каталог");
         dir.to_string_lossy().into_owned()
     }
 
-    /// Отправляет хуку событие агента с дополнительными переменными окружения.
+    /// Sends an agent event to the hook with extra environment variables.
     fn event(&self, agent: &str, json: &Value, envs: &[(&str, &str)]) {
         let mut command = self.disp(&["hook", agent]);
         command
@@ -83,7 +84,7 @@ impl Sandbox {
         self.dir.join(format!("state/sessions/{agent}-{sid}.json"))
     }
 
-    /// Поле записи сессии как текст.
+    /// A field of the session record as text.
     fn field(&self, agent: &str, sid: &str, name: &str) -> String {
         let text = fs::read_to_string(self.session_file(agent, sid)).expect("файл сессии");
         let session: Value = serde_json::from_str(&text).expect("запись сессии");
@@ -114,7 +115,7 @@ fn task_stays_with_the_directory_of_the_first_event() {
     sandbox.event("codex", &event("c-1", &home, "UserPromptSubmit"), &[]);
     assert_eq!(sandbox.field("codex", "c-1", "task"), "site-31");
 
-    // Агент ушёл в другой каталог и получил новый промпт: задача прежняя.
+    // The agent moved to another directory and got a new prompt: the task stays the same.
     sandbox.event("codex", &event("c-1", &elsewhere, "PostToolUse"), &[]);
     sandbox.event("codex", &event("c-1", &elsewhere, "UserPromptSubmit"), &[]);
     assert_eq!(sandbox.field("codex", "c-1", "task"), "site-31");
@@ -128,7 +129,7 @@ fn claude_task_comes_from_its_project_directory() {
     let project = sandbox.project("trading-system");
     let scratch = sandbox.project("scratchpad");
 
-    // Первое событие застало агента уже во временном каталоге.
+    // The first event found the agent already in a temporary directory.
     sandbox.event(
         "claude",
         &event("s-1", &scratch, "UserPromptSubmit"),
@@ -165,7 +166,8 @@ fn session_recorded_by_an_older_version_is_repaired_on_any_event() {
     let sandbox = Sandbox::new("repair");
     let project = sandbox.project("trading-system");
     let scratch = sandbox.project("scratchpad");
-    // Запись прежней версии: каталога запуска нет, задача названа по временному каталогу.
+    // A record of an older version: no start directory, the task is named after the
+    // temporary directory.
     let file = sandbox.session_file("claude", "s-3");
     fs::create_dir_all(file.parent().expect("каталог сессий")).expect("каталог сессий");
     let old = serde_json::json!({
@@ -175,7 +177,7 @@ fn session_recorded_by_an_older_version_is_repaired_on_any_event() {
     });
     fs::write(&file, old.to_string()).expect("прежняя запись");
 
-    // Достаточно события инструмента, промпта ждать не нужно.
+    // A tool event is enough, no need to wait for a prompt.
     sandbox.event(
         "claude",
         &event("s-3", &scratch, "PostToolUse"),
@@ -194,7 +196,8 @@ fn repair_fixes_a_silent_session_from_its_transcript() {
     let sandbox = Sandbox::new("silent");
     let project = sandbox.project("trading-system");
     let scratch = sandbox.project("scratchpad");
-    // Запись прежней версии без каталога запуска; сессия молчит, событий больше нет.
+    // A record of an older version without a start directory; the session is silent, no
+    // more events come.
     let file = sandbox.session_file("claude", "s-4");
     fs::create_dir_all(file.parent().expect("каталог сессий")).expect("каталог сессий");
     let old = serde_json::json!({
@@ -202,7 +205,8 @@ fn repair_fixes_a_silent_session_from_its_transcript() {
         "status": "done", "title": "PR #38 code review", "started": 100, "updated": 200,
     });
     fs::write(&file, old.to_string()).expect("прежняя запись");
-    // Запись другого агента: каталог запуска неизвестен, имя задачи не трогаем.
+    // A record of another agent: the start directory is unknown, the task name is left
+    // alone.
     let other = sandbox.session_file("codex", "c-9");
     let named = serde_json::json!({
         "agent": "codex", "session_id": "c-9", "cwd": scratch, "task": "релиз-1.4",
@@ -210,7 +214,7 @@ fn repair_fixes_a_silent_session_from_its_transcript() {
     });
     fs::write(&other, named.to_string()).expect("запись Codex");
 
-    // Транскрипт Claude Code лежит в его каталоге под именем сессии.
+    // The Claude Code transcript lies in its directory under the session name.
     let transcripts = sandbox.dir.join("claude/projects/-home-x-trading-system");
     fs::create_dir_all(&transcripts).expect("каталог транскриптов");
     fs::write(
@@ -236,11 +240,11 @@ fn repair_fixes_a_silent_session_from_its_transcript() {
     assert_eq!(sandbox.field("claude", "s-4", "cwd"), scratch);
     assert_eq!(sandbox.field("codex", "c-9", "task"), "релиз-1.4");
     assert_eq!(sandbox.field("codex", "c-9", "root"), scratch);
-    // Второй запуск ничего не меняет.
+    // A second run changes nothing.
     assert_eq!(run(&sandbox), "исправлено записей: 0\n");
 }
 
-/// Событие записи файла инструментом Claude Code.
+/// An event of a Claude Code tool writing a file.
 fn write(sid: &str, cwd: &str, file: &str) -> Value {
     serde_json::json!({
         "session_id": sid, "cwd": cwd, "hook_event_name": "PostToolUse",
@@ -255,11 +259,12 @@ fn task_is_the_project_the_agent_writes_into() {
     let env = [("CLAUDE_PROJECT_DIR", root.as_str())];
     let task = |sandbox: &Sandbox| sandbox.field("claude", "s-5", "task");
 
-    // Агент запущен в общем каталоге: пока он ничего не пишет, задача — этот каталог.
+    // The agent is started in a shared directory: while it writes nothing, the task is this
+    // directory.
     sandbox.event("claude", &event("s-5", &root, "UserPromptSubmit"), &env);
     assert_eq!(task(&sandbox), "tools");
 
-    // Новый проект в подкаталоге: задача — он.
+    // A new project in a subdirectory: the task is that project.
     let file = format!("{root}/model_dispatcher/src/main.rs");
     sandbox.event("claude", &write("s-5", &root, &file), &env);
     assert_eq!(task(&sandbox), "model_dispatcher");
@@ -267,7 +272,8 @@ fn task_is_the_project_the_agent_writes_into() {
         sandbox.field("claude", "s-5", "project"),
         format!("{root}/model_dispatcher")
     );
-    // Следующий промпт, временный файл вне каталога запуска и файл прямо в нём задачу не меняют.
+    // The next prompt, a temporary file outside the start directory and a file right in it
+    // do not change the task.
     let scratch = sandbox.plain("scratchpad");
     sandbox.event("claude", &event("s-5", &scratch, "UserPromptSubmit"), &env);
     sandbox.event(
@@ -282,7 +288,7 @@ fn task_is_the_project_the_agent_writes_into() {
     );
     assert_eq!(task(&sandbox), "model_dispatcher");
 
-    // Агент перешёл к другому проекту.
+    // The agent moved on to another project.
     sandbox.event(
         "claude",
         &write("s-5", &root, &format!("{root}/term-gfx/gfx.py")),
@@ -330,7 +336,7 @@ fn current_directory_is_a_hint_until_the_first_write() {
     fs::write(format!("{inner}/Cargo.toml"), "").expect("признак проекта");
     let env = [("CLAUDE_PROJECT_DIR", root.as_str())];
     sandbox.event("claude", &event("s-7", &root, "UserPromptSubmit"), &env);
-    // Агент перешёл в подкаталог и что-то там запускает.
+    // The agent moved into a subdirectory and runs something there.
     let shell = serde_json::json!({
         "session_id": "s-7", "cwd": format!("{inner}/src"), "hook_event_name": "PostToolUse",
         "tool_name": "Bash", "tool_input": {"command": "cargo build"},
@@ -346,7 +352,8 @@ fn repair_names_a_silent_session_by_its_last_directory() {
     let inner = sandbox.plain("projects/tools/term-everything");
     fs::create_dir_all(format!("{inner}/.git")).expect("репозиторий");
     fs::write(format!("{inner}/.git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
-    // Запись версии 0.6.2: каталог запуска есть, проекта нет, агент стоит в подкаталоге.
+    // A record of version 0.6.2: there is a start directory, no project, and the agent is in
+    // a subdirectory.
     let file = sandbox.session_file("claude", "s-8");
     fs::create_dir_all(file.parent().expect("каталог сессий")).expect("каталог сессий");
     let old = serde_json::json!({
@@ -355,7 +362,8 @@ fn repair_names_a_silent_session_by_its_last_directory() {
     });
     fs::write(&file, old.to_string()).expect("прежняя запись");
 
-    // То же, но у каталога нет ни репозитория, ни манифеста: проект — сам этот каталог.
+    // The same, but the directory has neither a repository nor a manifest: the project is
+    // this directory itself.
     let bare = sandbox.plain("projects/tools/term-gfx");
     let second = sandbox.session_file("claude", "s-9");
     let old = serde_json::json!({

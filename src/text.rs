@@ -1,5 +1,5 @@
-//! Строковые помощники: те же правила обрезки, выравнивания и подписи времени,
-//! что были в bash-версии. Длина везде считается в символах, а не в байтах.
+//! String helpers: the same rules for cutting, padding and time labels as in the bash
+//! version. Length is counted in characters everywhere, not in bytes.
 
 use std::io::{self, Write};
 
@@ -10,7 +10,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::config::env_nonempty;
 use crate::tr;
 
-/// Текст значения JSON: строка как есть, всё остальное — компактным JSON.
+/// The text of a JSON value: a string as it is, anything else as compact JSON.
 pub fn value_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -18,8 +18,8 @@ pub fn value_text(value: &Value) -> String {
     }
 }
 
-/// Сводит текст к одной строке: переводы строк и табуляции становятся одним пробелом,
-/// пробелы по краям убираются.
+/// Turns text into one line: line breaks and tabs become one space, spaces at the edges
+/// are removed.
 pub fn oneline(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_break = false;
@@ -37,7 +37,7 @@ pub fn oneline(text: &str) -> String {
     out.trim_matches(' ').to_string()
 }
 
-/// Обрезает текст до `max` символов; обрезанный заканчивается многоточием.
+/// Cuts text to `max` characters; cut text ends with an ellipsis.
 pub fn clip(text: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
@@ -50,7 +50,7 @@ pub fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// Приводит текст ровно к `width` символам: лишнее отрезает, недостающее добивает пробелами.
+/// Makes text exactly `width` characters: cuts off the excess, pads the shortfall with spaces.
 pub fn pad(text: &str, width: usize) -> String {
     let len = text.chars().count();
     if len >= width {
@@ -60,12 +60,12 @@ pub fn pad(text: &str, width: usize) -> String {
     }
 }
 
-/// Ширина текста в ячейках терминала: широкие символы занимают две.
+/// The width of text in terminal cells: wide characters take two.
 pub fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// Обрезает текст до `max` ячеек терминала; обрезанный заканчивается многоточием.
+/// Cuts text to `max` terminal cells; cut text ends with an ellipsis.
 pub fn clip_cells(text: &str, max: usize) -> String {
     if width(text) <= max {
         return text.to_string();
@@ -87,8 +87,8 @@ pub fn clip_cells(text: &str, max: usize) -> String {
     out
 }
 
-/// Приводит текст ровно к `cells` ячейкам терминала: лишнее заменяет многоточием,
-/// недостающее добивает пробелами.
+/// Makes text exactly `cells` terminal cells: replaces the excess with an ellipsis, pads the
+/// shortfall with spaces.
 pub fn fit(text: &str, cells: usize) -> String {
     let mut out = clip_cells(text, cells);
     let used = width(&out);
@@ -96,8 +96,8 @@ pub fn fit(text: &str, cells: usize) -> String {
     out
 }
 
-/// Разбивает текст на строки не шире `cells` ячеек. Переносит по пробелам;
-/// слово длиннее строки режется.
+/// Splits text into lines no wider than `cells` cells. Wraps at spaces; a word longer than
+/// a line is cut.
 pub fn wrap(text: &str, cells: usize) -> Vec<String> {
     let cells = cells.max(1);
     let mut lines = Vec::new();
@@ -131,7 +131,7 @@ pub fn wrap(text: &str, cells: usize) -> Vec<String> {
     lines
 }
 
-/// Путь с `~` вместо домашнего каталога.
+/// The path with `~` instead of the home directory.
 pub fn home_relative(path: &str) -> String {
     match env_nonempty("HOME") {
         Some(home) if path == home => "~".to_string(),
@@ -143,21 +143,21 @@ pub fn home_relative(path: &str) -> String {
     }
 }
 
-/// Текст без разметки Markdown: в одной строке таблицы звёздочки и решётки только мешают.
+/// Text without Markdown markup: in one line of a table, asterisks and hashes only get in the way.
 pub fn unmarked(text: &str) -> String {
     let cleaned: String = text.chars().filter(|ch| !matches!(ch, '*' | '`')).collect();
     cleaned.trim_start_matches(['#', ' ']).to_string()
 }
 
-/// Местное время в заданном формате; пусто, если метка времени некорректна.
+/// Local time in the given format; empty if the timestamp is invalid.
 pub fn local_time(ts: i64, format: &str) -> String {
     DateTime::from_timestamp(ts, 0)
         .map(|time| time.with_timezone(&Local).format(format).to_string())
         .unwrap_or_default()
 }
 
-/// Латинская буква той же клавиши в русской или украинской раскладке: панелью можно
-/// управлять, не переключая раскладку.
+/// The Latin letter of the same key in the Russian or Ukrainian layout: the panel can be
+/// controlled without switching the layout.
 pub fn latin_key(ch: char) -> char {
     match ch {
         'й' | 'Й' => 'q',
@@ -174,14 +174,14 @@ pub fn latin_key(ch: char) -> char {
         'г' | 'Г' => 'u',
         'р' | 'Р' => 'h',
         'е' | 'Е' => 't',
-        // Украинская раскладка: на месте `ы` стоит `і`.
+        // Ukrainian layout: `і` stands in place of `ы`.
         'ы' | 'і' => 's',
         'Ы' | 'І' => 'S',
         other => other,
     }
 }
 
-/// Возраст для колонки таблицы, не шире четырёх знаков: `45с`, `12м`, `3ч`, `2д`.
+/// An age for a table column, at most four characters wide: `45s`, `12m`, `3h`, `2d`.
 pub fn age(seconds: i64) -> String {
     let d = seconds.max(0);
     if d < 60 {
@@ -196,7 +196,7 @@ pub fn age(seconds: i64) -> String {
     }
 }
 
-/// Длительность хода для уведомления: `45с`, `12м`, `1ч 5м`.
+/// The duration of a turn for a notification: `45s`, `12m`, `1h 5m`.
 pub fn dur(seconds: i64) -> String {
     let d = seconds.max(0);
     if d < 60 {
@@ -208,25 +208,25 @@ pub fn dur(seconds: i64) -> String {
     }
 }
 
-/// Минуты коротко: `12м`.
+/// Minutes in short: `12m`.
 pub fn minutes(count: i64) -> String {
     tr!("{count}m", "{count}м", "{count}хв")
 }
 
-/// Часы коротко: `3ч`.
+/// Hours in short: `3h`.
 pub fn hours(count: i64) -> String {
     tr!("{count}h", "{count}ч", "{count}г")
 }
 
-/// Печатает текст в stdout. Ошибку записи (например, закрытый канал в `disp ls | head`)
-/// молча игнорирует: упасть из-за неё было бы хуже.
+/// Prints text to stdout. Silently ignores a write error (for example, a closed pipe in
+/// `disp ls | head`): crashing because of it would be worse.
 pub fn emit(text: &str) {
     let mut out = io::stdout().lock();
     let _ = out.write_all(text.as_bytes());
     let _ = out.flush();
 }
 
-/// Печатает строку в stderr, игнорируя ошибку записи.
+/// Prints a line to stderr, ignoring a write error.
 pub fn warn(text: &str) {
     let mut err = io::stderr().lock();
     let _ = err.write_all(text.as_bytes());

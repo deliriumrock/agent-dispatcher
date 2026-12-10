@@ -1,4 +1,4 @@
-//! Команды для человека: таблица, подробности, приёмка, журнал, уборка, проверка окружения.
+//! Commands for a person: table, details, acceptance, journal, cleanup, environment check.
 
 use std::collections::HashMap;
 use std::env;
@@ -25,14 +25,14 @@ use crate::store::{self, Store};
 use crate::text::{age, clip, emit, local_time, pad, warn};
 use crate::{t, tr};
 
-/// Суммарная ширина всех колонок таблицы, кроме последней («ЧТО»).
+/// The total width of all table columns except the last one (WHAT).
 const FIXED_COLUMNS: usize = 81;
-/// До скольких строк `disp gc` укорачивает журнал.
+/// How many lines `disp gc` cuts the journal down to.
 const JOURNAL_KEEP: usize = 5000;
 
-/// `disp ls [-a] [--json]`: таблица незакрытых сессий.
+/// `disp ls [-a] [--json]`: the table of open sessions.
 pub fn ls(args: &[String]) -> u8 {
-    // Сначала — что изменилось без хуков: агенты в контейнерах, сессии, ушедшие в фон.
+    // First, what changed without hooks: agents in containers, sessions sent to the background.
     observe::sync(&Store::new(Paths::from_env()));
     let board = Board::load();
     let mut all = false;
@@ -53,7 +53,7 @@ pub fn ls(args: &[String]) -> u8 {
     0
 }
 
-/// Все сессии в виде JSON-массива: поля файла плюс вычисленные `sid` и `view`.
+/// All sessions as a JSON array: the fields of the file plus the computed `sid` and `view`.
 fn json_rows(board: &Board) -> String {
     let rows: Vec<Value> = board
         .rows()
@@ -69,7 +69,7 @@ fn json_rows(board: &Board) -> String {
     serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string())
 }
 
-/// Таблица сессий: сверху то, что требует человека, внутри группы — самое давнее.
+/// The table of sessions: on top what needs a person; within a group, the oldest first.
 fn table(board: &Board, cols: usize, all: bool, color: bool) -> String {
     let rows = board.visible(all);
     if rows.is_empty() {
@@ -114,7 +114,7 @@ fn table(board: &Board, cols: usize, all: bool, color: bool) -> String {
             },
         );
         lines.push(paint(&line, row.view.color(), color));
-        // Работающие агенты сессии — строками под ней, от колонки статуса.
+        // The running agents of the session go as lines under it, from the status column.
         for agent in row.agent_lines(board.now) {
             let agent = format!(
                 "{} └ {}",
@@ -135,7 +135,8 @@ fn paint(text: &str, code: &str, color: bool) -> String {
     }
 }
 
-/// Нужен ли цвет: да в терминале, а `DISP_COLOR=1` и `DISP_COLOR=0` решают явно.
+/// Whether colour is wanted: yes in a terminal, and `DISP_COLOR=1` and `DISP_COLOR=0` decide
+/// explicitly.
 fn color_wanted() -> bool {
     match env_nonempty("DISP_COLOR").as_deref() {
         Some("1") => true,
@@ -144,7 +145,7 @@ fn color_wanted() -> bool {
     }
 }
 
-/// Ширина терминала: `COLUMNS`, иначе размер окна, иначе 120.
+/// The terminal width: `COLUMNS`, otherwise the window size, otherwise 120.
 fn term_cols() -> usize {
     env_nonempty("COLUMNS")
         .and_then(|value| value.parse().ok())
@@ -152,10 +153,10 @@ fn term_cols() -> usize {
         .unwrap_or(120)
 }
 
-/// Живая таблица без управления: перерисовывается раз в `pause`. Так `disp watch`
-/// работает там, где нет полноценного терминала.
+/// A live table without controls: it is redrawn every `pause`. This way `disp watch`
+/// works where there is no full terminal.
 pub fn watch_plain(pause: Duration) -> u8 {
-    // Перед выходом по Ctrl-C возвращаем курсор.
+    // Restore the cursor before exiting on Ctrl-C.
     let _ = ctrlc::set_handler(|| {
         let _ = io::stdout().write_all(b"\x1b[?25h");
         std::process::exit(0);
@@ -175,7 +176,8 @@ pub fn watch_plain(pause: Duration) -> u8 {
             .and_then(|()| out.flush())
             .is_err()
         {
-            // Вывод закрыт: терминал пропал или читатель трубы вышел. Показывать некому.
+            // The output is closed: the terminal is gone or the reader of the pipe has exited.
+            // There is no one to show to.
             return 0;
         }
         drop(out);
@@ -183,7 +185,7 @@ pub fn watch_plain(pause: Duration) -> u8 {
     }
 }
 
-/// `disp show <id|задача>`: подробности сессии.
+/// `disp show <id|task>`: the details of a session.
 pub fn show(args: &[String]) -> u8 {
     let Some(query) = args.first() else {
         warn(t!(
@@ -193,7 +195,8 @@ pub fn show(args: &[String]) -> u8 {
         ));
         return 2;
     };
-    // Агенты сессии и передачу в фон видно только сверкой, как в `ls`.
+    // The agents of a session and a handover to the background are seen only by a sweep, as
+    // in `ls`.
     observe::sync(&Store::new(Paths::from_env()));
     let board = Board::load();
     let found: Vec<Row> = board
@@ -219,11 +222,11 @@ pub fn show(args: &[String]) -> u8 {
     0
 }
 
-/// Текст подробностей одной сессии.
+/// The text of the details of one session.
 fn details(row: &Row, now: i64) -> String {
     let s = &row.session;
     let mut lines = vec![format!("{}  {}  [{}]", row.sid, s.label(), s.agent)];
-    // Поле подробностей: название и значение, значения выровнены.
+    // A details field: a name and a value, with the values aligned.
     let field = |key: &str, value: &str| format!("  {:<10} {value}", format!("{key}:"));
     let closed = if s.ended {
         let reason = s
@@ -311,8 +314,8 @@ fn utc(ts: i64) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
-/// Сессии, подходящие под селектор команд `ok` и `name`: короткий id (или его начало
-/// от трёх символов), имя задачи, полный id, а также `--ended` и `--done`.
+/// Sessions that match the selector of the `ok` and `name` commands: a short id (or its
+/// start, from three characters), a task name, a full id, and also `--ended` and `--done`.
 fn matching(board: &Board, query: &str) -> Vec<Row> {
     board
         .rows()
@@ -333,12 +336,12 @@ fn matching(board: &Board, query: &str) -> Vec<Row> {
         .collect()
 }
 
-/// «Не найдено: …» на языке интерфейса.
+/// "Not found: …" in the interface language.
 fn not_found(query: &str) -> String {
     tr!("Not found: {query}", "Не найдено: {query}", "Не знайдено: {query}")
 }
 
-/// `disp ok [-f] <id|задача>... | --ended | --done`: принять результат.
+/// `disp ok [-f] <id|task>... | --ended | --done`: accept the result.
 pub fn ok(args: &[String]) -> u8 {
     if args.is_empty() {
         warn(t!(
@@ -406,8 +409,8 @@ pub fn ok(args: &[String]) -> u8 {
     0
 }
 
-/// `disp yes <id|задача>`: ответить агенту вариантом по умолчанию — нажать Enter в его
-/// панели zellij. Только для одной сессии, которая сейчас ждёт человека.
+/// `disp yes <id|task>`: answer the agent with the default choice by pressing Enter in its
+/// zellij pane. Only for one session that is waiting for a person now.
 pub fn yes(args: &[String]) -> u8 {
     let usage = || {
         warn(t!(
@@ -459,7 +462,7 @@ pub fn yes(args: &[String]) -> u8 {
     }
 }
 
-/// `disp name <id> <текст>`: дать строке понятное название.
+/// `disp name <id> <text>`: give a row a clear title.
 pub fn name(args: &[String]) -> u8 {
     let usage = || {
         warn(t!(
@@ -499,17 +502,18 @@ pub fn name(args: &[String]) -> u8 {
     0
 }
 
-/// `disp label`: поставить подписи `#номер название` на панели zellij всех открытых
-/// сессий из списка сразу, не дожидаясь их следующего события.
+/// `disp label`: put the labels `#number title` on the zellij panes of all open sessions in
+/// the list at once, without waiting for their next event.
 ///
-/// У сессии, названия которой диспетчер ещё не знает, оно берётся из заголовка панели:
-/// иначе подпись заменила бы понятный заголовок программы именем задачи.
+/// For a session whose title the dispatcher does not know yet, it is taken from the pane
+/// title: otherwise the label would replace the clear title of the program with the task
+/// name.
 pub fn label() -> u8 {
     // A session whose agy has exited is closed first, so that its pane is not labelled.
     agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
-    // Убранные строки не подписываются: их запись могла устареть, а панель с тем же
-    // номером уже занята другой сессией.
+    // Removed rows are not labelled: their record may be out of date, and the pane with that
+    // number may already belong to another session.
     let open = |row: &Row| {
         !row.session.ended
             && !row.session.accepted
@@ -527,7 +531,7 @@ pub fn label() -> u8 {
         store::read_session(&row.path).is_some_and(|session| still_there(row, &session))
     };
 
-    // Прежняя подпись скрывает заголовок программы: сначала снимаем её.
+    // The old label hides the title of the program: take it off first.
     let mut untitled: Vec<&Row> = Vec::new();
     for row in rows.iter().filter(|row| row.session.title.is_empty()) {
         if fresh(row) {
@@ -552,8 +556,8 @@ pub fn label() -> u8 {
             found.push((row, title));
         }
     }
-    // Найденные названия записываем под блокировкой и в свежую копию: пока шёл опрос
-    // zellij, сессию мог изменить хук.
+    // The found titles are written under the lock and into a fresh copy: while zellij was
+    // being queried, the hook may have changed the session.
     if !found.is_empty() {
         let _lock = board.store.lock();
         for (row, title) in found {
@@ -593,8 +597,8 @@ pub fn label() -> u8 {
     0
 }
 
-/// `disp repair`: дополнить записи прежних версий каталогом запуска агента
-/// и исправить по нему задачу. Панель делает это сама при запуске.
+/// `disp repair`: add the launch directory of the agent to records of earlier versions
+/// and correct the task by it. The panel does this itself when it starts.
 pub fn repair() -> u8 {
     let repaired = board::repair_roots(&Board::load());
     emit(&tr!(
@@ -605,11 +609,11 @@ pub fn repair() -> u8 {
     0
 }
 
-/// `disp gui [--window]`: графическая оболочка.
+/// `disp gui [--window]`: the graphical shell.
 ///
-/// В панели терминала, который сообщает свой размер в пикселях, оболочка показывается
-/// прямо в панели через term-everything; иначе и с ключом `--window` — обычным окном
-/// на рабочем столе. Команда заменяет собой процесс `disp`.
+/// In the pane of a terminal that reports its size in pixels, the shell shows right in
+/// the pane through term-everything; otherwise, and with the `--window` flag, as a normal
+/// window on the desktop. The command replaces the `disp` process.
 pub fn gui(args: &[String]) -> u8 {
     let board = Board::load();
     let Some(program) = gui_program(&board) else {
@@ -627,8 +631,8 @@ pub fn gui(args: &[String]) -> u8 {
         (Some((width, height)), Some(compositor)) => {
             let size = format!("{width}x{height}");
             let mut command = Command::new(compositor);
-            // term-everything на Wayland считает кадр RGBA, хотя программы отдают BGRA:
-            // без подсказки красный и синий меняются местами.
+            // term-everything on Wayland takes the frame as RGBA, though programs give BGRA:
+            // without a hint, red and blue swap places.
             if env::var_os("TERM_EVERYTHING_PIXEL_TYPE").is_none() {
                 command.env("TERM_EVERYTHING_PIXEL_TYPE", "BGRA8");
             }
@@ -651,7 +655,7 @@ pub fn gui(args: &[String]) -> u8 {
         }
         (None, _) => Command::new(&program),
     };
-    // При успехе управление сюда не возвращается.
+    // On success, control does not return here.
     let err = command.exec();
     warn(&tr!(
         "disp gui: could not start: {err}",
@@ -661,7 +665,7 @@ pub fn gui(args: &[String]) -> u8 {
     1
 }
 
-/// Программа графической оболочки: `DISP_GUI_BIN`, рядом с самой `disp`, в `PATH`.
+/// The program of the graphical shell: `DISP_GUI_BIN`, next to `disp` itself, in `PATH`.
 pub fn gui_program(board: &Board) -> Option<PathBuf> {
     if let Some(path) = board.settings.get("DISP_GUI_BIN") {
         return Some(PathBuf::from(path));
@@ -669,7 +673,7 @@ pub fn gui_program(board: &Board) -> Option<PathBuf> {
     companion("disp-gui")
 }
 
-/// Программа из той же поставки, что `disp`: рядом с ней, а если там нет — в `PATH`.
+/// A program from the same package as `disp`: next to it, or in `PATH` if it is not there.
 pub fn companion(name: &str) -> Option<PathBuf> {
     let beside = env::current_exe()
         .ok()
@@ -678,7 +682,7 @@ pub fn companion(name: &str) -> Option<PathBuf> {
     beside.or_else(|| which(name))
 }
 
-/// Программа значка в трее: `DISP_TRAY_BIN`, рядом с самой `disp`, в `PATH`.
+/// The program of the tray icon: `DISP_TRAY_BIN`, next to `disp` itself, in `PATH`.
 fn tray_program(board: &Board) -> Option<PathBuf> {
     match board.settings.get("DISP_TRAY_BIN") {
         Some(path) => Some(PathBuf::from(path)),
@@ -686,32 +690,32 @@ fn tray_program(board: &Board) -> Option<PathBuf> {
     }
 }
 
-/// Чем кончилась попытка показать значок в трее.
+/// How an attempt to show the tray icon ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayStart {
-    /// Значок запущен.
+    /// The icon is started.
     Started,
-    /// Значок уже был в трее.
+    /// The icon was already in the tray.
     Running,
-    /// Программы `disp-tray` нет.
+    /// There is no `disp-tray` program.
     Missing,
-    /// Запустить не удалось; текст для человека.
+    /// It could not be started; the text is for a person.
     Failed(String),
 }
 
-/// Код выхода `disp-tray --detach`, когда значок уже в трее.
+/// The exit code of `disp-tray --detach` when the icon is already in the tray.
 pub const TRAY_RUNNING_EXIT: i32 = 3;
 
-/// Показывает значок в трее, если его ещё нет.
+/// Shows the tray icon if it is not there yet.
 ///
-/// Запускает `disp-tray --detach` и ждёт его: тот запускает сам значок и сразу выходит.
-/// Так значок не становится дочерним процессом `disp` и не остаётся зомби, когда его
-/// убирают, а `disp` тем временем ещё работает. При этом результат честный: ошибку
-/// запуска самой программы (нет файла, нет права на исполнение) возвращает `spawn`,
-/// а ошибку запуска значка — `disp-tray --detach` своим кодом выхода и текстом.
-/// Своя группа процессов — закрытие терминала и Ctrl+C до значка не доходят.
-/// Переменные zellij убираются: значок должен вести себя одинаково, откуда бы его ни
-/// запустили, в том числе при входе в систему.
+/// Runs `disp-tray --detach` and waits for it: that one starts the icon itself and exits at
+/// once. This way the icon does not become a child process of `disp` and does not stay a
+/// zombie when it is removed while `disp` is still running. The result is still honest: a
+/// failure to start the program itself (no file, no permission to execute) comes from
+/// `spawn`, and a failure to start the icon from `disp-tray --detach`, with its exit code
+/// and text. Its own process group: closing the terminal and Ctrl+C do not reach the icon.
+/// The zellij variables are removed: the icon must behave the same wherever it was started
+/// from, including at login.
 pub fn start_tray(board: &Board) -> TrayStart {
     let Some(program) = tray_program(board) else {
         return TrayStart::Missing;
@@ -757,10 +761,10 @@ pub fn start_tray(board: &Board) -> TrayStart {
     }
 }
 
-/// Значок вместе с панелью: `disp watch` и `disp gui` показывают его сами. Не показывают
-/// при `DISP_TRAY=0`, в сеансе SSH (рабочий стол, где появился бы значок, не перед
-/// глазами) и без рабочего стола. Молча: панель сейчас займёт экран, а значок — не то,
-/// ради чего её открывали.
+/// The icon along with the panel: `disp watch` and `disp gui` show it themselves. They do
+/// not show it with `DISP_TRAY=0`, in an SSH session (the desktop where the icon would
+/// appear is not in front of you) or without a desktop. Silently: the panel is about to take
+/// the screen, and the icon is not what it was opened for.
 pub fn tray_alongside(board: &Board) {
     let desktop = cfg!(target_os = "macos")
         || env_nonempty("WAYLAND_DISPLAY").is_some()
@@ -774,11 +778,11 @@ pub fn tray_alongside(board: &Board) {
     let _ = start_tray(board);
 }
 
-/// `disp tray [ключи]`: значок в трее.
+/// `disp tray [flags]`: the tray icon.
 ///
-/// Без ключей запускает `disp-tray` в фоне, отдельно от терминала, и сразу возвращается;
-/// если значок уже в трее, второй не запускается. С ключами (`--autostart` и другие)
-/// передаёт их `disp-tray` и заменяется им.
+/// Without flags, starts `disp-tray` in the background, apart from the terminal, and
+/// returns at once; if the icon is already in the tray, a second one is not started. With
+/// flags (`--autostart` and others), passes them to `disp-tray` and is replaced by it.
 pub fn tray(args: &[String]) -> u8 {
     let board = Board::load();
     if !args.is_empty() {
@@ -818,7 +822,7 @@ pub fn tray(args: &[String]) -> u8 {
     }
 }
 
-/// Сообщение о том, что программы значка нет.
+/// The message that the icon program is missing.
 fn tray_missing() -> &'static str {
     t!(
         "disp tray: disp-tray not found (build and install: make install-tray)",
@@ -827,7 +831,7 @@ fn tray_missing() -> &'static str {
     )
 }
 
-/// Сообщение о том, что значок не запустился.
+/// The message that the icon did not start.
 fn tray_failed(err: &str) -> String {
     tr!(
         "disp tray: could not start: {err}",
@@ -836,7 +840,7 @@ fn tray_failed(err: &str) -> String {
     )
 }
 
-/// Программа term-everything: `DISP_TERM_EVERYTHING` или `term-everything` в `PATH`.
+/// The term-everything program: `DISP_TERM_EVERYTHING` or `term-everything` in `PATH`.
 fn term_everything(board: &Board) -> Option<PathBuf> {
     match board.settings.get("DISP_TERM_EVERYTHING") {
         Some(path) => Some(PathBuf::from(path)).filter(|path| path.is_file()),
@@ -844,10 +848,10 @@ fn term_everything(board: &Board) -> Option<PathBuf> {
     }
 }
 
-/// Размер места под окно в панели терминала, в пикселях: панель без одной строки,
-/// которую term-everything занимает своей строкой состояния. `None`, если вывод идёт
-/// не в терминал или терминал не сообщает размер в пикселях. `DISP_GUI_SIZE=ШxВ`
-/// задаёт размер явно.
+/// The size of the room for the window in the terminal pane, in pixels: the pane minus one
+/// line, which term-everything takes for its status line. `None` if the output does not go
+/// to a terminal or the terminal does not report its size in pixels. `DISP_GUI_SIZE=WxH`
+/// sets the size explicitly.
 fn pane_pixels() -> Option<(u32, u32)> {
     if let Some(given) = env_nonempty("DISP_GUI_SIZE") {
         let (width, height) = given.split_once('x')?;
@@ -864,10 +868,11 @@ fn pane_pixels() -> Option<(u32, u32)> {
     Some((u32::from(size.width), u32::from(size.height - row)))
 }
 
-/// `disp unlabel`: снять подписи диспетчера со всех панелей zellij.
+/// `disp unlabel`: remove the dispatcher's labels from all zellij panes.
 pub fn unlabel() -> u8 {
     let board = Board::load();
-    // Сессии zellij, где могли остаться подписи: текущая и те, где шли сессии агентов.
+    // The zellij sessions where labels may be left: the current one and those where agent
+    // sessions ran.
     let mut sessions: Vec<String> = env_nonempty("ZELLIJ_SESSION_NAME").into_iter().collect();
     for row in board.rows() {
         if let Some((zellij, _)) = panes::target(&row.session.place)
@@ -892,7 +897,7 @@ pub fn unlabel() -> u8 {
     0
 }
 
-/// `disp log [N]`: последние смены статуса.
+/// `disp log [N]`: the latest status changes.
 pub fn log(args: &[String]) -> u8 {
     let limit = args
         .first()
@@ -921,7 +926,8 @@ pub fn log(args: &[String]) -> u8 {
     0
 }
 
-/// `disp gc [дней]`: удалить принятые и пустые записи старше N дней, укоротить журнал.
+/// `disp gc [days]`: delete accepted and empty records older than N days, and shorten the
+/// journal.
 pub fn gc(args: &[String]) -> u8 {
     let days = args
         .first()
@@ -956,7 +962,7 @@ pub fn gc(args: &[String]) -> u8 {
     0
 }
 
-/// `disp doctor`: проверка окружения и того, какие агенты шлют события.
+/// `disp doctor`: a check of the environment and of which agents send events.
 pub fn doctor() -> u8 {
     let board = Board::load();
     let paths = &board.store.paths;
@@ -1064,7 +1070,7 @@ pub fn doctor() -> u8 {
     0
 }
 
-/// Справка по командам.
+/// Help on the commands.
 pub fn usage() -> String {
     tr!(
         "disp {VERSION} — dispatcher for AI agent sessions

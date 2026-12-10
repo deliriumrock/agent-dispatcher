@@ -1,9 +1,9 @@
-//! Жизнь значка: показывает его, раз в секунду смотрит на каталог сессий, обновляет
-//! значок и меню, выполняет нажатия.
+//! The life of the icon: shows it, looks at the sessions directory once a second, updates
+//! the icon and the menu, and handles clicks.
 //!
-//! Цикл событий у систем свой. На Linux значок обслуживает поток D-Bus (`ksni`), и
-//! главному потоку достаточно ждать сигналов из канала. На macOS меню живёт только при
-//! цикле событий AppKit в главном потоке; его ведёт `tao`.
+//! Each system has its own event loop. On Linux a D-Bus thread (`ksni`) serves the icon,
+//! and the main thread only has to wait for signals from a channel. On macOS the menu lives
+//! only with the AppKit event loop on the main thread; `tao` runs it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,31 +23,31 @@ use crate::menu;
 use crate::model::{Action, Tray};
 use crate::startup::Outcome;
 
-/// Как часто смотреть, не изменился ли каталог сессий.
+/// How often to check whether the sessions directory has changed.
 const POLL: Duration = Duration::from_secs(1);
-/// Как часто пересчитывать значок, даже если файлы не менялись: сессия становится
-/// молчащей со временем, а проверка процессов видит смену процессов.
+/// How often to recompute the icon even if the files did not change: a session becomes
+/// quiet over time, and the process check sees processes change.
 const RECHECK_SEC: i64 = 30;
 
-/// Сигнал от трея главному потоку.
+/// A signal from the tray to the main thread.
 #[derive(Clone, Debug)]
 pub enum Signal {
-    /// Нажат пункт меню с этим идентификатором.
+    /// The menu item with this id was clicked.
     Menu(String),
-    /// Значок активирован: двойной щелчок в GNOME, щелчок в KDE.
+    /// The icon was activated: a double click in GNOME, a click in KDE.
     Activate,
 }
 
-/// Продолжать ли работу после сигнала.
+/// Whether to go on after a signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
-    /// Работать дальше.
+    /// Keep running.
     Go,
-    /// Убрать значок и выйти.
+    /// Remove the icon and exit.
     Quit,
 }
 
-/// Значок и то, что он сейчас показывает.
+/// The icon and what it shows now.
 pub struct App {
     store: Store,
     tray: Tray,
@@ -56,10 +56,10 @@ pub struct App {
 }
 
 impl App {
-    /// Значок по файлам диспетчера; на экране он появится после `show`.
+    /// The icon from the dispatcher files; it appears on screen after `show`.
     pub fn new(store: Store) -> Self {
-        // Агенты в контейнерах: фоновый поток записывает перемены у них в файлы сессий,
-        // а значок видит их, как события хуков, не дожидаясь `docker exec`.
+        // Agents in containers: a background thread writes their changes to the session
+        // files, and the icon sees them like hook events, without waiting for `docker exec`.
         observe::watch(store.clone());
         App {
             store,
@@ -69,12 +69,12 @@ impl App {
         }
     }
 
-    /// Показывает значок. На macOS вызывается только из запущенного цикла событий.
+    /// Shows the icon. On macOS it is called only from the running event loop.
     pub fn show(&mut self) -> Result<(), String> {
         let tray = self.read();
         let builder = TrayIconBuilder::new().with_id("disp");
-        // На Linux заголовок — имя значка для оболочки и подсказки. На macOS он стал бы
-        // надписью рядом со значком в строке меню.
+        // On Linux the title is the name of the icon for the shell and the tooltip. On macOS
+        // it would become a label next to the icon in the menu bar.
         let builder = if cfg!(target_os = "macos") {
             builder
         } else {
@@ -91,8 +91,8 @@ impl App {
         Ok(())
     }
 
-    /// Перечитывает сессии, если изменился их каталог или пришло время, и обновляет
-    /// значок, если изменилось то, что он показывает.
+    /// Rereads the sessions if their directory changed or it is time, and updates the
+    /// icon if what it shows has changed.
     pub fn refresh(&mut self) {
         if self.seen.as_ref() == Some(&self.stamp()) {
             return;
@@ -131,7 +131,7 @@ impl App {
         self.tray = next;
     }
 
-    /// Выполняет нажатие. Неудачу показывает уведомлением: окна, где её написать, нет.
+    /// Handles a click. A failure is shown as a notification: there is no window to write it in.
     pub fn handle(&mut self, signal: Signal) -> Flow {
         let action = match signal {
             Signal::Menu(id) => Action::parse(&id),
@@ -158,14 +158,15 @@ impl App {
         Flow::Go
     }
 
-    /// Свежая модель значка по файлам.
+    /// A fresh model of the icon from the files.
     fn read(&mut self) -> Tray {
         self.seen = Some(self.stamp());
         let board = Board::load();
         Tray::from_rows(&board.visible(false), board.now)
     }
 
-    /// Отпечаток того, от чего зависит значок: файлы сессий и время с шагом `RECHECK_SEC`.
+    /// A fingerprint of what the icon depends on: the session files and the time in steps
+    /// of `RECHECK_SEC`.
     fn stamp(&self) -> (Signature, i64) {
         (
             store::dir_signature(&self.store.paths.sessions),
@@ -174,7 +175,7 @@ impl App {
     }
 }
 
-/// Картинка значка для модели.
+/// The icon picture for the model.
 fn picture(tray: &Tray) -> Result<Icon, String> {
     Icon::from_rgba(icon::render(tray.level, tray.count), icon::SIZE, icon::SIZE)
         .map_err(|err| {
@@ -186,13 +187,13 @@ fn picture(tray: &Tray) -> Result<Icon, String> {
         })
 }
 
-/// Сообщение в журнал ошибок программы.
+/// A message to the program's error log.
 fn warn(text: &str) {
     eprintln!("disp-tray: {text}");
 }
 
-/// Отдаёт сигналы трея в `sink`. `activate` — передавать ли щелчки по значку: на macOS
-/// щелчок открывает меню, и отдельного действия у него нет.
+/// Passes the tray signals to `sink`. `activate`: whether to pass clicks on the icon; on
+/// macOS a click opens the menu and has no action of its own.
 fn listen(sink: impl Fn(Signal) + Send + Sync + 'static, activate: bool) {
     let sink = Arc::new(sink);
     let menu_sink = Arc::clone(&sink);
@@ -213,8 +214,8 @@ fn listen(sink: impl Fn(Signal) + Send + Sync + 'static, activate: bool) {
     }
 }
 
-/// Показывает значок, отдаёт итог в `told` — показан или почему нет — и при удаче ведёт
-/// значок дальше.
+/// Shows the icon, passes the result to `told` (shown, or why not) and on success keeps
+/// the icon going.
 fn begin(app: &mut App, told: impl FnOnce(&Outcome)) -> Result<(), ()> {
     match app.show() {
         Ok(()) => {
@@ -229,8 +230,8 @@ fn begin(app: &mut App, told: impl FnOnce(&Outcome)) -> Result<(), ()> {
     }
 }
 
-/// Показывает значок и ведёт его, пока не нажато «Убрать значок». Итог показа отдаёт в
-/// `told`. Код выхода программы.
+/// Shows the icon and runs it until "Remove the icon" is clicked. Passes the result of
+/// showing it to `told`. Returns the exit code of the program.
 #[cfg(not(target_os = "macos"))]
 pub fn run(mut app: App, told: impl FnOnce(&Outcome)) -> u8 {
     use std::sync::mpsc::{self, RecvTimeoutError};
@@ -258,8 +259,8 @@ pub fn run(mut app: App, told: impl FnOnce(&Outcome)) -> u8 {
     }
 }
 
-/// Показывает значок и ведёт его, пока не нажато «Убрать значок». Итог показа отдаёт в
-/// `told`. Цикл событий AppKit не возвращает управление: программа завершается из него.
+/// Shows the icon and runs it until "Remove the icon" is clicked. Passes the result of
+/// showing it to `told`. The AppKit event loop does not return: the program exits from it.
 #[cfg(target_os = "macos")]
 pub fn run(mut app: App, told: impl FnOnce(&Outcome) + 'static) -> u8 {
     use std::sync::Mutex;
@@ -270,7 +271,7 @@ pub fn run(mut app: App, told: impl FnOnce(&Outcome) + 'static) -> u8 {
     use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 
     let mut event_loop = EventLoopBuilder::<Signal>::with_user_event().build();
-    // Только значок в строке меню: без значка в Dock и без своего меню программы.
+    // Only the icon in the menu bar: no icon in the Dock and no menu of the program's own.
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
     let proxy = Mutex::new(event_loop.create_proxy());
     listen(
@@ -285,7 +286,7 @@ pub fn run(mut app: App, told: impl FnOnce(&Outcome) + 'static) -> u8 {
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + POLL);
         match event {
-            // Значок в строке меню создаётся, когда цикл событий уже запущен.
+            // The menu bar icon is created when the event loop is already running.
             Event::NewEvents(StartCause::Init) => {
                 if let Some(told) = told.take()
                     && begin(&mut app, told).is_err()

@@ -1,13 +1,13 @@
-# Сборка, проверка и установка disp.
+# Build, check and install disp.
 #
-#   make           собрать
-#   make test      модульные тесты и приёмочный набор test.sh
-#   make install   собрать и поставить в ~/.local/bin/disp
-#   make gui           собрать графическую оболочку disp-gui
-#   make install-gui   собрать её и поставить в ~/.local/bin/disp-gui
-#   make tray          собрать значок в трее disp-tray (Linux, macOS)
-#   make install-tray  собрать его и поставить в ~/.local/bin/disp-tray
-#   make bump      повысить номер сборки: 0.8.001 → 0.8.002
+#   make           build
+#   make test      unit tests and the test.sh acceptance suite
+#   make install   build and install to ~/.local/bin/disp
+#   make gui           build the graphical shell disp-gui
+#   make install-gui   build it and install to ~/.local/bin/disp-gui
+#   make tray          build the tray icon disp-tray (Linux, macOS)
+#   make install-tray  build it and install to ~/.local/bin/disp-tray
+#   make bump      raise the build number: 0.8.001 → 0.8.002
 
 PREFIX ?= $(HOME)/.local
 BIN := $(PREFIX)/bin/disp
@@ -22,14 +22,15 @@ test: build
 	cargo test --release
 	bash test.sh $(BUILT)
 
-# Хуки агентов вызывают disp постоянно, поэтому файл подменяется переименованием,
-# а не перезаписью: в любой момент на месте либо старая версия, либо новая.
+# Agent hooks call disp all the time, so the file is replaced by a rename, not
+# overwritten: at any moment either the old version or the new one is in place.
 install: build
 	install -m 755 $(BUILT) $(BIN).new
 	mv -f $(BIN).new $(BIN)
 	@$(BIN) --version
 
-# Графическая оболочка — отдельный пакет с тяжёлыми зависимостями: собирается минуты две.
+# The graphical shell is a separate package with heavy dependencies: it takes about two
+# minutes to build.
 gui:
 	cargo build --release -p disp-gui
 
@@ -38,9 +39,9 @@ install-gui: gui
 	mv -f $(PREFIX)/bin/disp-gui.new $(PREFIX)/bin/disp-gui
 	@$(PREFIX)/bin/disp-gui --help | head -1
 
-# Значок в трее — тоже отдельный пакет: на Linux он говорит с оболочкой по D-Bus,
-# на macOS — с AppKit. Запущенный значок не мешает замене файла: старый процесс
-# работает со старой версией, пока его не перезапустят.
+# The tray icon is a separate package too: on Linux it talks to the shell over D-Bus,
+# on macOS to AppKit. A running icon does not get in the way of replacing the file: the
+# old process runs the old version until it is restarted.
 tray:
 	cargo build --release -p disp-tray
 
@@ -49,10 +50,10 @@ install-tray: tray
 	mv -f $(PREFIX)/bin/disp-tray.new $(PREFIX)/bin/disp-tray
 	@$(PREFIX)/bin/disp-tray --version
 
-# Номер сборки — третья цифра версии в первой строке `version = "…"` в Cargo.toml
-# (раздел [workspace.package]: версия общая для disp и disp-gui). Повышается перед
-# каждой сборкой, которая уходит в работу, чтобы по шапке панели и `disp --version`
-# было видно, что запущена новая.
+# The build number is the third number of the version in the first `version = "…"` line
+# of Cargo.toml (the [workspace.package] section: disp and disp-gui share the version). It
+# is raised before every build that goes into use, so that the panel header and
+# `disp --version` show that the new one is running.
 bump:
 	@awk 'BEGIN { FS = OFS = "\"" } \
 	     !done && /^version = "/ { split($$2, v, "."); $$2 = v[1] "." v[2] "." v[3] + 1; \

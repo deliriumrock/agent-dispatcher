@@ -1,5 +1,5 @@
-//! Тесты наблюдателя: поддельный `/proc`, файлы агентов во временном каталоге и
-//! хранилище, где уведомления уходят строками в файл.
+//! Tests of the observer: a fake `/proc`, the files of the agents in a temporary directory
+//! and a store whose notifications go to a file as lines.
 
 use super::*;
 use crate::config::Paths;
@@ -161,7 +161,7 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
     assert_eq!(turn_end_in(quoted.as_bytes(), false, "t3"), None);
 }
 
-/// Временный каталог, удаляется в `Drop`.
+/// A temporary directory, removed in `Drop`.
 struct Dir(PathBuf);
 
 impl Dir {
@@ -197,7 +197,7 @@ fn containers_are_known_by_engine_cgroups() {
     assert_eq!(container_id(&format!("0::/user.slice/user-1000.slice/libpod-{ID}.scope")), short);
     assert_eq!(container_id(&format!("0::/kubepods/pod1/cri-containerd-{ID}.scope")), short);
     assert_eq!(container_id(&format!("12:memory:/docker/{ID}")), short);
-    // Песочница приложения и обычный сеанс — не контейнер.
+    // An app sandbox and an ordinary session are not a container.
     assert_eq!(container_id("0::/user.slice/user-1000.slice/app.slice/snap.code.code-1.scope"), None);
     assert_eq!(container_id("0::/user.slice/user-1000.slice/session-2.scope"), None);
 }
@@ -224,13 +224,13 @@ fn claude_session_files_give_the_state() {
     assert_eq!(state(&file("busy"), 500), Some(State::Busy));
     assert_eq!(state(&file("waiting"), 500), Some(State::Waiting("permission prompt".to_string())));
     assert_eq!(state(&file("idle"), 500), Some(State::Idle));
-    // Файл прежнего процесса с тем же номером.
+    // The file of an earlier process with the same pid.
     assert_eq!(state(&file("busy"), 501), None);
     assert_eq!(state(r#"{"status":"busy"}"#, 500), None);
 }
 
-/// Контейнер с Claude Code, который ждёт разрешения, и Codex посреди хода; рядом —
-/// агенты, которых наблюдатель видеть не должен.
+/// A container with Claude Code waiting for permission and Codex in the middle of a turn;
+/// next to them, agents the observer must not see.
 fn world(proc: &FakeProc, fs_root: &Dir) {
     let docker = format!("/system.slice/docker-{ID}.scope");
     let env = ["HOME=/home/dev"];
@@ -240,20 +240,21 @@ fn world(proc: &FakeProc, fs_root: &Dir) {
         "home/dev/.claude/sessions/77.json",
         r#"{"pid":77,"sessionId":"s-claude","cwd":"/work/app","status":"waiting","waitingFor":"permission prompt","procStart":"500"}"#,
     );
-    // Агент на хосте и агент в песочнице со своей файловой системой — не в контейнере.
+    // An agent on the host and an agent in a sandbox with its own file system are not in a
+    // container.
     proc.add_at(101, 1, &["/usr/bin/claude"], "/", &env, 600);
     proc.contain(101, "mnt:[1]", &docker, 78, &fs_root.0);
     proc.add_at(102, 1, &["/snap/claude"], "/", &env, 700);
     proc.contain(102, "mnt:[3]", "/user.slice/app.slice/snap.x.scope", 79, &fs_root.0);
     fs_root.write("home/dev/.claude/sessions/79.json", r#"{"sessionId":"s-snap","status":"busy"}"#);
-    // Файл сессии от прежнего процесса с тем же номером: время запуска другое.
+    // A session file from an earlier process with the same pid: the start time differs.
     proc.add_at(103, 1, &["/opt/claude"], "/", &env, 800);
     proc.contain(103, "mnt:[2]", &docker, 80, &fs_root.0);
     fs_root.write(
         "home/dev/.claude/sessions/80.json",
         r#"{"sessionId":"s-old","status":"busy","procStart":"1"}"#,
     );
-    // Codex: сессия человека посреди хода и служебная проверка Guardian.
+    // Codex: a session of a person in the middle of a turn, and a Guardian service check.
     proc.add_at(200, 1, &["/opt/codex"], "/", &env, 900);
     proc.contain(200, "mnt:[2]", &docker, 90, &fs_root.0);
     let day = "home/dev/.codex/sessions/2026/11/16";
@@ -313,7 +314,7 @@ fn unreadable_agents_make_their_container_blind() {
     let proc = FakeProc::new("observe-blind");
     let fs_root = Dir::new("blind-root");
     world(&proc, &fs_root);
-    // Агент другого пользователя: окружение не прочитать.
+    // An agent of another user: its environment cannot be read.
     let other = format!("{:0>64}", "ab");
     proc.add_at(300, 1, &["/opt/claude"], "/", &[], 1000);
     proc.contain(300, "mnt:[4]", &format!("/system.slice/docker-{other}.scope"), 5, &fs_root.0);
@@ -333,13 +334,13 @@ fn codex_turns_follow_the_last_task_event() {
     assert_eq!(codex_state(&file("open.jsonl", &[meta])), State::Idle);
     assert_eq!(codex_state(&file("busy.jsonl", &[meta, started])), State::Busy);
     assert_eq!(codex_state(&file("done.jsonl", &[meta, started, complete])), State::Idle);
-    // Упоминание события в тексте ответа — не событие.
+    // A mention of an event in the text of an answer is not an event.
     let quoted = r#"{"type":"response_item","payload":{"type":"message","text":"task_started"}}"#;
     assert_eq!(
         codex_state(&file("quoted.jsonl", &[meta, started, complete, quoted])),
         State::Idle
     );
-    // Хвост долгого хода, где начала хода уже не видно.
+    // The tail of a long turn, where the start of the turn is no longer seen.
     assert_eq!(turn_state(None, false), State::Busy);
 }
 
@@ -411,12 +412,12 @@ fn changes_become_hook_actions() {
     let done = with(Status::Done, false);
     assert_eq!(action_for(Some(&done), &State::Busy), Some(Action::Prompt));
     assert_eq!(action_for(Some(&done), &State::Idle), None);
-    // Закрытая сессия, которую снова видно: окно VS Code перезагрузили.
+    // A closed session that is seen again: the VS Code window was reloaded.
     assert_eq!(action_for(Some(&with(Status::Done, true)), &State::Idle), Some(Action::Start));
     assert_eq!(action_for(Some(&with(Status::Working, true)), &State::Busy), Some(Action::Tool));
 }
 
-/// Хранилище во временном каталоге; уведомления уходят строками в `notes.log`.
+/// A store in a temporary directory; notifications go to `notes.log` as lines.
 fn store_in(dir: &Dir) -> (Store, Settings) {
     let notes = dir.0.join("notes.log");
     let script = dir.write(
@@ -440,7 +441,8 @@ fn store_in(dir: &Dir) -> (Store, Settings) {
     (Store::new(paths), Settings::load(&conf))
 }
 
-/// Строки `notes.log`, когда их станет `count` (уведомления уходят отдельным процессом).
+/// The lines of `notes.log` once there are `count` of them (notifications go out in a
+/// separate process).
 fn notes(dir: &Dir, count: usize) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -452,7 +454,7 @@ fn notes(dir: &Dir, count: usize) -> Vec<String> {
     }
 }
 
-/// Сессия Claude Code в контейнере с корнем `root`, в каталоге `/app`.
+/// A Claude Code session in a container with the root `root`, in the directory `/app`.
 fn claude_seen(root: &Path, sid: &str, state: State) -> Seen {
     Seen {
         agent: "claude",
@@ -466,7 +468,7 @@ fn claude_seen(root: &Path, sid: &str, state: State) -> Seen {
     }
 }
 
-/// Взгляд во все контейнеры, где видны только `seen`.
+/// A look into all containers that sees only `seen`.
 fn everywhere(seen: Vec<Seen>) -> Look {
     Look {
         seen,
@@ -490,9 +492,9 @@ fn apply_records_turns_like_hooks_do() {
     assert_eq!(session.place, "контейнер 8c0233b8");
     assert_eq!(session.container.as_deref(), Some(&ID[..12]));
     assert_eq!(session.root.as_deref(), Some("/app"));
-    // Ничего не изменилось — ничего не пишется.
+    // Nothing changed, so nothing is written.
     assert_eq!(apply(&store, &settings, &look(State::Busy), 1010), 0);
-    // Долгий ход: время сессии обновляется, чтобы она не числилась молчащей.
+    // A long turn: the time of the session is updated so that it does not count as silent.
     assert_eq!(apply(&store, &settings, &look(State::Busy), 1100), 1);
     assert_eq!(read().updated, 1100);
 
@@ -508,7 +510,8 @@ fn apply_records_turns_like_hooks_do() {
     assert!(sent[0].contains("ждёт тебя") && sent[0].contains("контейнер 8c0233b8"), "{sent:?}");
     assert!(sent[1].contains("закончил ход"), "{sent:?}");
 
-    // Агента больше не видно: сессия закрыта, но остаётся в списке до приёмки.
+    // The agent is no longer seen: the session is closed, but it stays in the list until it
+    // is accepted.
     assert_eq!(apply(&store, &settings, &everywhere(vec![]), 1300), 1);
     let session = read();
     assert!(session.ended && session.status == Status::Done);
@@ -538,14 +541,14 @@ fn sessions_of_unseen_containers_stay_open() {
     let look = everywhere(vec![claude_seen(&dir.0, "s3", State::Busy)]);
     assert_eq!(apply(&store, &settings, &look, 1000), 1);
     let file = store.session_file("claude", "s3");
-    // В контейнер не удалось заглянуть: о его сессиях ничего не известно.
+    // The container could not be looked into: nothing is known about its sessions.
     let blind = Look {
         everywhere: true,
         blind: HashSet::from([ID[..12].to_string()]),
         ..Look::default()
     };
     assert_eq!(apply(&store, &settings, &blind, 1010), 0);
-    // Командой движка смотрели только в другие контейнеры.
+    // The command of the engine looked only into other containers.
     let elsewhere = Look {
         inspected: HashSet::from(["0123456789ab".to_string()]),
         ..Look::default()
@@ -602,14 +605,14 @@ fn unreadable_namespace_makes_the_container_blind() {
     let other = format!("{:0>64}", "cd");
     proc.add_at(400, 1, &["/opt/codex"], "/", &["HOME=/root"], 100);
     proc.contain(400, "mnt:[5]", &format!("/system.slice/docker-{other}.scope"), 7, &fs_root.0);
-    // Агент другого пользователя: `ns/mnt` не прочитать.
+    // An agent of another user: `ns/mnt` cannot be read.
     let ns = proc.root.join("400/ns");
     assert!(fs::set_permissions(&ns, fs::Permissions::from_mode(0o000)).is_ok());
     let denied = fs::read_link(ns.join("mnt"))
         .is_err_and(|err| err.kind() == ErrorKind::PermissionDenied);
     let look = scan(&Procs::scan_in(&proc.root, 100), "mnt:[1]");
     assert!(fs::set_permissions(&ns, fs::Permissions::from_mode(0o755)).is_ok());
-    // Под root права не мешают читать: проверять нечего.
+    // As root, permissions do not prevent reading: there is nothing to check.
     if denied {
         assert_eq!(look.blind, HashSet::from([other[..12].to_string()]));
         assert!(!look.covers(&other[..12]));
@@ -626,7 +629,8 @@ fn resumed_sessions_are_found_in_old_day_directories() {
             r#"{"type":"event_msg","payload":{"type":"task_started"}}"#
         )
     };
-    // Сессию создали год назад и продолжили сейчас; соседнюю не трогали.
+    // A session was created a year ago and continued now; the one next to it was not
+    // touched.
     dir.write("home/dev/.codex/sessions/2025/11/01/rollout-2025-11-01T10-00-00-old1.jsonl", &meta("old1"));
     let idle = dir.write(
         "home/dev/.codex/sessions/2025/11/01/rollout-2025-11-01T11-00-00-old2.jsonl",
@@ -665,11 +669,12 @@ fn codex_turns_stay_alive_only_while_the_rollout_grows() {
             .updated
     };
     assert_eq!(apply(&store, &settings, &look(1000), 1000), 1);
-    // Журнал не пишется, хотя процесс Codex в контейнере жив: агент этой сессии мог
-    // пропасть, и время не продлевается — через `DISP_STALE_MIN` она станет молчащей.
+    // The rollout is not written, though the Codex process in the container is alive: the
+    // agent of this session may be gone, and the time is not extended, so after
+    // `DISP_STALE_MIN` the session becomes silent.
     assert_eq!(apply(&store, &settings, &look(1000), 5000), 0);
     assert_eq!(updated(), 1000);
-    // Журнал снова пишется — ход жив.
+    // The rollout is written again: the turn is alive.
     assert_eq!(apply(&store, &settings, &look(4900), 5000), 1);
     assert_eq!(updated(), 4900);
 }
@@ -721,7 +726,8 @@ fn codex_children_are_found_by_their_parent() {
             spawn("c2", "p1", "Locke", "/root/docs")
         ),
     );
-    // Чужой родитель, проверка Guardian и обычная сессия человека — не агенты p1.
+    // Another parent, a Guardian check and an ordinary session of a person are not agents
+    // of p1.
     dir.write(
         &format!("{day}/rollout-3-c3.jsonl"),
         &format!("{}{started}\n", spawn("c3", "other", "Pasteur", "/root/x")),
@@ -767,7 +773,8 @@ fn codex_children_are_found_by_their_parent() {
     );
     assert_eq!(found.len(), 1);
 
-    // Родитель начал новый ход, а агент с прошлого хода ещё работает и пока молчит.
+    // The parent started a new turn, while the agent from the previous turn still works and
+    // is silent for now.
     let later = HashMap::from([("p1".to_string(), now + 10)]);
     let found = codex_children(&dir.0.join("sessions"), &later, now + 20, 1800);
     let running: Vec<&str> = found

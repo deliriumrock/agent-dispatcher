@@ -1,5 +1,5 @@
-//! Состояние панели и разбор клавиш. Здесь нет ни терминала, ни файлов:
-//! клавиша превращается в [`Command`], а выполняет её цикл панели.
+//! Panel state and key handling. There is neither a terminal nor files here:
+//! a key turns into a [`Command`], and the panel loop runs it.
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -10,128 +10,129 @@ use crate::text::latin_key;
 use crate::timeline::{History, Segment, Window};
 use crate::{t, tr};
 
-/// Сколько секунд сообщение о результате действия остаётся в нижней строке.
+/// How many seconds a message about the result of an action stays in the bottom line.
 const NOTICE_SEC: i64 = 5;
-/// Наибольшая длина названия, которое можно ввести в панели.
+/// The longest title that can be typed in the panel.
 const TITLE_MAX: usize = 200;
-/// Какой длины бывает окно ленты времени, в секундах: от получаса до суток.
+/// The lengths the timeline window can have, in seconds: from half an hour to a day.
 const SPANS: [i64; 6] = [1_800, 3_600, 10_800, 21_600, 43_200, 86_400];
-/// Окно ленты при запуске: три часа.
+/// The timeline window at start: three hours.
 const SPAN_DEFAULT: i64 = 10_800;
 
-/// Лента времени одной строки: где она на экране и что на ней.
+/// The timeline of one row: where it is on the screen and what is on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneBox {
-    /// Колонка левого края ленты.
+    /// The column of the left edge of the timeline.
     pub x: u16,
-    /// Строка экрана.
+    /// The screen row.
     pub y: u16,
-    /// Ширина ленты в знакоместах.
+    /// The width of the timeline in character cells.
     pub cells: u16,
-    /// Отрезки состояний.
+    /// The state segments.
     pub segments: Vec<Segment>,
-    /// Окно времени, которое показывает лента.
+    /// The time window that the timeline shows.
     pub window: Window,
-    /// Моменты делений шкалы.
+    /// The moments of the scale ticks.
     pub ticks: Vec<i64>,
 }
 
-/// Что сейчас на экране и куда идут клавиши.
+/// What is on the screen now and where the keys go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Таблица сессий.
+    /// The session table.
     Board,
-    /// Ввод названия для выбранной строки.
+    /// Typing a title for the selected row.
     Rename {
-        /// Набранный текст.
+        /// The typed text.
         input: String,
     },
-    /// Вопрос, убрать ли из списка сессию, которая ещё работает или ждёт.
+    /// The question whether to remove from the list a session that is still working or waiting.
     Confirm,
-    /// Журнал смен статуса.
+    /// The journal of status changes.
     Journal {
-        /// Сколько записей прокручено от самой новой.
+        /// How many entries are scrolled from the newest one.
         scroll: usize,
     },
-    /// Справка по клавишам.
+    /// Help on the keys.
     Help,
 }
 
-/// Действие, которое панель должна выполнить по клавише.
+/// An action that the panel must run on a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Выйти.
+    /// Quit.
     Quit,
-    /// Ответить агенту выбранной сессии вариантом по умолчанию: нажать Enter в его панели.
+    /// Answer the agent of the selected session with the default option: press Enter in its pane.
     Approve,
-    /// Убрать выбранную сессию из списка: результат посмотрен.
+    /// Remove the selected session from the list: the result has been reviewed.
     Accept {
-        /// Убрать, даже если сессия ещё работает.
+        /// Remove even if the session is still working.
         force: bool,
     },
-    /// Вернуть убранную сессию в список.
+    /// Return a removed session to the list.
     Unaccept,
-    /// Дать выбранной строке название.
+    /// Give the selected row a title.
     Rename(String),
-    /// Перейти в панель, где идёт выбранная сессия.
+    /// Go to the pane where the selected session runs.
     Focus,
-    /// Открыть журнал.
+    /// Open the journal.
     Journal,
-    /// Перечитать сессии.
+    /// Read the sessions again.
     Reload,
 }
 
-/// Сообщение в нижней строке.
+/// A message in the bottom line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
-    /// Текст сообщения.
+    /// The message text.
     pub text: String,
-    /// Сообщение об ошибке или отказе.
+    /// A message about an error or a refusal.
     pub error: bool,
-    /// До какого времени показывать.
+    /// Until what time to show it.
     until: i64,
 }
 
-/// Состояние панели.
+/// The panel state.
 #[derive(Debug)]
 pub struct App {
-    /// Строки таблицы в порядке показа.
+    /// The table rows in display order.
     pub rows: Vec<Row>,
-    /// Сводка для верхней строки.
+    /// The summary for the top line.
     pub counts: Counts,
-    /// Время, на которое посчитаны строки.
+    /// The time the rows were computed for.
     pub now: i64,
-    /// Номер выбранной строки.
+    /// The index of the selected row.
     pub selected: usize,
-    /// Первая строка, попадающая на экран; за ней следит отрисовка.
+    /// The first row that gets onto the screen; the drawing keeps track of it.
     pub offset: usize,
-    /// Сколько строк помещается на экране; обновляется при отрисовке.
+    /// How many rows fit on the screen; updated on drawing.
     pub page: usize,
-    /// Показывать ли принятые и давно простаивающие сессии.
+    /// Whether to show accepted sessions and sessions idle for a long time.
     pub show_all: bool,
-    /// По какому полю и в каком направлении отсортирован список.
+    /// By which field and in which direction the list is sorted.
     pub sort: Sort,
-    /// Открыта ли панель подробностей.
+    /// Whether the details panel is open.
     pub details: bool,
-    /// Что сейчас на экране.
+    /// What is on the screen now.
     pub mode: Mode,
-    /// Сообщение о последнем действии.
+    /// The message about the last action.
     pub notice: Option<Notice>,
-    /// Записи журнала, от старых к новым; читаются при открытии журнала.
+    /// The journal entries, from old to new; read when the journal opens.
     pub journal: Vec<JournalEvent>,
-    /// Показывать ли вместо колонки «ЧТО» ленту времени.
+    /// Whether to show a timeline instead of the "WHAT" column.
     pub timeline: bool,
-    /// Длина окна ленты в секундах.
+    /// The length of the timeline window in seconds.
     pub span: i64,
-    /// Смены статуса из журнала, по которым строятся ленты.
+    /// The status changes from the journal that the timelines are built from.
     pub history: History,
-    /// Ширина знакоместа в пикселях, если ленты рисуются картинками; иначе символами.
+    /// The width of a character cell in pixels if the timelines are drawn as images; otherwise
+    /// they are drawn in characters.
     pub cell_px: Option<u16>,
-    /// Смещение местного времени от UTC в секундах: для подписей шкалы.
+    /// The offset of local time from UTC in seconds: for the scale labels.
     pub utc_offset: i64,
-    /// Ленты, для которых при последней отрисовке оставлено место под картинки.
+    /// The timelines for which room for images was left at the last drawing.
     pub lanes: Vec<LaneBox>,
-    /// Ключ выбранной строки: выбор следует за сессией, а не за номером строки.
+    /// The key of the selected row: the selection follows the session, not the row index.
     selected_key: Option<String>,
 }
 
@@ -162,11 +163,11 @@ impl Default for App {
 }
 
 impl App {
-    /// Заменяет строки свежими. Выбор остаётся на той же сессии; если её больше нет
-    /// в списке, он остаётся на том же месте.
+    /// Replaces the rows with fresh ones. The selection stays on the same session; if that
+    /// session is no longer in the list, the selection stays in the same place.
     pub fn set_rows(&mut self, mut rows: Vec<Row>, now: i64) {
         board::sort_rows(&mut rows, self.sort);
-        // Принятые строки видны только в режиме «все» и в сводку не входят.
+        // Accepted rows are visible only in the "all" mode and do not count in the summary.
         self.counts = Counts::of(rows.iter().filter(|row| !row.session.accepted));
         self.rows = rows;
         self.now = now;
@@ -184,12 +185,12 @@ impl App {
         }
     }
 
-    /// Выбранная строка.
+    /// The selected row.
     pub fn selected_row(&self) -> Option<&Row> {
         self.rows.get(self.selected)
     }
 
-    /// Показывает сообщение в нижней строке.
+    /// Shows a message in the bottom line.
     pub fn notify(&mut self, text: impl Into<String>, error: bool) {
         self.notice = Some(Notice {
             text: text.into(),
@@ -198,7 +199,7 @@ impl App {
         });
     }
 
-    /// Обрабатывает клавишу: меняет состояние и возвращает действие, если оно нужно.
+    /// Handles a key: changes the state and returns an action if one is needed.
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Command> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'с')) {
@@ -273,7 +274,8 @@ impl App {
             }
             KeyCode::Char('t') => {
                 self.timeline = !self.timeline;
-                // Журнал для ленты читает цикл панели при перечитывании.
+                // The panel loop reads the journal for the timeline when it reads the sessions
+                // again.
                 return Some(Command::Reload);
             }
             KeyCode::Char('+' | '=') => self.zoom(-1),
@@ -284,7 +286,7 @@ impl App {
         None
     }
 
-    /// Клавиша ответа агенту: только для строки, где агент ждёт человека.
+    /// The key that answers the agent: only for a row where the agent waits for a person.
     fn approve_key(&mut self) -> Option<Command> {
         let row = self.selected_row()?;
         if row.view != View::Wait {
@@ -301,7 +303,7 @@ impl App {
         Some(Command::Approve)
     }
 
-    /// Клавиша «убрать»: убранную строку возвращает, про работающую сначала спрашивает.
+    /// The "remove" key: brings a removed row back, and asks first about a working one.
     fn accept_key(&mut self) -> Option<Command> {
         let row = self.selected_row()?;
         if row.session.accepted {
@@ -365,7 +367,7 @@ impl App {
         };
     }
 
-    /// Пересортировывает строки по текущему полю. Выбор остаётся на той же сессии.
+    /// Sorts the rows again by the current field. The selection stays on the same session.
     fn resort(&mut self) {
         let rows = std::mem::take(&mut self.rows);
         self.set_rows(rows, self.now);
@@ -373,7 +375,8 @@ impl App {
         self.notify(tr!("sort: {sort}", "сортировка: {sort}", "сортування: {sort}"), false);
     }
 
-    /// Меняет длину окна ленты на `steps` ступеней: меньше нуля — ближе, больше — дальше.
+    /// Changes the length of the timeline window by `steps` steps: below zero is closer, above
+    /// zero is farther.
     fn zoom(&mut self, steps: isize) {
         if !self.timeline {
             return;
@@ -386,7 +389,7 @@ impl App {
         self.span = SPANS[next];
     }
 
-    /// Ставит выбор на строку `index` (или на последнюю, если строк меньше).
+    /// Puts the selection on row `index` (or on the last one if there are fewer rows).
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.rows.len().saturating_sub(1));
         self.selected_key = self.selected_row().map(Row::key);
@@ -401,7 +404,7 @@ pub mod tests {
     use crate::board::SortKey;
     use crate::model::{Session, Status};
 
-    /// Строка доски для тестов: сессия `agent` с задачей `task` в статусе `status`.
+    /// A board row for tests: session `agent` with task `task` in status `status`.
     pub fn row(agent: &str, task: &str, status: Status, updated: i64) -> Row {
         let session = Session {
             agent: agent.to_string(),
@@ -461,7 +464,8 @@ pub mod tests {
             app.selected_row().map(|row| row.session.task.as_str()),
             Some("work")
         );
-        // Работавшая сессия закончила ход и ушла в конец списка: выбор ушёл за ней.
+        // The working session finished its turn and went to the end of the list: the selection
+        // followed it.
         app.set_rows(
             vec![
                 row("claude", "work", Status::Done, 995),
@@ -475,7 +479,7 @@ pub mod tests {
             app.selected_row().map(|row| row.session.task.as_str()),
             Some("work")
         );
-        // Сессию приняли в другом месте: выбор остаётся на той же позиции.
+        // The session was accepted elsewhere: the selection stays at the same position.
         app.set_rows(vec![row("claude", "wait", Status::Waiting, 900)], 1002);
         assert_eq!(app.selected, 0);
         app.set_rows(Vec::new(), 1003);
@@ -487,7 +491,7 @@ pub mod tests {
     #[test]
     fn finished_session_is_removed_at_once() {
         let mut app = app();
-        // Готовая сессия — последняя в списке.
+        // The done session is the last in the list.
         press(&mut app, KeyCode::End);
         assert_eq!(
             app.selected_row().map(|row| row.session.task.as_str()),
@@ -498,22 +502,22 @@ pub mod tests {
             Some(Command::Accept { force: false })
         );
         assert_eq!(app.mode, Mode::Board);
-        // Русская раскладка: та же клавиша.
+        // Russian keyboard layout: the same key.
         assert_eq!(
             press(&mut app, KeyCode::Char('ч')),
             Some(Command::Accept { force: false })
         );
-        // Пробел больше ничего не делает: случайно не ответить и не убрать.
+        // Space does nothing any more: so as not to answer or remove by accident.
         assert_eq!(press(&mut app, KeyCode::Char(' ')), None);
     }
 
     #[test]
     fn waiting_agent_gets_the_default_answer() {
         let mut app = app();
-        // Первая строка — ждущая: `a` отвечает агенту.
+        // The first row is the waiting one: `a` answers the agent.
         assert_eq!(press(&mut app, KeyCode::Char('a')), Some(Command::Approve));
         assert_eq!(press(&mut app, KeyCode::Char('ф')), Some(Command::Approve));
-        // У работающей и готовой отвечать нечего.
+        // The working row and the done row have nothing to answer.
         press(&mut app, KeyCode::Down);
         assert_eq!(press(&mut app, KeyCode::Char('a')), None);
         assert_eq!(
@@ -648,7 +652,7 @@ pub mod tests {
     #[test]
     fn sort_key_cycles_and_selection_follows_the_session() {
         let mut app = app();
-        // По умолчанию по статусу: ждущая, работающая, готовая.
+        // By default by status: waiting, working, done.
         let tasks = |app: &App| -> Vec<String> {
             app.rows
                 .iter()
@@ -662,7 +666,7 @@ pub mod tests {
             Some("work")
         );
 
-        // s: следующее поле — агент (claude, claude, codex).
+        // s: the next field is the agent (claude, claude, codex).
         assert_eq!(press(&mut app, KeyCode::Char('s')), None);
         assert_eq!(app.sort.key, SortKey::Agent);
         assert_eq!(tasks(&app), ["wait", "work", "done"]);
@@ -670,14 +674,14 @@ pub mod tests {
             app.notice.as_ref().map(|notice| notice.text.as_str()),
             Some("сортировка: агент ▲")
         );
-        // S: обратный порядок; выбор остался на той же сессии.
+        // S: reverse order; the selection stayed on the same session.
         press(&mut app, KeyCode::Char('S'));
         assert_eq!(tasks(&app), ["done", "work", "wait"]);
         assert_eq!(
             app.selected_row().map(|row| row.session.task.as_str()),
             Some("work")
         );
-        // Следующее поле сбрасывает направление; русская раскладка работает так же.
+        // The next field resets the direction; the Russian layout works the same.
         press(&mut app, KeyCode::Char('ы'));
         assert_eq!(
             app.sort,
@@ -691,7 +695,7 @@ pub mod tests {
             press(&mut app, KeyCode::Char('s'));
         }
         assert_eq!(app.sort.key, SortKey::Status);
-        // Новые данные приходят уже в выбранном порядке.
+        // New data comes already in the chosen order.
         app.sort.key = SortKey::Age;
         app.set_rows(
             vec![

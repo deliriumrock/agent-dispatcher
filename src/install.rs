@@ -1,4 +1,4 @@
-//! Подключение хуков к настройкам агентов: `disp config` и `disp install`.
+//! Connecting the hooks to the settings of the agents: `disp config` and `disp install`.
 
 use std::env;
 use std::ffi::OsString;
@@ -21,7 +21,7 @@ use crate::{t, tr};
 /// `<file>.bak-disp`, the older ones are `<file>.1.bak-disp`, `<file>.2.bak-disp`, ….
 const BACKUPS: usize = 5;
 
-/// События Claude Code, на которые подписывается диспетчер.
+/// The Claude Code events the dispatcher subscribes to.
 const CLAUDE_EVENTS: [&str; 12] = [
     "SessionStart",
     "UserPromptSubmit",
@@ -36,7 +36,8 @@ const CLAUDE_EVENTS: [&str; 12] = [
     "StopFailure",
     "SessionEnd",
 ];
-/// События Codex CLI и их таймауты в секундах: для Interrupt и SessionEnd предел Codex — 3.
+/// The Codex CLI events and their timeouts in seconds: for Interrupt and SessionEnd the
+/// Codex limit is 3.
 const CODEX_EVENTS: [(&str, u32); 9] = [
     ("SessionStart", 5),
     ("UserPromptSubmit", 5),
@@ -48,7 +49,7 @@ const CODEX_EVENTS: [(&str, u32); 9] = [
     ("Interrupt", 3),
     ("SessionEnd", 3),
 ];
-/// События Gemini CLI; таймаут у него задаётся в миллисекундах.
+/// The Gemini CLI events; its timeout is set in milliseconds.
 const GEMINI_EVENTS: [&str; 6] = [
     "SessionStart",
     "BeforeAgent",
@@ -74,7 +75,7 @@ const AGY_HOOK: &str = "disp";
 /// and succeeds even when the program is gone, so agy never takes it for an answer.
 const AGY_TAIL: &str = " >/dev/null 2>&1 || true";
 
-/// Куда подключаются хуки агента и что сказать пользователю после подключения.
+/// Where the hooks of an agent are connected and what to tell the user after connecting them.
 struct Target {
     file: PathBuf,
     hint: &'static str,
@@ -234,7 +235,7 @@ fn block(agent: &str, command: &str) -> Option<Value> {
     Some(json!({ "hooks": hooks }))
 }
 
-/// `disp config <агент>`: напечатать блок хуков.
+/// `disp config <agent>`: print the block of hooks.
 pub fn config(args: &[String]) -> u8 {
     match args
         .first()

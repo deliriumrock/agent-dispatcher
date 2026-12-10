@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Проверка: `disp watch` выходит, когда пропадает его терминал, и не крутится вхолостую.
+"""Check: `disp watch` exits when its terminal goes away, and does not spin idle.
 
-Два случая. Терминал управляющий: ядро шлёт панели SIGHUP. Терминал не управляющий
-(панель запущена в своём сеансе): сигнала нет, выход — по сторожу терминала.
-До 0.8.005 в обоих случаях панель застревала в чтении клавиш и занимала ядро целиком.
+Two cases. The terminal is the controlling one: the kernel sends the panel SIGHUP. The terminal
+is not the controlling one (the panel runs in its own session): there is no signal, and the
+terminal watchdog makes it exit. Before 0.8.005 the panel got stuck reading keys in both cases
+and took a whole CPU core.
 
-Использование: dev/hangup.py <disp> <каталог-состояния> <файл-настроек>
-Код выхода 0, если панель вышла в обоих случаях.
+Usage: dev/hangup.py <disp> <state-dir> <settings-file>
+Exit code 0 if the panel exited in both cases.
 """
 import os
 import pty
@@ -18,14 +19,14 @@ LIMIT_SEC = 6.0
 
 
 def cpu_sec(pid: int) -> float:
-    """Процессорное время процесса в секундах."""
+    """CPU time of the process in seconds."""
     with open(f"/proc/{pid}/stat") as stat:
         fields = stat.read().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
 def drain(fd: int, seconds: float) -> None:
-    """Читает вывод панели, пока она рисуется."""
+    """Reads the panel's output while it draws."""
     os.set_blocking(fd, False)
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -38,7 +39,7 @@ def drain(fd: int, seconds: float) -> None:
 
 
 def wait_exit(pid: int, poll) -> str:
-    """Ждёт выхода панели и описывает итог."""
+    """Waits for the panel to exit and describes the outcome."""
     before = cpu_sec(pid)
     start = time.monotonic()
     while time.monotonic() - start < LIMIT_SEC:
@@ -53,14 +54,14 @@ def wait_exit(pid: int, poll) -> str:
 
 def main() -> int:
     disp, state, conf = sys.argv[1:4]
-    # DISP_TRAY=0: панель не должна показывать значок в трее рабочего стола.
+    # DISP_TRAY=0: the panel must not show an icon in the desktop tray.
     env = dict(
         os.environ, DISP_STATE_DIR=state, DISP_CONFIG=conf, DISP_TRAY="0", TERM="xterm-256color"
     )
     for key in ("ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"):
         env.pop(key, None)
 
-    # Управляющий терминал: при его закрытии лидер сеанса получает SIGHUP.
+    # The controlling terminal: when it closes, the session leader gets SIGHUP.
     pid, master = pty.fork()
     if pid == 0:
         os.execve(disp, [disp, "watch"], env)
@@ -74,7 +75,7 @@ def main() -> int:
     first = wait_exit(pid, reap)
     print(f"с SIGHUP:  {first}")
 
-    # Терминал не управляющий: сигнала не будет.
+    # The terminal is not the controlling one: there will be no signal.
     master, slave = os.openpty()
     proc = subprocess.Popen(
         [disp, "watch"], stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True

@@ -6,20 +6,20 @@ description = "Диспетчер сессий AI-агентов: Claude Code, C
 license-file.workspace = true
 publish = false
 
-# Графическая оболочка — отдельный пакет: её тяжёлые зависимости не должны попадать
-# в `disp`, который хуки агентов запускают на каждое событие. `cargo build` в корне
-# собирает только `disp`; оболочка собирается как `cargo build -p disp-gui`.
+# The graphical shell is a separate package: its heavy dependencies must not get into
+# `disp`, which agent hooks run on every event. `cargo build` in the root builds only
+# `disp`; the shell is built with `cargo build -p disp-gui`.
 [workspace]
 members = [".", "gui", "tray"]
 default-members = ["."]
 
-# Версия общая для `disp` и `disp-gui`.
+# `disp` and `disp-gui` share the version.
 [workspace.package]
-# Третья цифра — номер сборки, показывается тремя знаками: 0.8.1 — это «0.8.001».
-# Повышается командой `make bump` перед каждой сборкой, которая уходит в работу.
+# The third number is the build number, shown with three digits: 0.8.1 is "0.8.001".
+# `make bump` raises it before every build that goes into use.
 version = "0.8.37"
-# Apache 2.0 с условием Commons Clause: у такого сочетания нет обозначения SPDX,
-# поэтому указан файл, а не поле `license`.
+# Apache 2.0 with the Commons Clause condition: this combination has no SPDX identifier,
+# so a file is given instead of the `license` field.
 license-file = "LICENSE"
 
 [dependencies]
