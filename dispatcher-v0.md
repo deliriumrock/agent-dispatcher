@@ -499,11 +499,11 @@ This is worth doing on your machine, next to term-gfx: graphics in a zellij pane
 
 ```bash title="disp"
 #!/usr/bin/env bash
-# disp — a dispatcher for AI agent sessions (Claude Code, Codex CLI, Gemini CLI).
+# disp — a session dispatcher for AI agents (Claude Code, Codex CLI, Gemini CLI).
 #
-# Agent hooks call `disp hook <agent>`. The script keeps one JSON file per session
-# and shows a shared table: what is working, what is waiting for you,
-# what is done and not yet accepted.
+# Agent hooks call `disp hook <agent>`; the script keeps one JSON file per
+# session and shows a common table: what is working, what is waiting for you,
+# what is done and not accepted yet.
 #
 # Required: bash 4+, jq. Recommended: flock, git, notify-send, curl.
 # State:     ${XDG_STATE_HOME:-~/.local/state}/disp/
@@ -517,7 +517,7 @@ CONF_FILE="${DISP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/disp/env}"
 
 now_ts() { printf '%s' "${DISP_NOW:-$(date +%s)}"; }
 
-# Read only known keys; the file is not executed as shell.
+# Only known keys are read; the file is not run as shell code.
 load_conf() {
   [ -r "$CONF_FILE" ] || return 0
   local k v
@@ -557,9 +557,9 @@ detect_where() {
   fi
 }
 
-# A short session title that the agent made up itself. Claude Code writes it to the transcript
-# (ai-title records; after /rename, custom-title). For the other agents we take the zellij
-# pane title: Codex puts "topic | project" there.
+# A short session name that the agent made up itself. Claude Code writes it to the transcript
+# (ai-title records, custom-title after /rename). For the other agents we take the title of
+# the zellij pane: Codex puts "topic | project" there.
 agent_title() { # agent_title <agent> <transcript_path> <full|fast> <directory name>
   local agent="$1" tp="$2" mode="$3" dir="${4:-}" t="" id kind rest
   if [ "$agent" = claude ]; then
@@ -578,8 +578,8 @@ agent_title() { # agent_title <agent> <transcript_path> <full|fast> <directory n
     [ "$id" = "terminal_${ZELLIJ_PANE_ID}" ] && t="$rest" && break
   done < <("${zl[@]}" 2>/dev/null)
   [ -n "$t" ] || return 0
-  # Strip the spinner at the start and " | project" at the end. A shell title (user@host:path),
-  # the agent name and the directory name do not count as a task title.
+  # Strip the spinner at the start and " | project" at the end; the shell title
+  # (user@host:path), the agent name and the directory name do not count as a task name.
   printf '%s' "$t" | jq -rR --arg agent "$agent" --arg dir "$dir" '
     sub("^[^\\p{L}\\p{N}]+"; "")
     | (if $dir != "" and endswith(" | " + $dir) then .[0:(length - (" | " + $dir | length))] else . end)
@@ -599,7 +599,7 @@ send_note() {
   if [ "${DISP_DESKTOP:-1}" != 0 ] && command -v notify-send >/dev/null 2>&1; then
     (notify-send -a disp -- "$text" "$title" </dev/null >/dev/null 2>&1 &)
   fi
-  # Only the status line goes to Telegram: task name, agent, place. No prompt text.
+  # Only the status line goes to Telegram: the task name, the agent, the place. No prompt text.
   if [ -n "${DISP_TG_TOKEN:-}" ] && [ -n "${DISP_TG_CHAT:-}" ] && command -v curl >/dev/null 2>&1; then
     (printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$DISP_TG_TOKEN" |
       curl -sS --max-time 8 -o /dev/null -K - \
@@ -608,8 +608,8 @@ send_note() {
   fi
 }
 
-# State transition. stdin: the hook payload. Output, three JSON lines:
-# the new state, a notification (or null), a log record (or null).
+# A state transition. stdin: the hook payload. Output, three JSON lines:
+# the new state, the notification (or null), the log entry (or null).
 read -r -d '' JQ_STEP <<'JQ' || true
 def oneline: tostring | gsub("[\\n\\r\\t]+"; " ") | gsub("^ +| +$"; "");
 def clip($n): if length > $n then .[0:$n - 1] + "…" else . end;
@@ -701,8 +701,8 @@ def dur($d): if $d < 60 then "\($d)с" elif $d < 3600 then "\($d / 60 | floor)м
      | $s + {status: "error", done_at: $now, detail: $d, accepted: false,
              _n: {text: "⛔ \($label) · \($who): \($d) · \($where)", title: $s.title}}
    elif $act == "intr" then
-     # The user interrupted the turn (Codex: Interrupt). The user is at the keyboard, so no
-     # notification is needed, but the row stays in the list until it is explicitly accepted.
+     # The user interrupted the turn (Codex: Interrupt). They are at the keyboard, so no
+     # notification is needed, but the row stays in the list until it is accepted explicitly.
      $s + (if $s.status == "working" or $s.status == "waiting"
            then {status: "done", done_at: $now, detail: "ход прерван", subagents: 0, accepted: false}
            else {} end)
@@ -789,8 +789,8 @@ hook_main() {
   where="$(detect_where)"
   now="$(now_ts)"
 
-  # The title the agent gave the session itself. Tool events are the most frequent, so on them
-  # we look for the title only while it is not found yet and the row is not named by hand.
+  # The name the agent gave the session itself. Tool events are the most frequent, so on them
+  # we look for the name only while it is not found yet and the row has not been named by hand.
   local atitle="" cur=""
   if [ "$act" = tool ]; then
     [ -s "$file" ] && cur="$(<"$file")"
@@ -996,7 +996,7 @@ cmd_show() {
     --arg q "$1" "$JQ_LIB $JQ_SHOW"
 }
 
-# List of the session files that match the selector.
+# The list of session files that match the selector.
 match_files() {
   local q="$1" f
   shopt -s nullglob
@@ -1012,7 +1012,7 @@ match_files() {
   shopt -u nullglob
 }
 
-edit_file() { # edit_file <file> <jq filter> [extra jq arguments]
+edit_file() { # edit_file <file> <jq-filter> [extra jq arguments]
   local f="$1" filter="$2"
   shift 2
   local new
@@ -1039,8 +1039,8 @@ cmd_ok() {
     case "$q" in -f | --force) continue ;; esac
     while IFS= read -r f; do
       [ -n "$f" ] || continue
-      # An active session cannot be accepted: it would drop out of the list while it is still
-      # working or waiting for you.
+      # An active session cannot be accepted: it would leave the list while it is still working
+      # or waiting for you.
       if [ "$force" = 0 ] && jq -e '(.status == "working" or .status == "waiting") and (.ended != true)' "$f" >/dev/null 2>&1; then
         skipped=$((skipped + 1))
         jq -r '"пропущено (ещё \(if .status == "waiting" then "ждёт тебя" else "работает" end)): \(.task // "?") [\(.agent // "?")] \(.title // "")"' "$f" >&2
@@ -1192,8 +1192,8 @@ EOF
   esac
 }
 
-# Idempotently wires the hooks into the agent's settings: adds only the missing entries,
-# leaves foreign hooks and the other keys alone, and makes a copy <file>.bak-disp before writing.
+# Connects the hooks to the agent settings idempotently: adds only the missing entries, leaves
+# other hooks and the other keys alone, and makes a <file>.bak-disp copy before writing.
 cmd_install() {
   need_jq
   local agent="${1:-}" file hint
@@ -1338,8 +1338,8 @@ set -u
 DISP="${1:-$(dirname "$(readlink -f "$0")")/disp}"
 T="$(mktemp -d)"
 export DISP_STATE_DIR="$T/state" DISP_CONFIG="$T/env" DISP_DESKTOP=0 DISP_COLOR=0 COLUMNS=140
-export DISP_PANE_TITLE=0   # the tests do not query the real zellij; section 12 substitutes its own
-export DISP_CONTAINERS=0   # agents in containers on this machine stay out of the test list
+export DISP_PANE_TITLE=0   # the tests do not query the real zellij; section 12 puts in its own
+export DISP_CONTAINERS=0   # agents in containers on this machine do not get into the test list
 export DISP_LANG=ru   # the expectations are written in Russian; section 5 checks other languages
 export CODEX_HOME="$T/codex"   # look for Codex child agents in the test directory, not the real one
 export XDG_STATE_HOME="$T/xdg"
@@ -1381,7 +1381,7 @@ git -C "$T/nbx-142" init -q -b nbx-142 2>/dev/null
 git -C "$T/site-31" init -q -b main 2>/dev/null
 
 CA="aaaaaaaa-1111-4111-8111-00000000a1b2"   # Claude, task nbx-142
-CB="019a0000-0000-7000-8000-0000000c0de1"   # Codex,  task nbx-142 (UUIDv7: shared prefix)
+CB="019a0000-0000-7000-8000-0000000c0de1"   # Codex,  task nbx-142 (UUIDv7: a common prefix)
 CC="019a0000-0000-7000-8000-0000000c0de2"   # Codex,  task site-31
 GD="gemini-session-d4"                       # Gemini, task site-31
 
@@ -1618,7 +1618,7 @@ out="$(printf '{"session_id":"ro","hook_event_name":"SessionStart"}' | DISP_STAT
 check "недоступный каталог состояния: код 0" "0/" "$rc/$out"
 mkdir -p "$T/bin"
 for t in cat mkdir date tr cut basename dirname readlink; do ln -s "$(command -v "$t")" "$T/bin/$t"; done
-# run the bash version through bash by its full path, and the compiled one directly
+# the bash version is run through bash by its full path, the compiled one directly
 RUN=("$DISP")
 [ "$(head -c 2 "$DISP")" = '#!' ] && RUN=("$(command -v bash)" "$DISP")
 out="$(printf '{"session_id":"nojq","hook_event_name":"SessionStart"}' | PATH="$T/bin" "${RUN[@]}" hook gemini 2>/dev/null)"; rc=$?
@@ -1762,7 +1762,7 @@ check "в hook.log нет ошибок самого скрипта" "0" "$(grep 
 
 echo "== 14. Молчащая сессия: что с процессом агента"
 # The Claude Code hook gets CLAUDE_PID and CLAUDE_CODE_SESSION_ID and remembers the agent
-# process if the session ID matches. A plain sleep plays the agent process here.
+# process if the session id matches. A plain sleep plays the agent process here.
 export DISP_NOW=20000
 SP="cccccccc-3333-4333-8333-0000000057c4"
 sleep 300 &
@@ -1784,18 +1784,18 @@ check "строку закрытого агента убирают без -f" "t
 
 echo "== 15. Claude: сессия ушла в фон"
 # Claude Code goes on with the conversation in a new background session and appends
-# continued-in to the transcript of the earlier one. The earlier session sends neither Stop
-# nor SessionEnd, and when the record appears relative to the events of the new session is
-# not defined: here it comes after the first of them.
+# continued-in to the transcript of the old one. The old session sends neither Stop nor
+# SessionEnd, and when that record appears relative to the events of the new session is not
+# defined: here it comes after the first of them.
 export DISP_NOW=21000
-CP="dddddddd-4444-4444-8444-0000000b0a11"   # the earlier one, in the pane
+CP="dddddddd-4444-4444-8444-0000000b0a11"   # the old one, in the pane
 CN="eeeeeeee-5555-4555-8555-0000000b0a12"   # the background one, where the conversation goes on
 CS="ffffffff-6666-4666-8666-0000000b0a13"   # a spare process that never got any work
 TR="$T/claude-projects/-w"
 mkdir -p "$TR"
 printf '%s\n' "{\"type\":\"user\",\"cwd\":\"$T/site-31\"}" >"$TR/$CP.jsonl"
 ev claude "{\"session_id\":\"$CP\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CP.jsonl\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Поправь иконку\"}" "${Z[@]}"
-spare() { # spare <json>: a hook under a spare Claude Code process (claude bg-spare --bg-spare …)
+spare() { # spare <json>: a hook under a Claude Code spare process (claude bg-spare --bg-spare …)
   printf '%s' "$1" | env "${Z[@]}" bash -c '"$0" hook claude; true' "$DISP" --bg-spare "$T/spare.sock"
 }
 spare "{\"session_id\":\"$CS\",\"cwd\":\"$T\",\"hook_event_name\":\"SessionStart\",\"source\":\"startup\"}"
@@ -1823,7 +1823,7 @@ stop2() { # stop2 <DISP_NOW>: the end of a turn of session CA2
 prompt2() { # prompt2 <DISP_NOW>: a new turn of session CA2
   DISP_NOW="$1" ev claude "{\"session_id\":\"$CA2\",\"cwd\":\"$T/site-31\",\"transcript_path\":\"$TR/$CA2.jsonl\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Опиши виджеты\"}" "${Z[@]}"
 }
-agent2() { # agent2 <id> <meta.json> <last log record>
+agent2() { # agent2 <id> <meta.json> <last transcript record>
   printf '%s' "$2" >"$TA/agent-$1.meta.json"
   printf '%s\n%s\n' '{"type":"user"}' "$3" >"$TA/agent-$1.jsonl"
 }
@@ -1846,22 +1846,22 @@ stop2 22500
 settle
 check "агенты закончили, ход окончен" "done" "$(field "claude-$CA2" .status)"
 has "уведомление о конце хода — теперь" "закончил ход (8м)" "$(tail -n 1 "$NOTES")"
-# A workflow agent gets no mark: that it is working is only a guess, and the turn is not
-# held on it.
+# A workflow agent gets no such mark: that it is working is only a guess, and the turn is not
+# held on a guess.
 prompt2 23000
 agent2 w1 '{"agentType":"general-purpose","name":"/code-review 61","requestShape":"background"}' "$TOOLREC"
 stop2 23300
 check "агент без отметки об окончании ход не держит" "done" "$(field "claude-$CA2" .status)"
-# The turn waited for an agent, the agent finished, and Claude Code is silent: the sweep
-# ends the turn.
+# The turn waited for an agent, the agent finished, and Claude Code is silent: the sweep ends
+# the turn.
 prompt2 24000
 agent2 a3 '{"agentType":"Explore","description":"Find icons","requestShape":"background","toolUseId":"toolu_3"}' "$TOOLREC"
 printf '%s\n' "$ENDREC" >>"$TR/$CA2.jsonl"
 stop2 24300
 check "второй ход ждёт агента" "working" "$(field "claude-$CA2" .status)"
 agent2 a3 '{"agentType":"Explore","description":"Find icons","requestShape":"background","toolUseId":"toolu_3","finished":true}' "$ENDREC"
-# Claude Code went on with the turn by itself and started a long command: no hooks come
-# until it finishes.
+# Claude Code went on with the turn by itself and started a long command: there are no hooks
+# until the command finishes.
 printf '%s\n' "$TOOLREC" >>"$TR/$CA2.jsonl"
 before="$(wc -l <"$NOTES")"
 DISP_NOW=$(($(date +%s) + 120)) "$DISP" ls >/dev/null
@@ -1956,7 +1956,7 @@ has "уведомление со знаком сбоя" "⛔" "$(tail -n 1 "$NOT
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code lists the background tasks at the end of a turn: when they finish, it goes on
-# with the turn by itself, through a task notification. While the turn waits, it is not over.
+# with the turn by itself, with a task notification. While the turn waits, it is not over.
 export DISP_NOW=26000
 CB3="abababab-8888-4888-8888-0000000b9f03"
 printf '%s\n' "{\"type\":\"user\",\"cwd\":\"$T/site-31\"}" "$ENDREC" >"$TR/$CB3.jsonl"
@@ -1978,16 +1978,16 @@ check "напоминание о простое ожидание не преры
 ev3 26840 UserPromptSubmit '"prompt":"<task-notification> <task-id>b2v6</task-id> <status>completed</status> </task-notification>","origin":"system"'
 check "уведомление о задаче продолжает тот же ход" "26000" "$(field "claude-$CB3" .turn_started)"
 check "и не подменяет запрос человека" "Прогони проверки и закоммить" "$(field "claude-$CB3" .last_prompt)"
-# There were two background tasks: the notification of the second comes while Claude Code
-# is still answering.
+# There were two background tasks: the notification about the second one comes while
+# Claude Code is still answering.
 ev3 26870 UserPromptSubmit '"prompt":"<task-notification> <task-id>b3k9</task-id> <status>completed</status> </task-notification>","origin":"system"'
 check "второе уведомление о задаче — тот же ход" "26000" "$(field "claude-$CB3" .turn_started)"
 ev3 26900 Stop '"last_assistant_message":"Закоммитил","background_tasks":[]'
 settle
 check "ход окончен" "done" "$(field "claude-$CB3" .status)"
 has "уведомление — за весь ход" "закончил ход (15м)" "$(tail -n 1 "$NOTES")"
-# A server in the background does not end: a turn that waits longer than the silence
-# threshold is ended by the sweep.
+# A server in the background does not end: a turn that waits longer than the silence threshold
+# is ended by the sweep.
 ev3 27000 UserPromptSubmit '"prompt":"Подними сервер"'
 ev3 27300 Stop '"background_tasks":[{"id":"b7","type":"shell","status":"running","command":"npm run dev"}]'
 settle
