@@ -129,15 +129,16 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Значок по строкам доски, уже отсортированным (`Board::visible`).
+    /// The icon by the rows of the board, already sorted (`Board::visible`).
     ///
-    /// Старшинство то же, что в таблице и панели: сначала те, кто ждёт человека, затем
-    /// работающие, затем простаивающие, в конце готовые. По нему же выбирается вид
-    /// значка: готовые красят его, только когда больше ничего не идёт. Among those who
-    /// wait for you, a failed turn or a closed agent paints it red, as `disp watch`
-    /// paints such rows, ahead of questions. Число на значке — сколько сессий в группе,
-    /// которая его покрасила; молчащие считаются с работающими, как и в меню. `now` —
-    /// момент доски: по нему считается, сколько работают агенты.
+    /// The precedence is that of the table and the panel: first those who wait for you,
+    /// then the working ones, then the idle ones, and the done ones last. It also picks
+    /// the look of the icon: done sessions paint it only when nothing else goes on.
+    /// Among those who wait for you, a failed turn or a closed agent paints it red, as
+    /// `disp watch` paints such rows, ahead of questions. The number on the icon is the
+    /// number of sessions in the group that painted it; quiet sessions count with the
+    /// working ones, as in the menu. `now` is the moment of the board: by it the time the
+    /// agents have worked is counted.
     pub fn from_rows(rows: &[Row], now: i64) -> Tray {
         let counts = Counts::of(rows);
         let idle = rows.iter().filter(|row| row.view == View::Idle).count();

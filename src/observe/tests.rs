@@ -30,7 +30,7 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
         Some(TurnEnd::Failed {
             message: "You've hit your usage limit.".to_string(),
             kind: "usage_limit_exceeded".to_string(),
-            resets_at: Some(1796888967),
+            reset: Some(Reset::At(1796888967)),
         })
     );
     // The limit was restored since it was spent: until when it was spent is past news. A
@@ -47,18 +47,20 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
     };
     let restored = count("codex", 100.0, 1796800000) + &count("codex", 10.0, 1796900000);
     let ended = |log: &str, turn: &str| match turn_end_in(log.as_bytes(), false, turn) {
-        Some(TurnEnd::Failed { resets_at, .. }) => resets_at,
+        Some(TurnEnd::Failed { reset, .. }) => reset,
         other => panic!("{other:?}"),
     };
+    let at = |time: i64| Some(Reset::At(time));
     assert_eq!(ended(&(restored + &failed_at("t6")), "t6"), None);
     let premium = count("codex", 100.0, 1796800000) + &count("premium", 5.0, 1796900000);
-    assert_eq!(ended(&(premium + &failed_at("t7")), "t7"), Some(1796800000));
+    assert_eq!(ended(&(premium + &failed_at("t7")), "t7"), at(1796800000));
     // A count of the same limit that shows none of its windows tells nothing about it.
     let blank = line(r#"{"type":"token_count","rate_limits":{"limit_id":"codex","primary":null}}"#);
     let silent = count("codex", 100.0, 1796800000) + &blank + &failed_at("t8");
-    assert_eq!(ended(&silent, "t8"), Some(1796800000));
-    // Two limits are spent until different times. The time comes from the failure, by
-    // the limit it names or by the time it says; a failure that tells neither has none.
+    assert_eq!(ended(&silent, "t8"), at(1796800000));
+    // Two limits are spent until different times. The time is that of the limit the
+    // failure names; a failure that names none keeps the words of its time, which are
+    // in the local time of Codex, or has no time when it says none.
     let named = |id: &str, name: &str, at: i64| {
         line(&format!(
             r#"{{"type":"token_count","rate_limits":{{"limit_id":"{id}","limit_name":"{name}","primary":{{"used_percent":100.0,"resets_at":{at}}}}}}}"#
@@ -74,31 +76,36 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
     let premium =
         "You’ve hit your usage limit for Premium. Switch to another model now, or try again later.";
     let log_named = both.clone() + &failure("t9", premium);
-    assert_eq!(ended(&log_named, "t9"), Some(1797508800));
+    assert_eq!(ended(&log_named, "t9"), at(1797508800));
+    // The words of the time in the failure do not override the time of the limit it names.
+    let premium_at = "You’ve hit your usage limit for Premium. Switch to another model now, or try again at 12:00 PM.";
+    assert_eq!(
+        ended(&(both.clone() + &failure("t13", premium_at)), "t13"),
+        at(1797508800)
+    );
     let log_blind = both.clone() + &failure("t10", "You’ve hit your usage limit. Try again later.");
     assert_eq!(ended(&log_blind, "t10"), None);
-    let local = |text: &str| {
-        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
-            .ok()
-            .and_then(|time| Local.from_local_datetime(&time).earliest())
-            .map(|time| time.timestamp())
-    };
     let dated = "You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 10th, 2026 9:49 AM.";
     let log_dated = both.clone() + &failure("t11", dated);
-    assert_eq!(ended(&log_dated, "t11"), local("2026-12-10 09:49"));
-    // Only the time, on the day the failure was written, by the local date of its record.
-    let written = Local
-        .from_local_datetime(&NaiveDateTime::new(
-            chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap_or_default(),
-            NaiveTime::from_hms_opt(16, 27, 44).unwrap_or_default(),
-        ))
-        .earliest()
-        .map(|time| time.to_rfc3339())
-        .unwrap_or_default();
-    let today = format!(
-        r#"{{"timestamp":"{written}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t12","error":{{"message":"You’ve hit your usage limit. Try again at 11:05 PM.","codex_error_info":"usage_limit_exceeded"}}}}}}"#
-    ) + "\n";
-    assert_eq!(ended(&(both + &today), "t12"), local("2026-12-09 23:05"));
+    let said = |words: &str| Some(Reset::Said(words.to_string()));
+    assert_eq!(ended(&log_dated, "t11"), said("Dec 10th, 2026 9:49 AM"));
+    let today = "You’ve hit your usage limit. Try again at 11:05 PM.";
+    assert_eq!(
+        ended(&(both.clone() + &failure("t12", today)), "t12"),
+        said("11:05 PM")
+    );
+    // A limit that was restored by the time of the failure is not behind it: the one
+    // still spent is.
+    let written = |turn: &str, time: &str| {
+        format!(
+            r#"{{"timestamp":"{time}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"{turn}","error":{{"message":"You’ve hit your usage limit. Try again later.","codex_error_info":"usage_limit_exceeded"}}}}}}"#
+        ) + "\n"
+    };
+    // Premium was spent until 2026-12-17 12:00 UTC, Code Review until 2026-12-18 11:00 UTC.
+    let next_day = written("t14", "2026-12-18T08:00:00.000Z");
+    assert_eq!(ended(&(both.clone() + &next_day), "t14"), at(1797591600));
+    let same_day = written("t15", "2026-12-17T08:00:00.000Z");
+    assert_eq!(ended(&(both + &same_day), "t15"), None);
     // Another turn ended, or none.
     assert_eq!(turn_end_in(log.as_bytes(), false, "t2"), None);
     let completed = line(r#"{"type":"task_complete","turn_id":"t3","last_agent_message":"ok"}"#);
@@ -117,7 +124,7 @@ fn the_end_of_a_turn_is_read_from_the_end_of_its_rollout() {
         Some(TurnEnd::Failed {
             message: "stream disconnected".to_string(),
             kind: String::new(),
-            resets_at: None,
+            reset: None,
         })
     );
     // An end still being written, a line cut at the start of the tail, and an end quoted

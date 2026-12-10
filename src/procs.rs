@@ -318,14 +318,14 @@ impl Procs {
             .map(|proc| self.command(proc))
     }
 
-    /// Жив ли Codex этой сессии: процесс его окна (не общий фоновый процесс и не сервер
-    /// расширения VS Code) с тем же рабочим каталогом. Окно ищется только у сессий в
-    /// zellij: у прочих его может и не быть, и отсутствие ничего не значит.
-    ///
-    /// The window keeps the directory Codex was started in (`Session::root`), while the
-    /// hooks name the one the agent works in, such as a fresh clone for a review: either
-    /// one will do. Several panes may run Codex in one directory, so the window of a
-    /// session in zellij must also be in its pane, by the environment of the window.
+    /// Whether the Codex of this session is alive: a process of its window, not the shared
+    /// background process and not the server of the VS Code extension, in the directory
+    /// the session works in or in the one Codex was started in (`Session::root`). The
+    /// window keeps the directory it was started in, while the hooks name the one the
+    /// agent works in, such as a fresh clone for a review: either one will do. Several
+    /// panes may run Codex in one directory, so the window of a session in zellij must
+    /// also be in its pane, by the environment of the window. Only in zellij does no
+    /// window mean that Codex is closed: a session elsewhere may have no window at all.
     fn codex_window(&self, session: &Session) -> Activity {
         let dirs: Vec<&Path> = std::iter::once(session.cwd.as_str())
             .chain(session.root.as_deref())

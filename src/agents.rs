@@ -266,13 +266,19 @@ fn end_turn(
         observe::TurnEnd::Failed {
             message,
             kind,
-            resets_at,
+            reset,
         } => {
-            // A limit restored by now is spent again, until a time Codex did not count.
-            let resets_at = resets_at.filter(|at| *at > now);
+            let until = match reset {
+                Some(observe::Reset::At(at)) if *at > now => {
+                    Some(crate::text::local_time(*at, "%d.%m %H:%M"))
+                }
+                // A limit restored by now is spent again, until a time Codex did not count.
+                Some(observe::Reset::At(_)) | None => None,
+                Some(observe::Reset::Said(words)) => Some(words.clone()),
+            };
             payload.insert(
                 "error".to_string(),
-                failure_text(message, kind, resets_at).into(),
+                failure_text(message, kind, until.as_deref()).into(),
             );
             Action::Fail
         }
@@ -291,13 +297,11 @@ fn end_turn(
 }
 
 /// What a turn of Codex that failed shows: for a spent usage limit, until when it is
-/// spent, in local time; otherwise the message of Codex, or the kind of the error when
-/// it has none.
-fn failure_text(message: &str, kind: &str, resets_at: Option<i64>) -> String {
+/// spent (`until`), if that is known; otherwise the message of Codex, or the kind of the
+/// error when it has none.
+fn failure_text(message: &str, kind: &str, until: Option<&str>) -> String {
     if kind == "usage_limit_exceeded" {
-        let when = resets_at
-            .map(|at| crate::text::local_time(at, "%d.%m %H:%M"))
-            .unwrap_or_default();
+        let when = until.unwrap_or_default();
         return if when.is_empty() {
             tr!("usage limit spent", "лимит исчерпан", "ліміт вичерпано")
         } else {
@@ -1277,6 +1281,21 @@ mod tests {
                 start("t7") + &spent_until(now - 3_600) + &complete("t7", limit),
                 60,
             ),
+            // Two limits are spent and the failure names none: its own words tell when.
+            (
+                "said",
+                "t8",
+                start("t8")
+                    + &spent_until(now + 60)
+                    + &line(format!(
+                        r#"{{"type":"token_count","rate_limits":{{"limit_id":"premium","primary":{{"used_percent":100.0,"resets_at":{resets}}}}}}}"#
+                    ))
+                    + &complete(
+                        "t8",
+                        r#"{"message":"You've hit your usage limit. Try again at 9:49 AM.","codex_error_info":"usage_limit_exceeded"}"#,
+                    ),
+                60,
+            ),
         ];
         for (id, turn, log, quiet) in &cases {
             let rollout = scratch.write(&format!("codex/rollout-{id}.jsonl"), log);
@@ -1334,6 +1353,13 @@ mod tests {
             (
                 Status::Error,
                 failure_text("", "usage_limit_exceeded", None)
+            )
+        );
+        assert_eq!(
+            state("said"),
+            (
+                Status::Error,
+                failure_text("", "usage_limit_exceeded", Some("9:49 AM"))
             )
         );
         let until = crate::text::local_time(resets, "%d.%m %H:%M");

@@ -609,6 +609,7 @@ check "ход Codex идёт, журнал о конце молчит: рабо�
 before="$(wc -l <"$NOTES")"
 printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete","turn_id":"u-1","last_agent_message":null,"error":{"message":"You have hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}' >>"$CER"
 DISP_NOW=22530 "$DISP" ls >/dev/null
+settle
 check "ход Codex оборвался ошибкой лимита без хука: сбой" "error" "$(field "codex-$CE" .status)"
 has "и видно, до какого времени исчерпан лимит" "лимит исчерпан до " "$(field "codex-$CE" .detail)"
 check "и пришло одно уведомление о сбое" "$((before + 1))" "$(wc -l <"$NOTES")"
@@ -981,18 +982,21 @@ EOF
   }
   file_asks docs/review.md
   sweep
+  settle
   notes=$(grep -c '✋' "$NOTES")
   check "agy: вопрос о файле — ждёт" "waiting/Allow creation of this file?" "$(field "agy-$AGW" '"\(.status)/\(.detail)"')"
   file_asks config/release.toml
   sweep yes "$AGW"
   check "agy: те же слова о другом файле — disp yes не отвечает до сверки" "2" "$(enters)"
   sweep
+  settle
   check "agy: другой файл — в строке то же, уведомление новое" "Allow creation of this file?/$((notes + 1))" \
     "$(field "agy-$AGW" .detail)/$(grep -c '✋' "$NOTES")"
   file_asks config/release.toml " " ">"
   sweep yes "$AGW"
   check "agy: курсор не на первом ответе — disp yes не нажимает Enter" "2" "$(enters)"
   sweep
+  settle
   check "agy: курсор передвинут — тот же вопрос, без уведомления" "$((notes + 1))" "$(grep -c '✋' "$NOTES")"
   file_asks config/release.toml
   sweep yes "$AGW"

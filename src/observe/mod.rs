@@ -31,7 +31,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::DateTime;
 use serde_json::{Map, Value};
 
 use crate::config::{self, Settings};
@@ -586,16 +586,26 @@ pub(crate) enum TurnEnd {
     /// `task_complete` without an error.
     Completed,
     /// `task_complete` with an error: its message and its kind (`codex_error_info`, such
-    /// as `usage_limit_exceeded`), and when a spent usage limit is restored (unix
-    /// seconds): as the message says ([`retry_at`]), or else as the counts of tokens
-    /// before the end show the limit behind it ([`limit_spent_until`]).
+    /// as `usage_limit_exceeded`), and when a spent usage limit is restored, if that is
+    /// known.
     Failed {
         message: String,
         kind: String,
-        resets_at: Option<i64>,
+        reset: Option<Reset>,
     },
     /// `turn_aborted`.
     Aborted,
+}
+
+/// When the usage limit behind a failed turn of Codex is restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reset {
+    /// At this moment (unix seconds), by the counts of tokens of that limit
+    /// ([`limit_spent_until`]).
+    At(i64),
+    /// As the message of the failure says it ([`retry_words`]): in the local time of
+    /// Codex, whose time zone is not known here, so the words stay as they are.
+    Said(String),
 }
 
 /// How turn `turn` ended by the end of rollout `rollout`; `None` while it goes on, or
@@ -701,13 +711,18 @@ fn turn_end_in(tail: &[u8], cut: bool, turn: &str) -> Option<TurnEnd> {
                     Some(Value::Object(kinds)) => kinds.keys().next().cloned().unwrap_or_default(),
                     _ => String::new(),
                 };
-                let written = record.get("timestamp").and_then(Value::as_str);
-                let resets_at =
-                    retry_at(&message, written).or_else(|| limit_spent_until(&limits, &message));
+                let failed_at = record
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                    .map(|time| time.timestamp());
+                let reset = limit_spent_until(&limits, &message, failed_at)
+                    .map(Reset::At)
+                    .or_else(|| retry_words(&message).map(Reset::Said));
                 return Some(TurnEnd::Failed {
                     message,
                     kind,
-                    resets_at,
+                    reset,
                 });
             }
             _ => {}
@@ -723,40 +738,33 @@ struct Limit {
     until: Option<i64>,
 }
 
-/// When failure `message` says to try again. Codex writes the time it knows into the
-/// message of a spent usage limit, in its local time: "… try again at Dec 10th, 2026
-/// 9:49 AM.", or only "9:49 AM" on the day it wrote the failure (`written`, the
-/// timestamp of the record).
-fn retry_at(message: &str, written: Option<&str>) -> Option<i64> {
+/// When failure `message` says to try again, in its own words. Codex writes the time
+/// it knows into the message of a spent usage limit, in its local time: "… try again
+/// at Dec 10th, 2026 9:49 AM.", or only "9:49 AM" on the day of the failure.
+fn retry_words(message: &str) -> Option<String> {
     const MARK: &str = "try again at ";
     // The lower case of ASCII letters keeps the byte offsets of the message.
     let at = message.to_ascii_lowercase().rfind(MARK)? + MARK.len();
-    let when = message[at..].trim().trim_end_matches('.');
-    let local = match when.split_once(',') {
-        Some((day, rest)) => {
-            // The day without its ordinal suffix: "Dec 10th" is "Dec 10".
-            let day = day.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-            NaiveDateTime::parse_from_str(&format!("{day},{rest}"), "%b %d, %Y %I:%M %p").ok()?
-        }
-        None => {
-            let time = NaiveTime::parse_from_str(when, "%I:%M %p").ok()?;
-            let day = DateTime::parse_from_rfc3339(written?).ok()?;
-            day.with_timezone(&Local).date_naive().and_time(time)
-        }
-    };
-    Local
-        .from_local_datetime(&local)
-        .earliest()
-        .map(|time| time.timestamp())
+    let words = message[at..].trim().trim_end_matches('.').trim_end();
+    (!words.is_empty()).then(|| words.to_string())
 }
 
 /// Until when the usage limit behind failure `message` is spent, by the counts of
 /// tokens before it (`limits`), when it is clear which limit that is: the one the
 /// message names ("You've hit your usage limit for <name>. …"), or, when it names
-/// none, the only one spent. Several limits may be spent at once, each until its own
-/// time.
-fn limit_spent_until(limits: &HashMap<String, Limit>, message: &str) -> Option<i64> {
+/// none, the only one still spent when the failure was written (`failed_at`, unix
+/// seconds, if known). Several limits may be spent at once, each until its own time.
+fn limit_spent_until(
+    limits: &HashMap<String, Limit>,
+    message: &str,
+    failed_at: Option<i64>,
+) -> Option<i64> {
     const MARK: &str = "usage limit for ";
+    let spent = |limit: &Limit| {
+        limit
+            .until
+            .filter(|until| failed_at.is_none_or(|at| *until > at))
+    };
     if let Some(at) = message.find(MARK) {
         let rest = &message[at + MARK.len()..];
         let name = rest.split_once(". ").map_or(rest, |(name, _)| name).trim();
@@ -765,9 +773,9 @@ fn limit_spent_until(limits: &HashMap<String, Limit>, message: &str) -> Option<i
             .find(|(id, limit)| {
                 id.eq_ignore_ascii_case(name) || limit.name.eq_ignore_ascii_case(name)
             })
-            .and_then(|(_, limit)| limit.until);
+            .and_then(|(_, limit)| spent(limit));
     }
-    let mut spent = limits.values().filter_map(|limit| limit.until);
+    let mut spent = limits.values().filter_map(spent);
     let only = spent.next();
     if spent.next().is_some() { None } else { only }
 }
