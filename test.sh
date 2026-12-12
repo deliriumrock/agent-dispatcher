@@ -619,6 +619,59 @@ check "ход Codex оборвался ошибкой лимита без хук
 has "и видно, до какого времени исчерпан лимит" "лимит исчерпан до " "$(field "codex-$CE" .detail)"
 check "и пришло одно уведомление о сбое" "$((before + 1))" "$(wc -l <"$NOTES")"
 has "уведомление со знаком сбоя" "⛔" "$(tail -n 1 "$NOTES")"
+# Codex runs no hook when you answer its request: the next one, PostToolUse, comes when
+# the approved command ends, many minutes later for a long one. Codex reports its own
+# state to its terminal (OSC 7501), and zellij 0.46 lists it for the pane: blocked while
+# the request is open, working once it is answered. The sweep reads it with
+# `zellij action list-panes` and takes the request as answered.
+CQ="019a0000-0000-7000-8000-0000000c0dee"
+QZ=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=21)
+cq() { # cq <DISP_NOW> <event> <JSON fields>: an event of session CQ in pane main#21
+  DISP_NOW="$1" ev codex "{\"session_id\":\"$CQ\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"$2\",$3}" "${QZ[@]}"
+}
+ZS="$T/statuszj"
+mkdir -p "$ZS"
+cat >"$ZS/zellij" <<EOF
+#!/bin/sh
+[ "\$4 \$5" = "list-panes -j" ] && exec cat "$ZS/panes.json"
+exit 1
+EOF
+chmod +x "$ZS/zellij"
+reported() { # reported <pane> <state> <app> <ms>: the last report of the program in the pane
+  printf '[{"id":%s,"is_plugin":false,"program_status":[{"id":null,"state":"%s","app":"%s","updated_ms":%s}]}]' \
+    "$1" "$2" "$3" "$4" >"$ZS/panes.json"
+}
+swept() { DISP_NOW="$1" PATH="$ZS:$PATH" "$DISP" ls >/dev/null; }
+cq 22600 UserPromptSubmit '"prompt":"Запусти долгую проверку","turn_id":"q-1"'
+cq 22610 PermissionRequest '"tool_name":"Bash","turn_id":"q-1"'
+reported 21 Blocked codex 22610400
+swept 22620
+check "Codex ждёт разрешения, панель сообщает blocked: ждёт" "waiting" "$(field "codex-$CQ" .status)"
+reported 21 Working codex 22610900
+swept 22621
+check "working в ту же секунду, что запрос, может быть сообщён до него: ждёт" "waiting" "$(field "codex-$CQ" .status)"
+reported 21 Working claude-code 22630000
+swept 22631
+check "working от другой программы в панели: ждёт" "waiting" "$(field "codex-$CQ" .status)"
+before="$(wc -l <"$NOTES")"
+reported 21 Working codex 22640000
+swept 22641
+settle
+check "разрешение дано, Codex сообщает working: работает, запрос закрыт" "working/0" \
+  "$(field "codex-$CQ" '"\(.status)/\(.asks | length)"')"
+check "и без нового уведомления" "$before" "$(wc -l <"$NOTES")"
+# Claude Code reports its state the same way, by the name claude-code.
+CQL="0c1d2e3f-0000-4000-8000-00000000c39a"
+QL=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=22)
+DISP_NOW=22700 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Собери архив\"}" "${QL[@]}"
+DISP_NOW=22710 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\"}" "${QL[@]}"
+reported 22 Blocked claude-code 22710300
+swept 22720
+check "Claude ждёт разрешения, панель сообщает blocked: ждёт" "waiting" "$(field "claude-$CQL" .status)"
+reported 22 Working claude-code 22730000
+swept 22731
+check "разрешение Claude дано, Claude сообщает working: работает" "working/0" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code lists the background tasks at the end of a turn: when they finish, it goes on
