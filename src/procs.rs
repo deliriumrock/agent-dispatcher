@@ -318,14 +318,19 @@ impl Procs {
             })
     }
 
-    /// Whether a Bash command of Claude Code session `sid` started after `since`, unix
-    /// milliseconds, and still runs: a shell of the session ([`Self::claude_shells`]) that
-    /// loads the snapshot of the settings first ([`is_claude_command`]). Claude Code runs
-    /// its hooks in shells with the same environment, but without the snapshot. `false`
-    /// without `/proc` or `/proc/uptime`.
-    pub fn claude_command_after(&self, sid: &str, since: i64) -> bool {
+    /// Whether Claude Code session `sid` started the Bash command with the digest `digest`
+    /// ([`command_digest`]) after `since`, unix milliseconds, and it still runs: a shell of
+    /// the session ([`Self::claude_shells`]) that loads the snapshot of the settings first
+    /// and runs that very command with `eval` ([`claude_evals`]). Claude Code runs its
+    /// hooks in shells with the same environment, but without the snapshot, and its other
+    /// commands have other text. `false` without `/proc` or `/proc/uptime`.
+    pub fn claude_command_after(&self, sid: &str, since: i64, digest: &str) -> bool {
         self.claude_shells(sid)
-            .filter(|proc| is_claude_command(&self.cmdline(proc.pid)))
+            .filter(|proc| {
+                claude_evals(&self.cmdline(proc.pid))
+                    .iter()
+                    .any(|command| command_digest(command) == digest)
+            })
             .filter_map(|proc| self.unix_start_ms(proc))
             .any(|started| started > since)
     }
@@ -483,13 +488,36 @@ fn shell_script(args: &[String]) -> Option<&String> {
         })
 }
 
-/// Whether `args` is the shell in which Claude Code runs a Bash command: it loads the
-/// snapshot of the settings (`…/shell-snapshots/snapshot-…`), then runs the command with
-/// `eval`.
-fn is_claude_command(args: &[String]) -> bool {
-    shell_script(args).is_some_and(|script| {
-        script.contains("/shell-snapshots/snapshot-") && script.contains(" eval ")
-    })
+/// The commands that `args` runs if it is the shell in which Claude Code runs a Bash
+/// command: one that loads the snapshot of the settings (`…/shell-snapshots/snapshot-…`),
+/// then runs the command word for word with `eval '…'`. Each `eval` of the script gives
+/// one, with its quotes resolved ([`shell_word`]); another program gives none.
+fn claude_evals(args: &[String]) -> Vec<String> {
+    shell_script(args)
+        .filter(|script| script.contains("/shell-snapshots/snapshot-"))
+        .map(|script| {
+            script
+                .match_indices(" eval ")
+                .map(|(at, eval)| shell_word(&script[at + eval.len()..]))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A digest of a Bash command, the same for the command in a permission request of Claude
+/// Code (`tool_input.command`) and in the shell that runs it
+/// ([`Procs::claude_command_after`]): the 64-bit FNV-1a hash of the command without the
+/// white space around it, in hex. A record keeps the digest rather than the command,
+/// which may hold a secret; the hash is fixed, so a record written by one build is read
+/// the same by the next.
+pub fn command_digest(command: &str) -> String {
+    let hash = command
+        .trim()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("{hash:016x}")
 }
 
 /// The current unix time in milliseconds, by the clock of the system: process start
@@ -668,22 +696,61 @@ mod tests {
             &["CLAUDE_CODE_SESSION_ID=s2", "CLAUDE_PID=100"],
             99_950,
         );
+        // Another command of the session, started later.
+        let lint = CLAUDE_SHELL.replace("cargo test 2>&1 | grep '\"'\"'result'\"'\"'", "make lint");
+        proc.add_at(140, 100, &["/usr/bin/zsh", "-c", &lint], "/w", &env, 99_990);
         let procs = Procs::scan_in(&proc.root, 100);
         let Some((uptime, unix)) = procs.clock else {
             panic!("no clock in the snapshot");
         };
         assert_eq!(uptime, 1_000_000);
+        let cargo = command_digest("cargo test 2>&1 | grep 'result'");
         let started = unix - 2_500;
-        assert!(procs.claude_command_after("s1", started - 1));
-        assert!(!procs.claude_command_after("s1", started));
-        // Only shells that run no command, a shell inside the command and the shell of
-        // another session are later.
-        assert!(!procs.claude_command_after("s1", unix - 1_000));
-        assert!(procs.claude_command_after("s2", unix - 1_000));
+        assert!(procs.claude_command_after("s1", started - 1, &cargo));
+        assert!(!procs.claude_command_after("s1", started, &cargo));
+        // Only shells that run no command, a shell inside the command, another command
+        // and the shell of another session are later.
+        assert!(!procs.claude_command_after("s1", unix - 1_000, &cargo));
+        let make = command_digest("make lint");
+        assert!(procs.claude_command_after("s1", unix - 1_000, &make));
+        assert!(procs.claude_command_after("s2", unix - 1_000, &cargo));
+        // A command that no shell runs.
+        let other = command_digest("cargo test");
+        assert!(!procs.claude_command_after("s1", started - 1, &other));
         // Without /proc/uptime the start is not known to the millisecond.
         assert!(fs::remove_file(proc.root.join("uptime")).is_ok());
         let coarse = Procs::scan_in(&proc.root, 100);
-        assert!(!coarse.claude_command_after("s1", 0));
+        assert!(!coarse.claude_command_after("s1", 0, &cargo));
+    }
+
+    #[test]
+    fn the_command_claude_code_runs_is_read_word_for_word() {
+        // As Claude Code 2.1 wraps a command: a heredoc, quotes and `$` stay as they are,
+        // and an `eval` of its own before the command gives nothing that matters.
+        let command = "cat <<'EOF' >/dev/null\na 'b' \"$HOME\"\nEOF";
+        let script = format!(
+            "source /h/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && \
+             {{ 'eval' 'case x in esac' 2>/dev/null || :; }} && eval '{}' \
+             && pwd -P >| /tmp/claude-1e11-cwd",
+            command.replace('\'', "'\"'\"'")
+        );
+        let shell = |script: &str| {
+            vec![
+                "/usr/bin/zsh".to_string(),
+                "-c".to_string(),
+                script.to_string(),
+            ]
+        };
+        assert!(claude_evals(&shell(&script)).contains(&command.to_string()));
+        // Without the snapshot, a hook say, or not a shell.
+        assert!(claude_evals(&shell(&script.replace("shell-snapshots", "x"))).is_empty());
+        let tool = vec!["eval".to_string(), "-c".to_string(), script];
+        assert!(claude_evals(&tool).is_empty());
+        // FNV-1a, fixed; the white space around the command does not count.
+        assert_eq!(command_digest(""), "cbf29ce484222325");
+        assert_eq!(command_digest("a"), "af63dc4c8601ec8c");
+        assert_eq!(command_digest(" a\n"), command_digest("a"));
+        assert_ne!(command_digest("a b"), command_digest("ab"));
     }
 
     #[test]

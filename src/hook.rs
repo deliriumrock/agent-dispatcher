@@ -351,6 +351,12 @@ pub fn step(
             s.asks.insert(thread.clone(), detail.clone());
             if thread.is_empty() {
                 s.asked_ms = Some(ctx.now_ms.unwrap_or(ctx.now.saturating_mul(1000)));
+                s.asked_command = payload
+                    .get("tool_input")
+                    .and_then(|input| input.get("command"))
+                    .and_then(Value::as_str)
+                    .filter(|_| text_of(payload, &["tool_name"]) == "Bash")
+                    .map(crate::procs::command_digest);
             }
             match text_of(payload, &["turn_id"]) {
                 turn if turn.is_empty() => s.ask_turns.shift_remove(&thread),
@@ -572,6 +578,7 @@ pub fn step(
     s.ask_turns.retain(|thread, _| s.asks.contains_key(thread));
     if !s.asks.contains_key("") {
         s.asked_ms = None;
+        s.asked_command = None;
     }
     let ended = action == Action::End;
     let event = (from != s.status.as_str() || ended).then(|| JournalEvent {
@@ -1369,6 +1376,41 @@ mod tests {
             (answered.state.asks.is_empty(), answered.state.asked_ms),
             (true, None)
         );
+    }
+
+    #[test]
+    fn the_command_of_the_own_bash_request_is_kept_by_its_digest() {
+        let bash = |command: &str| json!({"tool_name": "Bash", "tool_input": {"command": command}});
+        let started = apply(None, "UserPromptSubmit", json!({"prompt": "x"}), &ctx(1000));
+        let asked = apply(
+            Some(&started.state),
+            "PermissionRequest",
+            bash("make check"),
+            &ctx(1010),
+        );
+        let make = crate::procs::command_digest("make check");
+        assert_eq!(asked.state.asked_command.as_deref(), Some(make.as_str()));
+        // A child agent asks to run another command: the request of the session is kept.
+        let mut child = bash("rm -r build");
+        child["agent_id"] = json!("sub-1");
+        let child = apply(Some(&asked.state), "PermissionRequest", child, &ctx(1012));
+        assert_eq!(child.state.asked_command.as_deref(), Some(make.as_str()));
+        // A request for another tool runs no command of its own, even one that names a
+        // command in its input (an MCP tool).
+        let edit = json!({"tool_name": "Edit", "tool_input": {"file_path": "/w/a"}});
+        let edited = apply(Some(&asked.state), "PermissionRequest", edit, &ctx(1020));
+        assert_eq!(edited.state.asked_command, None);
+        let mcp = json!({"tool_name": "mcp__x__run", "tool_input": {"command": "make check"}});
+        let mcp = apply(Some(&asked.state), "PermissionRequest", mcp, &ctx(1020));
+        assert_eq!(mcp.state.asked_command, None);
+        // The request answered, the command goes with it.
+        let answered = apply(
+            Some(&asked.state),
+            "PostToolUse",
+            json!({"tool_name": "Bash"}),
+            &ctx(1030),
+        );
+        assert_eq!(answered.state.asked_command, None);
     }
 
     #[test]

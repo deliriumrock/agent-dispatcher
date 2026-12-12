@@ -62,20 +62,13 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
         .cloned()
         .collect();
     // zellij is read before anything else, all at once: the panes of agy sessions, and
-    // what the programs reported in the panes of sessions that wait for an answer
-    // (`answerable`), one listing for each zellij session.
+    // what the programs reported in the panes of sessions that wait for an answer.
     let looked: HashSet<String> = open
         .iter()
         .filter(|(_, session)| watched(session, &all))
         .map(|(_, session)| session.place.clone())
         .collect();
-    let asking: HashSet<String> = open
-        .iter()
-        .filter(|(_, session)| answerable(session, &all))
-        .filter_map(|(_, session)| panes::target(&session.place))
-        .map(|(zellij, _)| zellij.to_string())
-        .collect();
-    let (screens, reports) = read_zellij(looked, asking);
+    let (screens, reports) = read_zellij(looked, asking(&open, &all));
     // The commands of Claude Code sessions that wait for an answer are looked for in
     // `/proc`, once for the sweep.
     let commands = open
@@ -100,9 +93,11 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
             take_answer(store, &file, &session, now, &|old: &Session| {
                 answerable(old, &store.all())
             });
-        } else if commands.as_ref().is_some_and(|procs| {
-            answerable_by_command(&session) && answered_by_command(&session, procs)
-        }) {
+        } else if !report.is_some_and(|report| still_blocked(&session, report))
+            && commands.as_ref().is_some_and(|procs| {
+                answerable_by_command(&session) && answered_by_command(&session, procs)
+            })
+        {
             take_answer(store, &file, &session, now, &answerable_by_command);
         }
         if session.agent == "codex" {
@@ -561,6 +556,19 @@ fn read_zellij(places: HashSet<String>, zellijs: HashSet<String>) -> ZellijReads
     })
 }
 
+/// The zellij sessions whose listing a sweep reads for what the programs in their panes
+/// reported (`panes::reports_until`), one for each: those with a pane of a session that
+/// waits for an answer to its request, whether the report tells the answer
+/// ([`answerable`]) or the commands do ([`answerable_by_command`]), since a report of
+/// `blocked` outweighs the commands ([`still_blocked`]).
+fn asking(open: &[(PathBuf, Session)], all: &[(PathBuf, Session)]) -> HashSet<String> {
+    open.iter()
+        .filter(|(_, session)| answerable(session, all) || answerable_by_command(session))
+        .filter_map(|(_, session)| panes::target(&session.place))
+        .map(|(zellij, _)| zellij.to_string())
+        .collect()
+}
+
 /// The name that the program of `agent` gives itself in its reports
 /// (`panes::Report::app`), for the agents whose reports tell an answered request. Both
 /// report `blocked` while they show a request for permission or a question, and `working`
@@ -598,25 +606,41 @@ fn answerable(session: &Session, all: &[(PathBuf, Session)]) -> bool {
 
 /// Whether the sweep looks at the commands of `session` for the answer to its request: a
 /// Claude Code session waiting for an answer to its own request alone ([`waits_for_own`]),
-/// wherever it runs, with the moment of the request known and no subagent at work. A
-/// subagent runs its commands in shells of the same session, and those are not told from
-/// the command you approved.
+/// wherever it runs, a request to run a Bash command (`Session::asked_command`) with its
+/// moment known, and no subagent at work. A request for another tool starts no command,
+/// and a subagent runs its commands in shells of the same session: those are not told
+/// from the command you approved, should it be the same.
 fn answerable_by_command(session: &Session) -> bool {
     session.agent == "claude"
         && waits_for_own(session)
         && session.asked_ms.is_some()
+        && session.asked_command.is_some()
         && session.subagents == 0
         && !session.agents.iter().any(|agent| agent.running)
 }
 
 /// Whether the waiting Claude Code session `seen` has had its request answered, told by
-/// its processes: a Bash command of the session started after the moment of the request
-/// (`procs::Procs::claude_command_after`). Claude Code starts the command you approved
-/// right after you approve it, and no hook comes until it ends. Outside zellij this is the
-/// only sign of the answer, in VS Code too.
+/// its processes: the very Bash command it asked to run (`Session::asked_command`) started
+/// after the moment of the request (`procs::Procs::claude_command_after`). Claude Code
+/// starts the command you approved right after you approve it, and no hook comes until it
+/// ends. Outside zellij this is the only sign of the answer, in VS Code too. Another
+/// command of the session, of the same message say, is not the answer.
 fn answered_by_command(seen: &Session, procs: &procs::Procs) -> bool {
-    seen.asked_ms
-        .is_some_and(|asked| procs.claude_command_after(&seen.session_id, asked))
+    match (seen.asked_ms, &seen.asked_command) {
+        (Some(asked), Some(command)) => {
+            procs.claude_command_after(&seen.session_id, asked, command)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `report`, the last report of the program in the pane of the waiting session
+/// `seen`, shows the agent of the session still blocked: then its commands are no sign
+/// of the answer ([`answered_by_command`]). The last report is what the program shows
+/// now, whenever it came: Claude Code may report `blocked` just before its hook records
+/// the request, and reports `working` once you answer.
+fn still_blocked(seen: &Session, report: &panes::Report) -> bool {
+    reporting_app(&seen.agent) == Some(report.app.as_str()) && report.state == "blocked"
 }
 
 /// Whether `report`, the last report of the program in the pane of the waiting session
@@ -1909,6 +1933,7 @@ mod tests {
         let mut seen = codex_waiting("p39-cmd");
         seen.agent = "claude".to_string();
         seen.place = "vscode".to_string();
+        seen.asked_command = Some(procs::command_digest("make check"));
         assert!(answerable_by_command(&seen));
         let not = |change: &dyn Fn(&mut Session)| {
             let mut other = seen.clone();
@@ -1919,6 +1944,8 @@ mod tests {
         // child agent too, or while a subagent works, is left to the hooks.
         assert!(not(&|s| s.agent = "codex".to_string()));
         assert!(not(&|s| s.asked_ms = None));
+        // A request for another tool than Bash starts no command.
+        assert!(not(&|s| s.asked_command = None));
         assert!(not(&|s| s.status = Status::Working));
         assert!(not(&|s| s.turn_over = true));
         assert!(not(&|s| {
@@ -1964,6 +1991,43 @@ mod tests {
         let mut unknown = seen.clone();
         unknown.asked_ms = None;
         assert!(!answered_by_command(&unknown, &procs));
+        // The command that started is not the one asked for, or none was.
+        let mut other = early.clone();
+        other.asked_command = Some(procs::command_digest("make lint"));
+        assert!(!answered_by_command(&other, &procs));
+        let mut edit = early.clone();
+        edit.asked_command = None;
+        assert!(!answered_by_command(&edit, &procs));
+    }
+
+    #[test]
+    fn a_blocked_report_of_the_agent_outweighs_its_commands() {
+        let mut seen = codex_waiting("p39-blocked");
+        seen.agent = "claude".to_string();
+        let blocked =
+            |state: &str, app: &str, at: i64| still_blocked(&seen, &report(state, app, at));
+        // Whenever it came: Claude Code may report before its hook records the request.
+        assert!(blocked("blocked", "claude-code", 1_000_300));
+        assert!(blocked("blocked", "claude-code", 1_000_900));
+        assert!(!blocked("working", "claude-code", 1_000_900));
+        assert!(!blocked("blocked", "codex", 1_000_900));
+        assert!(!blocked("blocked", "", 1_000_900));
+
+        // The listing of its zellij is read even when the pane may show another session,
+        // and the report cannot tell the answer.
+        seen.asked_command = Some(procs::command_digest("make check"));
+        let mut bystander = codex_waiting("p39-bystander");
+        bystander.status = Status::Working;
+        bystander.asks.clear();
+        let all = vec![
+            (PathBuf::from("a.json"), seen.clone()),
+            (PathBuf::from("b.json"), bystander),
+        ];
+        assert!(!answerable(&seen, &all));
+        assert_eq!(asking(&all, &all), HashSet::from(["dev".to_string()]));
+        seen.asked_command = None;
+        let all = vec![(PathBuf::from("a.json"), seen.clone()), all[1].clone()];
+        assert!(asking(&all, &all).is_empty());
     }
 
     #[test]

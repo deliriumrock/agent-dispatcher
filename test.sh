@@ -451,35 +451,61 @@ check "строку закрытого агента убирают без -f" "t
 # snapshot of its settings first, and no hook comes until the command ends. Outside
 # zellij, in VS Code say, that shell is the only sign that the request was answered. The
 # start of a process is real time, so these hooks and sweeps run at the real time too.
-if [ -r /proc/uptime ]; then
-  SA="cccccccc-3333-4333-8333-0000000057c5"
-  cat >"$T/fake-claude" <<'FAKE'
+cat >"$T/fake-claude" <<'FAKE'
 #!/bin/bash
-# fake-claude <go file> <session>: plays Claude Code. Once <go file> appears, it runs a
-# command the way Claude Code runs an approved one.
-while [ ! -e "$1" ]; do sleep 0.05; done
+# fake-claude <dir> <session>: plays Claude Code. It runs the command in each file
+# <dir>/run-* the way Claude Code runs a Bash command, in a shell of its own, and ends
+# with its commands once <dir>/stop appears.
 export CLAUDE_CODE_SESSION_ID="$2" CLAUDE_PID=$$
-bash -c "source /nonexistent/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && eval 'sleep 300; true' < /dev/null" &
+q="'\"'\"'"
+while [ ! -e "$1/stop" ]; do
+  for f in "$1"/run-*; do
+    [ -e "$f" ] || continue
+    c="$(cat "$f")"
+    rm "$f"
+    bash -c "source /nonexistent/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && eval '${c//\'/$q}' < /dev/null" &
+  done
+  sleep 0.05
+done
+for shell in $(jobs -p); do pkill -P "$shell"; done
 wait
 FAKE
-  chmod +x "$T/fake-claude"
-  "$T/fake-claude" "$T/approve-$SA" "$SA" &
+chmod +x "$T/fake-claude"
+ran() { # ran <dir> <mark> <command>: fake-claude in <dir> runs <command>, and <mark> shows it runs
+  printf '%s' "$3" >"$1/run-${2// /-}"
+  for _ in $(seq 50); do pgrep -f "snapshot-bash-1.*$2" >/dev/null && return; sleep 0.1; done
+}
+if [ -r /proc/uptime ]; then
+  SA="cccccccc-3333-4333-8333-0000000057c5"
+  mkdir -p "$T/fc-$SA"
+  "$T/fake-claude" "$T/fc-$SA" "$SA" &
   AGENT=$!
   sa() { # sa <event> <JSON fields>: an event of session SA in VS Code, at the real time
     DISP_NOW= ev claude "{\"session_id\":\"$SA\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"$1\",$2}" \
       "${V[@]}" CLAUDE_CODE_SESSION_ID="$SA" CLAUDE_PID="$AGENT"
   }
   sa UserPromptSubmit '"prompt":"Прогони полную проверку"'
-  sa PermissionRequest '"tool_name":"Bash"'
+  # A request to edit a file starts no command: another command of the session is no answer.
+  sa PermissionRequest '"tool_name":"Edit","tool_input":{"file_path":"/w/a.rs"}'
+  ran "$T/fc-$SA" "sleep 301" "sleep 301; echo 'side'"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "Claude в VS Code просит правку файла, идёт другая команда: ждёт" "waiting/vscode/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.where)/\(.asks | length)"')"
+  sa PostToolUse '"tool_name":"Edit"'
+  CMD="sleep 302; echo \"it's done\""
+  sa PermissionRequest "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$(jq -n --arg c "$CMD" '$c')}"
   DISP_NOW= "$DISP" ls >/dev/null
   check "Claude в VS Code ждёт разрешения, команда не запущена: ждёт" "waiting/vscode" \
     "$(field "claude-$SA" '"\(.status)/\(.where)"')"
-  touch "$T/approve-$SA"
-  for _ in $(seq 50); do pgrep -P "$AGENT" -f snapshot-bash-1 >/dev/null && break; sleep 0.1; done
+  ran "$T/fc-$SA" "sleep 303" "sleep 303; true"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "после запроса запущена другая команда, не та, что просили: ждёт" "waiting/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
+  ran "$T/fc-$SA" "sleep 302" "$CMD"
   DISP_NOW= "$DISP" ls >/dev/null
   check "разрешение дано, Claude запустил одобренную команду: работает, запрос закрыт" "working/0" \
     "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
-  pkill -P "$(pgrep -P "$AGENT" -f snapshot-bash-1)" sleep 2>/dev/null
+  touch "$T/fc-$SA/stop"
   wait "$AGENT" 2>/dev/null
 fi
 
@@ -706,14 +732,26 @@ check "и без нового уведомления" "$before" "$(wc -l <"$NOTE
 CQL="0c1d2e3f-0000-4000-8000-00000000c39a"
 QL=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=22)
 DISP_NOW=22700 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Собери архив\"}" "${QL[@]}"
-DISP_NOW=22710 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\"}" "${QL[@]}"
+DISP_NOW=22710 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"sleep 304; true\"}}" "${QL[@]}"
 reported 22 Blocked claude-code 22710300
+# What Claude Code reports outweighs its commands: while it reports blocked, even the
+# command it asked to run, started by another call of the same message, is no answer.
+if [ -r /proc/uptime ]; then
+  mkdir -p "$T/fc-$CQL"
+  "$T/fake-claude" "$T/fc-$CQL" "$CQL" &
+  AGENT=$!
+  ran "$T/fc-$CQL" "sleep 304" "sleep 304; true"
+fi
 swept 22720
 check "Claude ждёт разрешения, панель сообщает blocked: ждёт" "waiting" "$(field "claude-$CQL" .status)"
 reported 22 Working claude-code 22730000
 swept 22731
 check "разрешение Claude дано, Claude сообщает working: работает" "working/0" \
   "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
+if [ -r /proc/uptime ]; then
+  touch "$T/fc-$CQL/stop"
+  wait "$AGENT" 2>/dev/null
+fi
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code lists the background tasks at the end of a turn: when they finish, it goes on

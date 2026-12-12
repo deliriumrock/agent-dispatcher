@@ -326,6 +326,12 @@ pub struct Session {
     /// moment, that it works again (`crate::agents`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_ms: Option<i64>,
+    /// The Bash command that request of Claude Code asks to run, as its digest
+    /// (`crate::procs::command_digest`); kept with `asked_ms`, `None` for a request for
+    /// another tool. The sweep takes the request as answered once that very command starts
+    /// (`crate::agents`), not another one of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_command: Option<String>,
     /// The turn the session's own agent is in, as its hooks name it (`turn_id`, Codex).
     /// Codex runs no hook when a turn ends with an error, such as a spent usage limit:
     /// the sweep ends this turn once the rollout shows it ended (`crate::agents`).
