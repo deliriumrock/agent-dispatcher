@@ -122,6 +122,9 @@ pub struct Context {
     pub place: String,
     /// The current time.
     pub now: i64,
+    /// The current time in milliseconds, when this step took it (a hook does); `None`
+    /// counts as `now` in whole seconds.
+    pub now_ms: Option<i64>,
     /// The shortest turn whose end is worth a notification.
     pub notify_min_sec: i64,
     /// Whether to accept a finished session on an explicit exit.
@@ -346,6 +349,9 @@ pub fn step(
                 s.turn_over = true;
             }
             s.asks.insert(thread.clone(), detail.clone());
+            if thread.is_empty() {
+                s.asked_ms = Some(ctx.now_ms.unwrap_or(ctx.now.saturating_mul(1000)));
+            }
             match text_of(payload, &["turn_id"]) {
                 turn if turn.is_empty() => s.ask_turns.shift_remove(&thread),
                 turn => s.ask_turns.insert(thread.clone(), turn),
@@ -564,6 +570,9 @@ pub fn step(
         s.unseen = None;
     }
     s.ask_turns.retain(|thread, _| s.asks.contains_key(thread));
+    if !s.asks.contains_key("") {
+        s.asked_ms = None;
+    }
     let ended = action == Action::End;
     let event = (from != s.status.as_str() || ended).then(|| JournalEvent {
         ts: ctx.now,
@@ -879,6 +888,8 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
     } else {
         0
     };
+    // Taken once, so that the seconds and the milliseconds of the event agree.
+    let now_ms = config::now_ms();
     let ctx = Context {
         agent,
         sid,
@@ -889,7 +900,8 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         branch,
         fresh,
         place,
-        now: config::now(),
+        now: now_ms.div_euclid(1000),
+        now_ms: Some(now_ms),
         notify_min_sec: settings.int("DISP_NOTIFY_MIN_SEC", 120),
         auto_ok_on_exit: settings.get("DISP_AUTO_OK_ON_EXIT") == Some("1"),
         agent_title,
@@ -1302,6 +1314,61 @@ mod tests {
         let answered = apply(Some(&asked.state), "PostToolUse", bare, &codex(1410));
         assert!(answered.state.asks.is_empty());
         assert!(answered.state.ask_turns.is_empty());
+    }
+
+    #[test]
+    fn the_moment_of_the_own_request_is_kept_while_it_is_open() {
+        let at = |now: i64, ms: i64| Context {
+            now_ms: Some(ms),
+            ..codex(now)
+        };
+        let started = apply(
+            None,
+            "UserPromptSubmit",
+            json!({"prompt": "x"}),
+            &at(1000, 1_000_100),
+        );
+        assert_eq!(started.state.asked_ms, None);
+        let asked = apply(
+            Some(&started.state),
+            "PermissionRequest",
+            json!({"tool_name": "Bash"}),
+            &at(1010, 1_010_400),
+        );
+        assert_eq!(asked.state.asked_ms, Some(1_010_400));
+        // A child agent that asks or works meanwhile leaves the moment as it is.
+        let child = apply(
+            Some(&asked.state),
+            "PermissionRequest",
+            json!({"tool_name": "Bash", "agent_id": "child-1"}),
+            &at(1012, 1_012_000),
+        );
+        let child = apply(
+            Some(&child.state),
+            "PostToolUse",
+            json!({"tool_name": "Bash", "agent_id": "child-1"}),
+            &at(1013, 1_013_000),
+        );
+        assert_eq!(child.state.asked_ms, Some(1_010_400));
+        // A step without milliseconds counts in whole seconds.
+        let again = apply(
+            Some(&child.state),
+            "PermissionRequest",
+            json!({"tool_name": "Bash"}),
+            &codex(1020),
+        );
+        assert_eq!(again.state.asked_ms, Some(1_020_000));
+        // The request answered, the moment goes with it.
+        let answered = apply(
+            Some(&again.state),
+            "PostToolUse",
+            json!({"tool_name": "Bash"}),
+            &at(1030, 1_030_000),
+        );
+        assert_eq!(
+            (answered.state.asks.is_empty(), answered.state.asked_ms),
+            (true, None)
+        );
     }
 
     #[test]

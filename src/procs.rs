@@ -210,6 +210,10 @@ pub struct Procs {
     boot: i64,
     /// Ticks per second.
     ticks: u64,
+    /// The time since boot when the snapshot was taken (`/proc/uptime`) and the unix time
+    /// at that moment, both in milliseconds: together they turn the start of a process
+    /// into unix time to the tick. `None` without `/proc/uptime`.
+    clock: Option<(i64, i64)>,
 }
 
 impl Procs {
@@ -241,12 +245,18 @@ impl Procs {
                     .find_map(|line| line.strip_prefix("btime ")?.trim().parse().ok())
             })
             .unwrap_or(0);
+        let clock = fs::read_to_string(root.join("uptime"))
+            .ok()
+            .and_then(|uptime| uptime.split_whitespace().next()?.parse::<f64>().ok())
+            .filter(|secs| secs.is_finite())
+            .map(|secs| ((secs * 1000.0).round() as i64, unix_ms()));
         Procs {
             root: root.to_path_buf(),
             list,
             by_pid,
             boot,
             ticks: ticks.max(1),
+            clock,
         }
     }
 
@@ -287,10 +297,18 @@ impl Procs {
 
     /// The latest command of a Claude Code session: a shell the agent itself started.
     fn claude_command(&self, sid: &str) -> Option<Activity> {
+        self.claude_shells(sid)
+            .max_by_key(|proc| proc.start)
+            .map(|proc| self.command(proc))
+    }
+
+    /// The shells that Claude Code session `sid` started itself: their environment names
+    /// the session, and the agent as their parent (`CLAUDE_PID`).
+    fn claude_shells<'a>(&'a self, sid: &'a str) -> impl Iterator<Item = &'a Proc> + 'a {
         self.list
             .iter()
             .filter(|proc| SHELLS.contains(&proc.comm.as_str()))
-            .filter(|proc| {
+            .filter(move |proc| {
                 let env = self.environ(proc.pid);
                 env.get("CLAUDE_CODE_SESSION_ID").map(String::as_str) == Some(sid)
                     && env
@@ -298,8 +316,18 @@ impl Procs {
                         .and_then(|pid| pid.parse::<u32>().ok())
                         == Some(proc.ppid)
             })
-            .max_by_key(|proc| proc.start)
-            .map(|proc| self.command(proc))
+    }
+
+    /// Whether a Bash command of Claude Code session `sid` started after `since`, unix
+    /// milliseconds, and still runs: a shell of the session ([`Self::claude_shells`]) that
+    /// loads the snapshot of the settings first ([`is_claude_command`]). Claude Code runs
+    /// its hooks in shells with the same environment, but without the snapshot. `false`
+    /// without `/proc` or `/proc/uptime`.
+    pub fn claude_command_after(&self, sid: &str, since: i64) -> bool {
+        self.claude_shells(sid)
+            .filter(|proc| is_claude_command(&self.cmdline(proc.pid)))
+            .filter_map(|proc| self.unix_start_ms(proc))
+            .any(|started| started > since)
     }
 
     /// The latest command of a Codex session: the first process under the sandbox wrappers
@@ -381,6 +409,15 @@ impl Procs {
         self.boot + i64::try_from(proc.start / self.ticks).unwrap_or(0)
     }
 
+    /// The start time of a process in unix milliseconds, to the tick: its start since
+    /// boot, against the time since boot and the unix time taken with the snapshot. The
+    /// boot time of `/proc/stat` is in whole seconds, too coarse for this.
+    fn unix_start_ms(&self, proc: &Proc) -> Option<i64> {
+        let (uptime, unix) = self.clock?;
+        let start = i64::try_from(proc.start.saturating_mul(1000) / self.ticks).ok()?;
+        Some(unix - (uptime - start))
+    }
+
     fn get(&self, pid: u32) -> Option<&Proc> {
         self.by_pid
             .get(&pid)
@@ -434,18 +471,40 @@ fn read_stat(root: &Path, pid: u32) -> Option<Proc> {
     })
 }
 
-/// The command as one line. For a shell (`zsh -c 'script'`), the script itself; for the
-/// Claude Code shell, which first loads a settings snapshot, what comes after `eval`.
-fn command_text(args: &[String]) -> String {
-    let script = args
-        .first()
+/// The script a shell runs (`zsh -c 'script'`); `None` for another program.
+fn shell_script(args: &[String]) -> Option<&String> {
+    args.first()
         .filter(|program| SHELLS.contains(&base_name(program).as_str()))
         .and_then(|_| {
             let flag = args.iter().position(|arg| {
                 arg.starts_with('-') && !arg.starts_with("--") && arg.ends_with('c')
             })?;
             args.get(flag + 1)
-        });
+        })
+}
+
+/// Whether `args` is the shell in which Claude Code runs a Bash command: it loads the
+/// snapshot of the settings (`…/shell-snapshots/snapshot-…`), then runs the command with
+/// `eval`.
+fn is_claude_command(args: &[String]) -> bool {
+    shell_script(args).is_some_and(|script| {
+        script.contains("/shell-snapshots/snapshot-") && script.contains(" eval ")
+    })
+}
+
+/// The current unix time in milliseconds, by the clock of the system: process start
+/// times are real, whatever time the tests set (`DISP_NOW`).
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// The command as one line. For a shell (`zsh -c 'script'`), the script itself; for the
+/// Claude Code shell, which first loads a settings snapshot, what comes after `eval`.
+fn command_text(args: &[String]) -> String {
+    let script = shell_script(args);
     let text = match script {
         Some(script) => script
             .find(" eval ")
@@ -545,6 +604,86 @@ mod tests {
                 since: 1_000_003,
             }
         );
+    }
+
+    #[test]
+    fn a_claude_command_started_after_a_moment_is_found_by_its_start() {
+        let proc = FakeProc::new("claude-after");
+        // 1000 s since boot; ticks are hundredths of a second.
+        assert!(fs::write(proc.root.join("uptime"), "1000.00 3000.00\n").is_ok());
+        let env = ["CLAUDE_CODE_SESSION_ID=s1", "CLAUDE_PID=100"];
+        proc.add_at(100, 1, &["claude"], "/w", &[], 50);
+        // Shells started after the moment that run no command: a hook, with the same
+        // environment and an `eval` of its own but no snapshot, and one that writes the
+        // snapshot.
+        proc.add_at(
+            110,
+            100,
+            &[
+                "/bin/sh",
+                "-c",
+                "cd /w && eval \"$(disp hook-path)\" claude",
+            ],
+            "/w",
+            &env,
+            99_960,
+        );
+        proc.add_at(
+            111,
+            100,
+            &[
+                "/usr/bin/zsh",
+                "-lc",
+                "typeset -f > /home/u/.claude/shell-snapshots/snapshot-zsh-2.sh",
+            ],
+            "/w",
+            &env,
+            99_970,
+        );
+        // The command, started 2.5 s before the snapshot.
+        proc.add_at(
+            120,
+            100,
+            &["/usr/bin/zsh", "-c", CLAUDE_SHELL],
+            "/w",
+            &env,
+            99_750,
+        );
+        // A shell inside the command inherits its environment, but `claude` did not
+        // start it.
+        proc.add_at(
+            121,
+            120,
+            &["/usr/bin/zsh", "-c", CLAUDE_SHELL],
+            "/w",
+            &env,
+            99_980,
+        );
+        // The same command line in another session, started later.
+        proc.add_at(
+            130,
+            100,
+            &["/usr/bin/zsh", "-c", CLAUDE_SHELL],
+            "/w",
+            &["CLAUDE_CODE_SESSION_ID=s2", "CLAUDE_PID=100"],
+            99_950,
+        );
+        let procs = Procs::scan_in(&proc.root, 100);
+        let Some((uptime, unix)) = procs.clock else {
+            panic!("no clock in the snapshot");
+        };
+        assert_eq!(uptime, 1_000_000);
+        let started = unix - 2_500;
+        assert!(procs.claude_command_after("s1", started - 1));
+        assert!(!procs.claude_command_after("s1", started));
+        // Only shells that run no command, a shell inside the command and the shell of
+        // another session are later.
+        assert!(!procs.claude_command_after("s1", unix - 1_000));
+        assert!(procs.claude_command_after("s2", unix - 1_000));
+        // Without /proc/uptime the start is not known to the millisecond.
+        assert!(fs::remove_file(proc.root.join("uptime")).is_ok());
+        let coarse = Procs::scan_in(&proc.root, 100);
+        assert!(!coarse.claude_command_after("s1", 0));
     }
 
     #[test]

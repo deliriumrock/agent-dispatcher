@@ -61,23 +61,27 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
         .filter(|(_, session)| tracked(session))
         .cloned()
         .collect();
-    // The panes of agy sessions are read before anything else, all at once.
+    // zellij is read before anything else, all at once: the panes of agy sessions, and
+    // what the programs reported in the panes of sessions that wait for an answer
+    // (`answerable`), one listing for each zellij session.
     let looked: HashSet<String> = open
         .iter()
         .filter(|(_, session)| watched(session, &all))
         .map(|(_, session)| session.place.clone())
         .collect();
-    let deadline = Instant::now() + READ_BUDGET;
-    let screens = read_panes(looked, deadline);
-    // So are the reports of the programs in the panes of sessions that wait for an answer
-    // (`answerable`), one listing for each zellij session, by the same deadline.
     let asking: HashSet<String> = open
         .iter()
         .filter(|(_, session)| answerable(session, &all))
         .filter_map(|(_, session)| panes::target(&session.place))
         .map(|(zellij, _)| zellij.to_string())
         .collect();
-    let reports = read_reports(asking, deadline);
+    let (screens, reports) = read_zellij(looked, asking);
+    // The commands of Claude Code sessions that wait for an answer are looked for in
+    // `/proc`, once for the sweep.
+    let commands = open
+        .iter()
+        .any(|(_, session)| answerable_by_command(session))
+        .then(procs::Procs::scan);
     let parents: HashMap<String, i64> = open
         .iter()
         .filter(|(_, session)| session.agent == "codex")
@@ -91,11 +95,15 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
     for (file, session) in open {
         let report =
             panes::target(&session.place).and_then(|(zellij, pane)| reports.get(zellij)?.get(pane));
-        if let Some(report) = report
-            && answerable(&session, &all)
-            && answered_by(&session, report)
+        if report.is_some_and(|report| answerable(&session, &all) && answered_by(&session, report))
         {
-            take_answer(store, &file, &session, now);
+            take_answer(store, &file, &session, now, &|old: &Session| {
+                answerable(old, &store.all())
+            });
+        } else if commands.as_ref().is_some_and(|procs| {
+            answerable_by_command(&session) && answered_by_command(&session, procs)
+        }) {
+            take_answer(store, &file, &session, now, &answerable_by_command);
         }
         if session.agent == "codex" {
             let over: Vec<(String, String)> = session
@@ -503,18 +511,26 @@ const LOOK_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// and panels run the sweep wait for it.
 const READ_BUDGET: Duration = Duration::from_secs(2);
 
-/// Reads the panes at `places` at once, each by the same `deadline`, `READ_BUDGET` away
-/// from the start of the sweep: a zellij that hangs costs the sweep that time once, and
-/// the panes of another zellij are read all the same.
-fn read_panes(
-    places: HashSet<String>,
-    deadline: Instant,
-) -> HashMap<String, Result<String, Unanswered>> {
-    if places.is_empty() {
-        return HashMap::new();
+/// What a sweep read from zellij ([`read_zellij`]): the screens of panes by place, and
+/// what the programs last reported of themselves by zellij session and pane number.
+type ZellijReads = (
+    HashMap<String, Result<String, Unanswered>>,
+    HashMap<String, HashMap<String, panes::Report>>,
+);
+
+/// Reads the screens of the panes at `places`, and what the programs in the panes of the
+/// zellij sessions `zellijs` last reported of themselves (`panes::reports_until`), all at
+/// once, each by the same deadline `READ_BUDGET` away: a zellij that hangs costs the
+/// sweep that time once, and whatever another zellij shows is read all the same. A
+/// zellij whose reports were not read in time, or failed, is left out: its sessions
+/// keep waiting until the next sweep.
+fn read_zellij(places: HashSet<String>, zellijs: HashSet<String>) -> ZellijReads {
+    if places.is_empty() && zellijs.is_empty() {
+        return (HashMap::new(), HashMap::new());
     }
+    let deadline = Instant::now() + READ_BUDGET;
     thread::scope(|scope| {
-        let reads: Vec<_> = places
+        let screens: Vec<_> = places
             .into_iter()
             .map(|place| {
                 scope.spawn(move || {
@@ -523,25 +539,7 @@ fn read_panes(
                 })
             })
             .collect();
-        reads
-            .into_iter()
-            .filter_map(|read| read.join().ok())
-            .collect()
-    })
-}
-
-/// Reads what the programs in the panes of the zellij sessions `zellijs` last reported of
-/// themselves (`panes::reports_until`), all at once, by `deadline`. A zellij that did not
-/// answer in time, or failed, is left out: its sessions keep waiting until the next sweep.
-fn read_reports(
-    zellijs: HashSet<String>,
-    deadline: Instant,
-) -> HashMap<String, HashMap<String, panes::Report>> {
-    if zellijs.is_empty() {
-        return HashMap::new();
-    }
-    thread::scope(|scope| {
-        let reads: Vec<_> = zellijs
+        let reports: Vec<_> = zellijs
             .into_iter()
             .map(|zellij| {
                 scope.spawn(move || {
@@ -550,11 +548,16 @@ fn read_reports(
                 })
             })
             .collect();
-        reads
+        let screens = screens
+            .into_iter()
+            .filter_map(|read| read.join().ok())
+            .collect();
+        let reports = reports
             .into_iter()
             .filter_map(|read| read.join().ok())
             .filter_map(|(zellij, reports)| Some((zellij, reports.ok()?)))
-            .collect()
+            .collect();
+        (screens, reports)
     })
 }
 
@@ -571,42 +574,82 @@ fn reporting_app(agent: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether the sweep reads the report of the program in the pane of `session` for the
-/// answer to its request: a session of an agent whose reports tell it
-/// ([`reporting_app`]), waiting for an answer to its own request alone, in a zellij pane
-/// that shows it ([`in_front`]). A request of a child agent closes by the child's own
+/// Whether `session` waits for an answer to its own request alone, the one the sweep
+/// looks for signs of an answer to. A request of a child agent closes by the child's own
 /// turn (`close_asks`), and so does a session that waits for one after its own turn has
 /// ended (`Session::turn_over`).
-fn answerable(session: &Session, all: &[(PathBuf, Session)]) -> bool {
-    reporting_app(&session.agent).is_some()
-        && session.status == Status::Waiting
+fn waits_for_own(session: &Session) -> bool {
+    session.status == Status::Waiting
         && session.asks.len() == 1
         && session.asks.contains_key("")
         && !session.turn_over
+}
+
+/// Whether the sweep reads the report of the program in the pane of `session` for the
+/// answer to its request: a session of an agent whose reports tell it
+/// ([`reporting_app`]), waiting for an answer to its own request alone ([`waits_for_own`]),
+/// in a zellij pane that shows it ([`in_front`]).
+fn answerable(session: &Session, all: &[(PathBuf, Session)]) -> bool {
+    reporting_app(&session.agent).is_some()
+        && waits_for_own(session)
         && panes::target(&session.place).is_some()
         && in_front(session, all)
 }
 
+/// Whether the sweep looks at the commands of `session` for the answer to its request: a
+/// Claude Code session waiting for an answer to its own request alone ([`waits_for_own`]),
+/// wherever it runs, with the moment of the request known and no subagent at work. A
+/// subagent runs its commands in shells of the same session, and those are not told from
+/// the command you approved.
+fn answerable_by_command(session: &Session) -> bool {
+    session.agent == "claude"
+        && waits_for_own(session)
+        && session.asked_ms.is_some()
+        && session.subagents == 0
+        && !session.agents.iter().any(|agent| agent.running)
+}
+
+/// Whether the waiting Claude Code session `seen` has had its request answered, told by
+/// its processes: a Bash command of the session started after the moment of the request
+/// (`procs::Procs::claude_command_after`). Claude Code starts the command you approved
+/// right after you approve it, and no hook comes until it ends. Outside zellij this is the
+/// only sign of the answer, in VS Code too.
+fn answered_by_command(seen: &Session, procs: &procs::Procs) -> bool {
+    seen.asked_ms
+        .is_some_and(|asked| procs.claude_command_after(&seen.session_id, asked))
+}
+
 /// Whether `report`, the last report of the program in the pane of the waiting session
-/// `seen`, shows the request answered: the agent itself reports that it works, in a
-/// second later than the last change of the record. Neither Codex nor Claude Code runs a
-/// hook when a person answers its request: the next one, PostToolUse, comes when the
-/// approved command ends, many minutes later for a long one. While the request is open,
-/// the report is `blocked`. A report from the second of the change or before it may be
-/// from before the request, and a hook that came after the report knows better.
+/// `seen`, shows the request answered: the agent itself reports that it works, received
+/// after the moment of the request (`Session::asked_ms`), to the millisecond. Neither
+/// Codex nor Claude Code runs a hook when a person answers its request: the next one,
+/// PostToolUse, comes when the approved command ends, many minutes later for a long one.
+/// While the request is open, the report is `blocked`. Codex writes a report only when
+/// its state or detail changes, so the `working` of an answer given right away stays the
+/// last report all through the command: it counts however soon it came, while a report
+/// from before the request does not. Hooks of child agents meanwhile change the record,
+/// not the moment of the request. A request recorded before that moment was kept has
+/// none and waits for the next hook.
 fn answered_by(seen: &Session, report: &panes::Report) -> bool {
     reporting_app(&seen.agent) == Some(report.app.as_str())
         && report.state == "working"
-        && report.at_ms.div_euclid(1000) > seen.updated
+        && seen.asked_ms.is_some_and(|asked| report.at_ms > asked)
 }
 
-/// Takes the request of the waiting session `seen` as answered ([`answered_by`]): the
-/// session works again (`Action::Answered`), with no notification. The change is made
-/// under the lock, and only to the record the report was read for: the same revision and
-/// time, still waiting for its own request alone, and still the only session its pane
-/// may show, by the records as they are under the lock. When the lock is busy, the next
+/// Takes the request of the waiting session `seen` as answered ([`answered_by`],
+/// [`answered_by_command`]): the session works again (`Action::Answered`), with no
+/// notification. The change is made under the lock, and only to the record the sign was
+/// read for: the same revision and time, and still one the sign is looked for in
+/// (`still`, by the records as they are under the lock: for a report, the session must
+/// still be the only one its pane may show). When the lock is busy, the next
 /// sweep looks again.
-fn take_answer(store: &Store, file: &Path, seen: &Session, now: i64) {
+fn take_answer(
+    store: &Store,
+    file: &Path,
+    seen: &Session,
+    now: i64,
+    still: &dyn Fn(&Session) -> bool,
+) {
     let Some(lock) = store.try_lock_for(LOOK_LOCK_WAIT) else {
         return;
     };
@@ -617,7 +660,7 @@ fn take_answer(store: &Store, file: &Path, seen: &Session, now: i64) {
         || old.rev != seen.rev
         || old.updated != seen.updated
         || old.place != seen.place
-        || !answerable(&old, &store.all())
+        || !still(&old)
     {
         return;
     }
@@ -1753,7 +1796,7 @@ mod tests {
     }
 
     /// A Codex session in pane 3 of zellij session `dev` that waits for an answer to its
-    /// own request, made at 1000.
+    /// own request, made at 1000.400.
     fn codex_waiting(id: &str) -> Session {
         let mut session = Session {
             agent: "codex".to_string(),
@@ -1765,6 +1808,7 @@ mod tests {
             turn_started: Some(900),
             updated: 1000,
             rev: 7,
+            asked_ms: Some(1_000_400),
             ..Session::default()
         };
         session
@@ -1787,12 +1831,26 @@ mod tests {
         let seen = codex_waiting("p39-ans");
         let all = vec![(PathBuf::from("a.json"), seen.clone())];
         assert!(answerable(&seen, &all));
-        // Codex works again, reported in a second after the request.
-        assert!(answered_by(&seen, &report("working", "codex", 1_001_000)));
-        // In the second of the request the report may be from before it; while the
-        // request is open Codex reports it blocked; the end of a turn is for the hooks and
-        // the rollout to tell.
-        assert!(!answered_by(&seen, &report("working", "codex", 1_000_999)));
+        // Codex works again, reported after the request, in the same second too.
+        assert!(answered_by(&seen, &report("working", "codex", 1_000_401)));
+        assert!(answered_by(&seen, &report("working", "codex", 1_300_000)));
+        // A report from before the request, or from its very moment, is not an answer.
+        assert!(!answered_by(&seen, &report("working", "codex", 1_000_400)));
+        assert!(!answered_by(&seen, &report("working", "codex", 1_000_100)));
+        // Hooks of a child agent changed the record since: the request is the same.
+        let mut later = seen.clone();
+        later.updated = 1012;
+        later.rev = 9;
+        assert!(answered_by(&later, &report("working", "codex", 1_000_900)));
+        // A request recorded without its moment waits for the next hook.
+        let mut unknown = seen.clone();
+        unknown.asked_ms = None;
+        assert!(!answered_by(
+            &unknown,
+            &report("working", "codex", 1_300_000)
+        ));
+        // While the request is open Codex reports it blocked; the end of a turn is for the
+        // hooks and the rollout to tell.
         assert!(!answered_by(&seen, &report("blocked", "codex", 1_002_000)));
         assert!(!answered_by(&seen, &report("done", "codex", 1_002_000)));
         // Another program in the pane says nothing of this session.
@@ -1847,6 +1905,68 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_command_started_after_the_request_answers_it() {
+        let mut seen = codex_waiting("p39-cmd");
+        seen.agent = "claude".to_string();
+        seen.place = "vscode".to_string();
+        assert!(answerable_by_command(&seen));
+        let not = |change: &dyn Fn(&mut Session)| {
+            let mut other = seen.clone();
+            change(&mut other);
+            !answerable_by_command(&other)
+        };
+        // Codex commands are not tied to the record; a request without its moment, of a
+        // child agent too, or while a subagent works, is left to the hooks.
+        assert!(not(&|s| s.agent = "codex".to_string()));
+        assert!(not(&|s| s.asked_ms = None));
+        assert!(not(&|s| s.status = Status::Working));
+        assert!(not(&|s| s.turn_over = true));
+        assert!(not(&|s| {
+            s.asks.insert("child-1".to_string(), "x".to_string());
+        }));
+        assert!(not(&|s| s.subagents = 1));
+        assert!(not(&|s| {
+            s.agents.push(SubAgent {
+                id: "a1".to_string(),
+                running: true,
+                ..SubAgent::default()
+            });
+        }));
+        let mut finished = seen.clone();
+        finished.agents.push(SubAgent {
+            id: "a1".to_string(),
+            ..SubAgent::default()
+        });
+        assert!(answerable_by_command(&finished));
+
+        let proc = crate::fakeproc::FakeProc::new("claude-answer");
+        assert!(fs::write(proc.root.join("uptime"), "1000.00 3000.00\n").is_ok());
+        let env = ["CLAUDE_CODE_SESSION_ID=p39-cmd", "CLAUDE_PID=100"];
+        proc.add_at(100, 1, &["claude"], "/w", &[], 50);
+        let command = "source /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null \
+            || true && eval 'make check' < /dev/null";
+        // Started as the snapshot was taken.
+        proc.add_at(
+            120,
+            100,
+            &["/usr/bin/zsh", "-c", command],
+            "/w",
+            &env,
+            100_000,
+        );
+        let procs = procs::Procs::scan_in(&proc.root, 100);
+        let mut early = seen.clone();
+        early.asked_ms = Some(0);
+        assert!(answered_by_command(&early, &procs));
+        let mut late = seen.clone();
+        late.asked_ms = Some(i64::MAX / 2);
+        assert!(!answered_by_command(&late, &procs));
+        let mut unknown = seen.clone();
+        unknown.asked_ms = None;
+        assert!(!answered_by_command(&unknown, &procs));
+    }
+
+    #[test]
     fn an_answer_is_taken_only_for_the_record_that_was_read() {
         let scratch = Scratch::new("codexanswer");
         let (store, _) = scratch.store();
@@ -1857,7 +1977,9 @@ mod tests {
         let mut newer = seen.clone();
         newer.rev = 8;
         assert!(store::write_session(&file, &newer).is_ok());
-        take_answer(&store, &file, &seen, 1005);
+        take_answer(&store, &file, &seen, 1005, &|old| {
+            answerable(old, &store.all())
+        });
         let kept = store::read_session(&file).unwrap_or_default();
         assert_eq!((kept.status, kept.asks.len()), (Status::Waiting, 1));
         // Another conversation came to the pane meanwhile: the report may be its own.
@@ -1867,7 +1989,9 @@ mod tests {
         came.status = Status::Working;
         came.asks.clear();
         assert!(store::write_session(&other, &came).is_ok());
-        take_answer(&store, &file, &seen, 1005);
+        take_answer(&store, &file, &seen, 1005, &|old| {
+            answerable(old, &store.all())
+        });
         assert_eq!(
             store::read_session(&file).unwrap_or_default().status,
             Status::Waiting
@@ -1876,7 +2000,9 @@ mod tests {
         // The record read: it works again, the request is closed, and the change is in
         // the journal.
         assert!(store::write_session(&file, &seen).is_ok());
-        take_answer(&store, &file, &seen, 1005);
+        take_answer(&store, &file, &seen, 1005, &|old| {
+            answerable(old, &store.all())
+        });
         let answered = store::read_session(&file).unwrap_or_default();
         assert_eq!(
             (
@@ -1884,10 +2010,11 @@ mod tests {
                 answered.detail.as_str(),
                 answered.asks.len(),
                 answered.ask_turns.len(),
+                answered.asked_ms,
                 answered.updated,
                 answered.turn_id.as_str()
             ),
-            (Status::Working, "", 0, 0, 1005, "t1")
+            (Status::Working, "", 0, 0, None, 1005, "t1")
         );
         let journal = fs::read_to_string(store.paths.events()).unwrap_or_default();
         assert!(
@@ -1897,7 +2024,9 @@ mod tests {
         // Without the lock nothing is written.
         assert!(store::write_session(&file, &seen).is_ok());
         let held = store.lock();
-        take_answer(&store, &file, &seen, 1006);
+        take_answer(&store, &file, &seen, 1006, &|old| {
+            answerable(old, &store.all())
+        });
         drop(held);
         assert_eq!(
             store::read_session(&file).unwrap_or_default().status,

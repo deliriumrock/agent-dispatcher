@@ -320,6 +320,12 @@ pub struct Session {
     /// aborted (`crate::agents`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub ask_turns: IndexMap<String, String>,
+    /// When the session itself asked for permission (the PermissionRequest of its own
+    /// thread), in milliseconds since the epoch; kept while that request (`asks[""]`) is
+    /// open. The sweep takes the request as answered once the agent reports, after this
+    /// moment, that it works again (`crate::agents`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_ms: Option<i64>,
     /// The turn the session's own agent is in, as its hooks name it (`turn_id`, Codex).
     /// Codex runs no hook when a turn ends with an error, such as a spent usage limit:
     /// the sweep ends this turn once the rollout shows it ended (`crate::agents`).

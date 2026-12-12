@@ -84,11 +84,12 @@ session as failed; for a spent limit it shows when the limit is restored.
 
 Neither Codex nor Claude Code runs a hook when you answer its permission request:
 the next one comes when the approved command ends, many minutes later for a long
-one. Both also report their state to the terminal (OSC 7501), and zellij 0.46 and
-newer keeps that report for each pane. For a session in a zellij pane that waits for
-your answer, the dispatcher reads it, and once the agent reports that it works again,
-the session is “working”. With an older zellij, or outside zellij, it stays “waiting”
-until the next hook.
+one. So the dispatcher looks for other signs that you answered. Both agents report
+their state to the terminal (OSC 7501), and zellij 0.46 and newer keeps that report
+for each pane: once the agent in the pane of a waiting session reports that it works
+again, the session is “working”. On Linux, a Claude Code session is “working” once the
+approved command has started, wherever it runs, VS Code included. Otherwise the
+session stays “waiting” until the next hook.
 
 Agents inside desktop apps are seen through the same hooks: Codex in the ChatGPT
 desktop app reads `~/.codex` and its hooks, as Codex CLI does. The WHERE column
