@@ -631,10 +631,14 @@ const IDLE_SETTLE_MS: i64 = 2_000;
 
 /// Whether the sweep reads the report of the program in the pane of `session` for a turn
 /// you stopped: a session of an agent whose reports tell it ([`stopping_app`]), at work
-/// (working, or waiting for you), in a zellij pane that shows it ([`in_front`]).
+/// in a turn of its own (working, or waiting for you), in a zellij pane that shows it
+/// ([`in_front`]). A session that waits only for a child agent after its own turn ended
+/// (`Session::turn_over`) has no turn to stop: the report tells nothing of the child's
+/// request.
 fn stoppable(session: &Session, all: &[(PathBuf, Session)]) -> bool {
     stopping_app(&session.agent).is_some()
         && matches!(session.status, Status::Working | Status::Waiting)
+        && !session.turn_over
         && !session.ended
         && panes::target(&session.place).is_some()
         && in_front(session, all)
@@ -2187,6 +2191,13 @@ mod tests {
             assert!(!watched(&|s| s.status = status));
         }
         assert!(!watched(&|s| s.ended = true));
+        // Its own turn is over, and it waits only for a child agent.
+        assert!(!watched(&|s| {
+            s.status = Status::Waiting;
+            s.turn_over = true;
+            s.asks
+                .insert("child-1".to_string(), "permission for x: Read".to_string());
+        }));
         assert!(!watched(&|s| s.place = "vscode".to_string()));
         assert!(!watched(&|s| s.agent = "codex".to_string()));
 

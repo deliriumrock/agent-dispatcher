@@ -782,6 +782,22 @@ settle
 check "Claude прерван Escape, сообщает idle: ход прерван" "done/ход прерван" \
   "$(field "claude-$CQL" '"\(.status)/\(.detail)"')"
 check "и без уведомления" "$before" "$(wc -l <"$NOTES")"
+# A late hook of the stopped tool itself sets the session back to work; the agent is
+# idle, as its report says, and the sweep ends the turn again.
+DISP_NOW=22755 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Bash\"}" "${QL[@]}"
+check "поздний хук прерванного инструмента: снова работает" "working" "$(field "claude-$CQL" .status)"
+swept 22757
+settle
+check "и тот же idle снова заканчивает ход" "done/ход прерван" \
+  "$(field "claude-$CQL" '"\(.status)/\(.detail)"')"
+# A child agent asks after the turn was stopped: the session waits for it, and the
+# report that stopped the turn, still the last one, does not end it again.
+DISP_NOW=22760 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Read\",\"agent_id\":\"sub-q\",\"agent_type\":\"general-purpose\"}" "${QL[@]}"
+check "дочерний агент спросил после прерванного хода: ждёт" "waiting/1" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
+swept 22765
+check "старый idle не стирает его запрос" "waiting/1" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
 # Another session comes to the pane while the sweep waits for the listing of zellij,
 # and the idle it reports as it starts is the last report: the turn of the old session
 # is not ended by it. The pane is judged again under the lock, by fresh records.
@@ -909,15 +925,17 @@ settle
 check "agy: молчание дольше порога — ход окончен сверкой" "done" "$(field "agy-$AG" .status)"
 # Escape in the middle of a command: agy 1.5 runs no hook and reports idle (section 16
 # has the stand-in zellij). As a turn begins it reports idle for half a second, in the
-# second of the hook, and then working.
-ag 30800 PreInvocation '"invocationNum":0'
-reported 5 Idle antigravity 30800200
-swept 30805
+# second of the hook, and then working. The turn above ended by the real clock, so this
+# one begins after it.
+AE=$(($(date +%s) + 200))
+ag "$AE" PreInvocation '"invocationNum":0'
+reported 5 Idle antigravity "${AE}200"
+swept $((AE + 5))
 check "agy: idle в начале хода — не прерывание" "working" "$(field "agy-$AG" .status)"
-reported 5 Idle antigravity 30810000
+reported 5 Idle antigravity "$((AE + 10))000"
 # A child agent's hook after the report does not hide it.
-AGC="0c1d2e3f-0000-4000-8000-00000000a6f2" ag 30811 PostToolUse '"toolCall":{"name":"view_file"}'
-swept 30813
+AGC="0c1d2e3f-0000-4000-8000-00000000a6f2" ag $((AE + 11)) PostToolUse '"toolCall":{"name":"view_file"}'
+swept $((AE + 13))
 settle
 check "agy: Escape, сообщает idle — ход прерван" "done/ход прерван" "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
 # The Antigravity app keeps its transcripts apart from the CLI: such a session has no pane.
