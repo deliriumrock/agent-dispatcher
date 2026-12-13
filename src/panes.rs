@@ -102,6 +102,54 @@ pub fn titles(zellij: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// What the program in a zellij pane last reported of itself by the Program Status
+/// Protocol (OSC 7501). zellij 0.46 keeps these reports for each pane and lists them in
+/// `list-panes` (`program_status`); an older zellij lists none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// The state, in lower case: `idle`, `working`, `blocked`, `done` or `error`.
+    pub state: String,
+    /// The program that reported, as it names itself: `codex`, `claude-code`.
+    pub app: String,
+    /// When zellij received the report, in milliseconds since the epoch.
+    pub at_ms: i64,
+}
+
+/// What the programs in the panes of zellij session `zellij` last reported of themselves
+/// ([`Report`]), by pane number, read by `deadline`. Only the report of the program
+/// itself counts, not those of its children (subagents, background commands). `Late`
+/// when zellij did not answer by then; `Failed` when it failed.
+pub fn reports_until(
+    zellij: &str,
+    deadline: Instant,
+) -> Result<HashMap<String, Report>, Unanswered> {
+    run_until(action(zellij).args(["list-panes", "-j"]), deadline).map(|listing| reports(&listing))
+}
+
+/// [`reports_until`] over `listing`, the output of `list-panes -j`.
+fn reports(listing: &str) -> HashMap<String, Report> {
+    let panes: Vec<Value> = serde_json::from_str(listing).unwrap_or_default();
+    panes
+        .iter()
+        .filter(|pane| pane.get("is_plugin").and_then(Value::as_bool) != Some(true))
+        .filter_map(|pane| {
+            let id = pane.get("id").and_then(Value::as_u64)?;
+            let own = pane
+                .get("program_status")
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|record| record.get("id").is_none_or(Value::is_null))?;
+            let text = |key: &str| own.get(key).and_then(Value::as_str).map(str::to_string);
+            let report = Report {
+                state: text("state")?.to_ascii_lowercase(),
+                app: text("app").unwrap_or_default(),
+                at_ms: own.get("updated_ms").and_then(Value::as_i64)?,
+            };
+            Some((id.to_string(), report))
+        })
+        .collect()
+}
+
 /// What the pane at `place` shows now, as plain text; `None` when the place is not a
 /// zellij pane or zellij does not answer in time.
 pub fn screen(place: &str) -> Option<String> {
@@ -285,6 +333,40 @@ fn run(command: &mut Command, wait: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_of_the_program_itself_is_read_for_each_pane() {
+        // As zellij 0.46 lists them: a plugin, a pane whose program reports with a child
+        // record, a shell that reports nothing, and a pane from an older zellij.
+        let listing = r#"[
+          {"id": 0, "is_plugin": true, "program_status": [{"id": null, "state": "Working", "app": "x", "updated_ms": 1}]},
+          {"id": 4, "is_plugin": false, "program_status": [
+            {"id": "b1l3arhv5", "state": "Working", "app": "claude-code", "title": "tests", "updated_ms": 1796947466000},
+            {"id": null, "state": "Blocked", "kind": "permission", "app": "codex", "msg": null, "updated_ms": 1796947466709}
+          ]},
+          {"id": 6, "is_plugin": false, "program_status": []},
+          {"id": 7, "is_plugin": false},
+          {"id": 8, "is_plugin": false, "program_status": [{"state": "Done", "updated_ms": 1796947264839}]}
+        ]"#;
+        let found = reports(listing);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(
+            found.get("4"),
+            Some(&Report {
+                state: "blocked".to_string(),
+                app: "codex".to_string(),
+                at_ms: 1796947466709,
+            })
+        );
+        // A record without an id is the program's own; one without an app names none.
+        assert_eq!(
+            found
+                .get("8")
+                .map(|report| (report.state.as_str(), report.app.as_str())),
+            Some(("done", ""))
+        );
+        assert!(reports("not json").is_empty());
+    }
 
     fn session(title: &str) -> Session {
         Session {
