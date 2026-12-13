@@ -652,6 +652,7 @@ fn draw_list(frame: &mut Frame, full: Rect, app: &mut App) {
     let (offset, visible) = scroll(&heights, app.selected, app.offset, room);
     app.offset = offset;
     app.page = visible;
+    app.list_drawn();
 
     let buffer = frame.buffer_mut();
     let mut y = top;
@@ -1466,6 +1467,50 @@ mod tests {
             "{}",
             lines[5]
         );
+    }
+
+    #[test]
+    fn a_row_in_alarm_off_the_screen_takes_the_selection_at_the_next_refresh() {
+        use crate::board::{Sort, SortKey};
+        use crate::model::Status;
+        let rows = |status: Status| {
+            let mut rows: Vec<_> = (0..20)
+                .map(|n| row("codex", &format!("m{n:02}"), Status::Done, 800 + n))
+                .collect();
+            rows.push(row("claude", "aaa", status, 990));
+            rows.push(row("codex", "zzz", status, 991));
+            rows
+        };
+        let chosen = |app: &App| app.selected_row().map(|row| row.session.task.clone());
+        let mut app = App::default();
+        app.sort = Sort {
+            key: SortKey::Task,
+            reversed: false,
+        };
+        app.set_rows(rows(Status::Working), 1000);
+        app.selected = 10;
+        app.set_rows(rows(Status::Waiting), 1001);
+        assert_eq!(chosen(&app).as_deref(), Some("aaa"));
+        screen(&mut app, 100, 12);
+        app.set_rows(rows(Status::Waiting), 1002);
+        assert_eq!(chosen(&app).as_deref(), Some("zzz"));
+        let lines = screen(&mut app, 100, 12);
+        assert!(lines.iter().any(|line| line.contains("zzz")));
+        app.set_rows(rows(Status::Waiting), 1003);
+        assert_eq!(chosen(&app).as_deref(), Some("zzz"));
+
+        // A screen that holds both: the first keeps the selection.
+        let mut app = App::default();
+        app.sort = Sort {
+            key: SortKey::Task,
+            reversed: false,
+        };
+        app.set_rows(rows(Status::Working), 1000);
+        app.selected = 10;
+        app.set_rows(rows(Status::Waiting), 1001);
+        screen(&mut app, 100, 30);
+        app.set_rows(rows(Status::Waiting), 1002);
+        assert_eq!(chosen(&app).as_deref(), Some("aaa"));
     }
 
     #[test]
