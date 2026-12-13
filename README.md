@@ -167,6 +167,11 @@ disp yes <id>    # answer a waiting agent “yes”
 disp log         # what happened while you were away
 ```
 
+When a session starts to wait for you, or its turn fails, `disp watch` moves the
+selection to it and scrolls the list back to the top, so the row is never hidden
+above the screen. You can still move away from it; right after a key, or while you
+type a title, the selection stays where you put it.
+
 ## Documents
 
 These documents are mostly in Russian:
