@@ -1,6 +1,8 @@
 //! Panel state and key handling. There is neither a terminal nor files here:
 //! a key turns into a [`Command`], and the panel loop runs it.
 
+use std::collections::HashSet;
+
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::board::{self, Counts, Row, Sort};
@@ -18,6 +20,10 @@ const TITLE_MAX: usize = 200;
 const SPANS: [i64; 6] = [1_800, 3_600, 10_800, 21_600, 43_200, 86_400];
 /// The timeline window at start: three hours.
 const SPAN_DEFAULT: i64 = 10_800;
+/// How many seconds after a key the selection stays where you put it, though a session
+/// has come to need you meanwhile ([`App::follow_alarms`]): a key meant for one row must
+/// not land on another that took the selection just before it.
+const KEY_PAUSE_SEC: i64 = 3;
 
 /// The timeline of one row: where it is on the screen and what is on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,6 +140,11 @@ pub struct App {
     pub lanes: Vec<LaneBox>,
     /// The key of the selected row: the selection follows the session, not the row index.
     selected_key: Option<String>,
+    /// The keys of the rows in alarm that have had the selection once
+    /// ([`App::follow_alarms`]), while they stay in alarm.
+    alarmed: HashSet<String>,
+    /// When the last key was pressed, by the time of the rows (`App::now`).
+    key_at: Option<i64>,
 }
 
 impl Default for App {
@@ -158,6 +169,8 @@ impl Default for App {
             utc_offset: 0,
             lanes: Vec::new(),
             selected_key: None,
+            alarmed: HashSet::new(),
+            key_at: None,
         }
     }
 }
@@ -176,6 +189,7 @@ impl App {
             .as_ref()
             .and_then(|key| self.rows.iter().position(|row| row.key() == *key));
         self.select(kept.unwrap_or(self.selected));
+        self.follow_alarms();
         if self
             .notice
             .as_ref()
@@ -183,6 +197,39 @@ impl App {
         {
             self.notice = None;
         }
+    }
+
+    /// Brings the selection to a session that has come to need you: it waits for you, or
+    /// its turn failed or broke off ([`in_alarm`]). Scrolled down the list, you would not
+    /// see such a row: it stands on top. The selection goes to the first such row in the
+    /// order of the list, and the list shows its top again. A row takes the selection once
+    /// each time it comes into alarm, so you can move away from it, and a row that goes
+    /// back to work and then waits again takes it anew.
+    ///
+    /// The selection does not move while you type a title or answer whether to remove a
+    /// session, which act on the selected row, or for `KEY_PAUSE_SEC` after a key; the
+    /// row takes it when that is over.
+    fn follow_alarms(&mut self) {
+        let alarms: Vec<String> = self
+            .rows
+            .iter()
+            .filter(|row| in_alarm(row))
+            .map(Row::key)
+            .collect();
+        self.alarmed.retain(|key| alarms.contains(key));
+        let busy = matches!(self.mode, Mode::Rename { .. } | Mode::Confirm)
+            || self.key_at.is_some_and(|at| self.now - at < KEY_PAUSE_SEC);
+        if busy {
+            return;
+        }
+        let Some(first) = alarms.iter().find(|key| !self.alarmed.contains(*key)) else {
+            return;
+        };
+        if let Some(index) = self.rows.iter().position(|row| row.key() == *first) {
+            self.select(index);
+            self.offset = 0;
+        }
+        self.alarmed.extend(alarms);
     }
 
     /// The selected row.
@@ -201,6 +248,7 @@ impl App {
 
     /// Handles a key: changes the state and returns an action if one is needed.
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Command> {
+        self.key_at = Some(self.now);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && matches!(key.code, KeyCode::Char('c' | 'с')) {
             return Some(Command::Quit);
@@ -372,7 +420,10 @@ impl App {
         let rows = std::mem::take(&mut self.rows);
         self.set_rows(rows, self.now);
         let sort = self.sort.label();
-        self.notify(tr!("sort: {sort}", "сортировка: {sort}", "сортування: {sort}"), false);
+        self.notify(
+            tr!("sort: {sort}", "сортировка: {sort}", "сортування: {sort}"),
+            false,
+        );
     }
 
     /// Changes the length of the timeline window by `steps` steps: below zero is closer, above
@@ -394,6 +445,12 @@ impl App {
         self.selected = index.min(self.rows.len().saturating_sub(1));
         self.selected_key = self.selected_row().map(Row::key);
     }
+}
+
+/// Whether `row` is in alarm: a session in the list whose agent waits for you, or whose
+/// turn failed or broke off. The panel fills such a row yellow or red.
+fn in_alarm(row: &Row) -> bool {
+    !row.session.accepted && matches!(row.view, View::Wait | View::Err | View::Lost)
 }
 
 #[cfg(test)]
@@ -609,6 +666,120 @@ pub mod tests {
                 input: String::new()
             }
         );
+    }
+
+    /// A list longer than a screen: twelve finished sessions and the session "turn" in
+    /// status `status`, which the list sorted by status puts on top.
+    fn long_list(status: Status) -> Vec<Row> {
+        let mut rows: Vec<Row> = (0..12)
+            .map(|n| row("codex", &format!("done{n:02}"), Status::Done, 800 + n))
+            .collect();
+        rows.push(row("claude", "turn", status, 990));
+        rows
+    }
+
+    /// The task of the selected row.
+    fn chosen(app: &App) -> Option<&str> {
+        app.selected_row().map(|row| row.session.task.as_str())
+    }
+
+    /// The panel with `long_list(status)`, scrolled down to its last row.
+    fn scrolled_down(status: Status, now: i64) -> App {
+        let mut app = App::default();
+        app.set_rows(long_list(status), now);
+        app.select(usize::MAX);
+        app.offset = 6;
+        app
+    }
+
+    #[test]
+    fn a_session_that_comes_to_need_you_takes_the_selection() {
+        let mut app = scrolled_down(Status::Working, 1000);
+        let bottom = chosen(&app).map(str::to_string);
+        app.set_rows(long_list(Status::Working), 1001);
+        assert_eq!(
+            chosen(&app).map(str::to_string),
+            bottom,
+            "work takes nothing"
+        );
+        app.set_rows(long_list(Status::Waiting), 1002);
+        assert_eq!(chosen(&app), Some("turn"));
+        assert_eq!(app.offset, 0, "the list shows its top again");
+
+        // You may move away from it: it stays where you put it.
+        press(&mut app, KeyCode::End);
+        app.set_rows(long_list(Status::Waiting), 1010);
+        assert_eq!(chosen(&app).map(str::to_string), bottom);
+
+        // Back at work and waiting again: the new request takes the selection anew.
+        app.set_rows(long_list(Status::Working), 1011);
+        app.set_rows(long_list(Status::Waiting), 1012);
+        assert_eq!(chosen(&app), Some("turn"));
+
+        // So does a turn that failed or broke off.
+        for status in [Status::Error, Status::Done] {
+            let mut app = scrolled_down(Status::Working, 1000);
+            let mut rows = long_list(status);
+            if status == Status::Done {
+                // A session closed in the middle of a turn: lost.
+                let turn = rows.last_mut().expect("the list has rows");
+                turn.view = View::Lost;
+            }
+            app.set_rows(rows, 1001);
+            assert_eq!(chosen(&app), Some("turn"), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_removed_from_the_list_takes_no_selection() {
+        let mut app = scrolled_down(Status::Working, 1000);
+        let bottom = chosen(&app).map(str::to_string);
+        let mut rows = long_list(Status::Waiting);
+        rows.last_mut().expect("the list has rows").session.accepted = true;
+        app.set_rows(rows, 1001);
+        assert_eq!(chosen(&app).map(str::to_string), bottom);
+    }
+
+    #[test]
+    fn the_selection_waits_while_you_act() {
+        // Right after a key the selection stays, and moves once the pause is over.
+        let mut app = scrolled_down(Status::Working, 1000);
+        press(&mut app, KeyCode::Up);
+        let mine = chosen(&app).map(str::to_string);
+        app.set_rows(long_list(Status::Waiting), 1002);
+        assert_eq!(chosen(&app).map(str::to_string), mine);
+        app.set_rows(long_list(Status::Waiting), 1000 + KEY_PAUSE_SEC);
+        assert_eq!(chosen(&app), Some("turn"));
+
+        // While a title is typed, and after the pause too, the row it is for keeps the
+        // selection; the waiting one takes it after Esc and a pause.
+        let mut app = scrolled_down(Status::Working, 1000);
+        let bottom = chosen(&app).map(str::to_string);
+        press(&mut app, KeyCode::Char('n'));
+        app.set_rows(long_list(Status::Waiting), 1010);
+        assert!(matches!(app.mode, Mode::Rename { .. }));
+        assert_eq!(chosen(&app).map(str::to_string), bottom);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Board);
+        app.set_rows(long_list(Status::Waiting), 1020);
+        assert_eq!(chosen(&app), Some("turn"));
+
+        // The question whether to remove a working session holds it as well.
+        let mut app = App::default();
+        let mut rows = long_list(Status::Working);
+        rows.push(row("codex", "busy", Status::Working, 995));
+        app.set_rows(rows.clone(), 1000);
+        let busy = app.rows.iter().position(|row| row.session.task == "busy");
+        app.select(busy.expect("the working session is listed"));
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.mode, Mode::Confirm);
+        let turn = rows
+            .iter_mut()
+            .find(|row| row.session.task == "turn")
+            .expect("the session is listed");
+        *turn = row("claude", "turn", Status::Waiting, 999);
+        app.set_rows(rows, 1010);
+        assert_eq!(chosen(&app), Some("busy"));
     }
 
     #[test]
