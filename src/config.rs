@@ -38,12 +38,20 @@ pub fn env_nonempty(key: &str) -> Option<String> {
 
 /// The current time in unix seconds. `DISP_NOW` replaces it in tests.
 pub fn now() -> i64 {
+    now_ms().div_euclid(1000)
+}
+
+/// The current time in unix milliseconds. `DISP_NOW` replaces it in tests, in seconds,
+/// with a fraction where the milliseconds matter (`1010.4`).
+pub fn now_ms() -> i64 {
     env_nonempty("DISP_NOW")
-        .and_then(|value| value.parse().ok())
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite())
+        .map(|secs| (secs * 1000.0).round() as i64)
         .unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs() as i64)
+                .map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
                 .unwrap_or(0)
         })
 }

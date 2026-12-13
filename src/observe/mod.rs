@@ -1480,6 +1480,7 @@ fn update(store: &Store, settings: &Settings, seen: &Seen, now: i64) -> Result<b
         fresh,
         place: place(&seen.container),
         now,
+        now_ms: None,
         notify_min_sec: settings.int("DISP_NOTIFY_MIN_SEC", 120),
         auto_ok_on_exit: false,
         agent_title: details.title.clone(),

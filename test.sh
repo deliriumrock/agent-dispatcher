@@ -447,6 +447,75 @@ has "молчит, процесса агента нет = ПРЕРВАНА" "x �
 has "пометка о закрытом агенте" "агент закрыт" "$row"
 "$DISP" ok 0057c4 >/dev/null
 check "строку закрытого агента убирают без -f" "true" "$(field "claude-$SP" .accepted)"
+# Claude Code runs an approved Bash command in a shell it starts itself, loading the
+# snapshot of its settings first, and no hook comes until the command ends. Outside
+# zellij, in VS Code say, that shell is the only sign that the request was answered. The
+# start of a process is real time, so these hooks and sweeps run at the real time too.
+cat >"$T/fake-claude" <<'FAKE'
+#!/bin/bash
+# fake-claude <dir> <session>: plays Claude Code. It runs the command in each file
+# <dir>/run-* the way Claude Code runs a Bash command, in a shell of its own, and ends
+# with its commands once <dir>/stop appears.
+export CLAUDE_CODE_SESSION_ID="$2" CLAUDE_PID=$$
+q="'\"'\"'"
+while [ ! -e "$1/stop" ]; do
+  for f in "$1"/run-*; do
+    [ -e "$f" ] || continue
+    c="$(cat "$f")"
+    rm "$f"
+    bash -c "source /nonexistent/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && eval '${c//\'/$q}' < /dev/null" &
+  done
+  sleep 0.05
+done
+for shell in $(jobs -p); do pkill -P "$shell"; done
+wait
+FAKE
+chmod +x "$T/fake-claude"
+ran() { # ran <dir> <mark> <command>: fake-claude in <dir> runs <command>, and <mark> shows it runs
+  printf '%s' "$3" >"$1/run-${2// /-}"
+  for _ in $(seq 50); do pgrep -f "snapshot-bash-1.*$2" >/dev/null && return; sleep 0.1; done
+}
+if [ -r /proc/uptime ]; then
+  SA="cccccccc-3333-4333-8333-0000000057c5"
+  mkdir -p "$T/fc-$SA"
+  "$T/fake-claude" "$T/fc-$SA" "$SA" &
+  AGENT=$!
+  sa() { # sa <event> <JSON fields>: an event of session SA in VS Code, at the real time
+    DISP_NOW= ev claude "{\"session_id\":\"$SA\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"$1\",$2}" \
+      "${V[@]}" CLAUDE_CODE_SESSION_ID="$SA" CLAUDE_PID="$AGENT"
+  }
+  sa UserPromptSubmit '"prompt":"Прогони полную проверку"'
+  # A request to edit a file starts no command: another command of the session is no answer.
+  sa PermissionRequest '"tool_name":"Edit","tool_input":{"file_path":"/w/a.rs"}'
+  ran "$T/fc-$SA" "sleep 301" "sleep 301; echo 'side'"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "Claude в VS Code просит правку файла, идёт другая команда: ждёт" "waiting/vscode/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.where)/\(.asks | length)"')"
+  sa PostToolUse '"tool_name":"Edit"'
+  CMD="sleep 302; echo \"it's done\""
+  sa PermissionRequest "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$(jq -n --arg c "$CMD" '$c')}"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "Claude в VS Code ждёт разрешения, команда не запущена: ждёт" "waiting/vscode" \
+    "$(field "claude-$SA" '"\(.status)/\(.where)"')"
+  ran "$T/fc-$SA" "sleep 303" "sleep 303; true"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "после запроса запущена другая команда, не та, что просили: ждёт" "waiting/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
+  ran "$T/fc-$SA" "sleep 302" "$CMD"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "разрешение дано, Claude запустил одобренную команду: работает, запрос закрыт" "working/0" \
+    "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
+  # Another command only mentions an `eval` of the command asked for: Claude Code quotes
+  # its whole text for its own `eval`, and the mention is part of it.
+  sa PostToolUse '"tool_name":"Bash"'
+  sa PermissionRequest '"tool_name":"Bash","tool_input":{"command":"sleep 306; true"}'
+  ran "$T/fc-$SA" "sleep 307" 'sleep 307; : eval "sleep 306; true" here'
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "другая команда лишь упоминает eval запрошенной: ждёт" "waiting/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
+  touch "$T/fc-$SA/stop"
+  wait "$AGENT" 2>/dev/null
+fi
 
 echo "== 15. Claude: сессия ушла в фон"
 # Claude Code goes on with the conversation in a new background session and appends
@@ -619,6 +688,78 @@ check "ход Codex оборвался ошибкой лимита без хук
 has "и видно, до какого времени исчерпан лимит" "лимит исчерпан до " "$(field "codex-$CE" .detail)"
 check "и пришло одно уведомление о сбое" "$((before + 1))" "$(wc -l <"$NOTES")"
 has "уведомление со знаком сбоя" "⛔" "$(tail -n 1 "$NOTES")"
+# Codex runs no hook when you answer its request: the next one, PostToolUse, comes when
+# the approved command ends, many minutes later for a long one. Codex reports its own
+# state to its terminal (OSC 7501), and zellij 0.46 lists it for the pane: blocked while
+# the request is open, working once it is answered. The sweep reads it with
+# `zellij action list-panes` and takes the request as answered.
+CQ="019a0000-0000-7000-8000-0000000c0dee"
+QZ=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=21)
+cq() { # cq <DISP_NOW> <event> <JSON fields>: an event of session CQ in pane main#21
+  DISP_NOW="$1" ev codex "{\"session_id\":\"$CQ\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"$2\",$3}" "${QZ[@]}"
+}
+ZS="$T/statuszj"
+mkdir -p "$ZS"
+cat >"$ZS/zellij" <<EOF
+#!/bin/sh
+[ "\$4 \$5" = "list-panes -j" ] && exec cat "$ZS/panes.json"
+exit 1
+EOF
+chmod +x "$ZS/zellij"
+reported() { # reported <pane> <state> <app> <ms>: the last report of the program in the pane
+  printf '[{"id":%s,"is_plugin":false,"program_status":[{"id":null,"state":"%s","app":"%s","updated_ms":%s}]}]' \
+    "$1" "$2" "$3" "$4" >"$ZS/panes.json"
+}
+swept() { DISP_NOW="$1" PATH="$ZS:$PATH" "$DISP" ls >/dev/null; }
+cq 22600 UserPromptSubmit '"prompt":"Запусти долгую проверку","turn_id":"q-1"'
+reported 21 Working codex 22610300
+# The request is compared with the report to the millisecond (`DISP_NOW` takes a fraction).
+cq 22610.5 PermissionRequest '"tool_name":"Bash","turn_id":"q-1"'
+swept 22611
+check "working из времени до запроса — не ответ: ждёт" "waiting/1" \
+  "$(field "codex-$CQ" '"\(.status)/\(.asks | length)"')"
+reported 21 Blocked codex 22610600
+swept 22612
+check "Codex ждёт разрешения, панель сообщает blocked: ждёт" "waiting" "$(field "codex-$CQ" .status)"
+# A child agent goes on meanwhile: its hook changes the record, not the request.
+cq 22630 PostToolUse '"tool_name":"exec_command","agent_id":"q-child","agent_type":"default","turn_id":"qc-1"'
+reported 21 Working claude-code 22631000
+swept 22632
+check "working от другой программы в панели: ждёт" "waiting" "$(field "codex-$CQ" .status)"
+before="$(wc -l <"$NOTES")"
+# You answered within the second of the request. Codex reports a state only when it
+# changes, so this report stays the last one all through the command, older than the
+# hook of the child agent.
+reported 21 Working codex 22610900
+swept 22640
+settle
+check "разрешение дано в ту же секунду, хук дочернего агента позже: работает, запрос закрыт" "working/0" \
+  "$(field "codex-$CQ" '"\(.status)/\(.asks | length)"')"
+check "и без нового уведомления" "$before" "$(wc -l <"$NOTES")"
+# Claude Code reports its state the same way, by the name claude-code.
+CQL="0c1d2e3f-0000-4000-8000-00000000c39a"
+QL=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=22)
+DISP_NOW=22700 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Собери архив\"}" "${QL[@]}"
+DISP_NOW=22710 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"sleep 304; true\"}}" "${QL[@]}"
+reported 22 Blocked claude-code 22710300
+# What Claude Code reports outweighs its commands: while it reports blocked, even the
+# command it asked to run, started by another call of the same message, is no answer.
+if [ -r /proc/uptime ]; then
+  mkdir -p "$T/fc-$CQL"
+  "$T/fake-claude" "$T/fc-$CQL" "$CQL" &
+  AGENT=$!
+  ran "$T/fc-$CQL" "sleep 304" "sleep 304; true"
+fi
+swept 22720
+check "Claude ждёт разрешения, панель сообщает blocked: ждёт" "waiting" "$(field "claude-$CQL" .status)"
+reported 22 Working claude-code 22730000
+swept 22731
+check "разрешение Claude дано, Claude сообщает working: работает" "working/0" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
+if [ -r /proc/uptime ]; then
+  touch "$T/fc-$CQL/stop"
+  wait "$AGENT" 2>/dev/null
+fi
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code lists the background tasks at the end of a turn: when they finish, it goes on
@@ -892,6 +1033,7 @@ case "\$*" in
     cat "$ZQ/screen" ;;
   *"dump-screen -p terminal_15") cat "$ZQ/screen15" ;;
   *"--session spare "*"dump-screen -p terminal_3") cat "$ZQ/spare" ;;
+  *"--session spare action list-panes -j") cat "$ZQ/spare-panes" ;;
   *list-sessions*) echo main ;;
 esac
 EOF
@@ -1057,12 +1199,20 @@ EOF
   for _ in $(seq 50); do [ "$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .awaiting)" = 31301 ] && break; sleep 0.1; done
   waits_for "0c1d2e3f-0000-4000-8000-00000000a703" working
   printf 'Allow this command?\n> 1. Yes\n  2. No\n' >"$ZQ/spare"
+  # What the programs report is read at the same time: a request of Codex answered in a
+  # pane of the other zellij is taken as answered all the same.
+  CSP="019a0000-0000-7000-8000-0000000c0def"
+  DISP_NOW=31400 ev codex "{\"session_id\":\"$CSP\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\"}" \
+    ZELLIJ=0 ZELLIJ_SESSION_NAME=spare ZELLIJ_PANE_ID=4
+  printf '[{"id":4,"is_plugin":false,"program_status":[{"id":null,"state":"Working","app":"codex","updated_ms":31450000}]}]' >"$ZQ/spare-panes"
   started=$(date +%s%N)
   DISP_NOW=31500 DISP_STALE_MIN=1 sweep
   took=$((($(date +%s%N) - started) / 1000000))
   check "agy: zellij не отвечает — сверка ждёт его один раз, панель другого прочитана, ход не окончен" \
     "true/waiting/working" \
     "$([ "$took" -lt 3500 ] && echo true)/$(field "agy-0c1d2e3f-0000-4000-8000-00000000a703" .status)/$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .status)"
+  check "и запрос Codex в панели другого zellij закрыт по его сообщению" "working/0" \
+    "$(field "codex-$CSP" '"\(.status)/\(.asks | length)"')"
   DISP_NOW=31500 DISP_STALE_MIN=1 "$DISP" ls >/dev/null
   check "agy: zellij нет вовсе — молчащий ход окончен" "done" "$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .status)"
   rm -f "$T/agy-hold4" "$T/agy-hold5" "$T/agy-hold6" "$T/agy-hold7"

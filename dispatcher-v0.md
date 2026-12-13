@@ -262,6 +262,9 @@ Not checked:
 - **Interrupting with Esc.** Codex sends an Interrupt event: the row becomes DONE with the note "turn interrupted" and waits to be accepted. Claude Code has no stop event: the row stays "working"; usually the idle notification fixes it, and if there was none, the process check shows "stuck" after 30 minutes.
 - **The process check of a quiet session** (since 0.8.004) tells a long command from a stuck or closed agent, but sees only Claude Code and Codex. The hook records the Claude Code process; records made before 0.8.004 lack it and stay "quiet" until the next event comes. Gemini is always "quiet". The silence threshold is changed with `DISP_STALE_MIN`.
 - **A Codex turn that ends with an error** (since 0.8.037). Codex 0.175 runs no hook when a turn ends with an error, such as a spent usage limit: no Stop, and it has no hook for errors. It only writes `task_complete` with `error` to the rollout of the session. The hooks of the session's own thread name their turn (`turn_id`, kept in `Session::turn_id`; a prompt without one clears it) and its rollout; a hook of a child agent names the child's turn and rollout, so only the session's own hooks change `Session::transcript`. Once a working or waiting session has said nothing for 5 seconds, the sweep reads the last MiB of its rollout (`Session::transcript`, `observe::codex_turn_end`) and ends that turn as the hook would have. An error makes it "failed" with the ⛔ notification: for a spent usage limit (`usage_limit_exceeded`) the detail says until when. The time is the one the message of the failure gives ("… try again at Dec 10th, 2026 9:49 AM.", or only "9:49 AM" on the day of the failure), and the detail keeps those words ("usage limit spent until Dec 10th, 2026 9:49 AM"). Codex takes that time from the answer that refused the turn and writes it as a time of the clock in its own local time, without the offset (`format_retry_timestamp` in `codex-rs/protocol/src/error.rs`). So the words name no moment here: the same words mean another moment in another time zone, and two moments in one time zone when the clocks go back. They are neither converted nor matched against the counts of tokens (`observe::failure_reset`). The counts before the failure may show another reset for the same limit. Only when the message gives no time ("try again later") does the latest count of the limit behind the failure that shows its windows give it, in local time ("usage limit spent until 10.12 11:49"). That limit is the one the message names ("usage limit for <name>"), or, when it names none, the only one still spent when the failure was written (by the `timestamp` of the record). Several limits may be spent at once, each until its own time. A later count that shows the limit restored gives no time, and a time of the counts that has passed by the sweep is left out. The words of the message stay as they are, since the moment they mean is not known. For other errors the detail is the message of Codex. A turn that completed is "done", an aborted one "turn interrupted". A session that waits for a child agent after its own turn ended with the hook (`Session::turn_over`) is not read: that end is already applied. As for other changes the sweep makes, the record must be untouched since the sweep read it and still in that turn, under the lock. The answer is kept while the rollout keeps its size; an end further back than the last MiB is not seen.
+- **An answered permission request of Codex or Claude Code** (since 0.8.039). Neither runs a hook when you answer its request: the next one, PostToolUse, comes when the approved command ends, many minutes later for a long one, and the row stayed "waiting" all that time. The sweep now looks for signs of the answer elsewhere, for a session that waits for an answer to its own request alone: not a request of a child agent, which is left to the child's own turn, nor a session that waits for a child after its own turn ended. The hook keeps the moment of the request to the millisecond (`Session::asked_ms`; `DISP_NOW` takes a fraction of a second in tests), and a sign counts only from after it. A record changed since by hooks of child agents keeps that moment, and a request recorded before 0.8.039 has none and waits for the next hook. As for other changes the sweep makes, the record must be at the same revision under the lock, so a hook that came in meanwhile wins. The request is taken as answered (`Action::Answered`), with no notification, on either sign:
+  - *The agent reports that it works again (zellij).* Both agents report their state to their terminal by the Program Status Protocol (OSC 7501): `blocked` while they show a request or a question, `working` while a turn goes on (Codex 0.177: `desired_program_status` in `codex-rs/tui/src/chatwidget/status_surfaces.rs`; Claude Code 2.1 as seen live, with the request in `msg`). zellij 0.46 keeps the last report of each pane and lists it in `zellij action list-panes --json` (`program_status`: the record without an `id` is the program's own, the others are its children). For a session in a zellij pane, the sweep reads that listing, once for each zellij session, at the same time as the panes of agy and by the same two-second deadline, so a zellij that hangs costs it that time once and another zellij is read all the same (`panes::reports_until`, `agents::read_zellij`). The program in the pane must name itself after the agent of the session (`codex`, `claude-code`), its own record must say `working`, and zellij must have received that report after the request. Codex writes a report only when its state or detail changes, so the `working` of an answer given right away stays the last report all through the command. The session must be the only open one its pane may show (`agents::in_front`): the report tells the state of the thread the agent shows, not of each thread. With an older zellij, or with an agent that does not report, this sign is not there.
+  - *The approved command of Claude Code has started (Linux).* Claude Code runs a Bash command in a shell of its own, started by the process the hook recorded (`Session::process`), with the session in its environment (`CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`); the shell first loads a snapshot of the settings and then runs the command word for word with `… && eval '…'`. The script is split into words at its top level, the way the shell reads its quoting (`procs::shell_tokens`), and the command is the one word after the only unquoted `eval` that starts a command (`procs::claude_eval`; Claude Code quotes the `'eval'` it runs before). An `eval` in the text of the command is part of that word, so a command that only mentions another one is not taken for it. A script that does not read so for sure (a quote left open, a second such `eval`, a command substitution outside single quotes) gives no command, and the request waits for its hook. Its hooks run in shells with the same environment, but without the snapshot. A request to run a Bash command (`tool_name` `Bash`) keeps that command from `tool_input.command` as its digest (`Session::asked_command`, `procs::command_digest`: 64-bit FNV-1a, so that a record holds no command text, which may contain a secret). The shell of that very command started after the request means the request was answered (`procs::Procs::claude_command_after`), so this sign holds wherever the session runs: in zellij, in VS Code, in the Claude Desktop app. Another command of the session, of another call of the same message say, has another text and is no answer, and a request for another tool than Bash, whose command would be the same, is not looked at either: it starts no shell and waits for its PostToolUse, which comes soon after the answer. A command that a hook rewrites before it runs does not match: the request then waits for the next hook. The start time of a shell is taken from `/proc` in ticks since boot and turned into unix time by `/proc/uptime` and the clock at the same moment. A subagent of the session runs its commands in such shells too, so the sign is not looked for while one is at work (`Session::subagents`, `Session::agents`). In zellij, what the agent reports outweighs its commands: while its last report says `blocked`, whenever it came (Claude Code may report it just before its hook records the request), no command is an answer (`agents::still_blocked`). For that, the listing of a zellij is read for such a session too, even when the report cannot tell the answer, since the pane may show another session (`agents::asking`). On macOS this sign is not there.
 - **Antigravity CLI** (since 0.8.034) reports neither a question it asks nor an Esc in the middle of a turn nor the end of the session. Since 0.8.035 the sweep reads the zellij pane of a working or waiting agy session instead (`zellij action dump-screen`, `antigravity::choice`). A question is two or more answers numbered from 1, exactly one of them marked as selected (`>`, `❯`, `›` and the like), at the bottom of the pane. An answer may wrap onto lines indented past its number; below the last one at most four lines of hints may follow, and no part of the prompt box (a horizontal rule, a bare prompt mark). Words are not read, so any language works, and the session shows the question line, or the answers when there is none. The question is told apart by a digest of its whole block (`Choice::key`, kept in `Session::question_key`): from the heading above the nearest horizontal rule down to the last answer and the lines it wraps onto, so the file it asks about and its preview too. Lines are taken as drawn, spaces inside them included, since they can matter (the indent of a line in a diff, two spaces in a file name); only blank lines, rules and the mark of the selected answer are left out. A moved cursor leaves the key as it is; the same words about another file, or a pane drawn anew at another width, give another key, and the question is taken anew. Every question the session starts to wait on also gets the next number (`Session::question_no`), the same question asked again included, and keeps it while it stays open. A record removed with `disp gc` and made anew counts from the start again, so a question is told by the start of its record too (`Session::started`): `disp gc` removes a record only a second or more after its last change, and the new one starts later. A numbered list in a reply has no selected item, and a request of the user echoed as `> 1. …` stands above the prompt box, which agy hides while it asks, so neither is taken for a question. A question makes the session "waiting" with the notification of a permission request (`Action::Asked`); another question in its place, even in the same words, replaces it with a notification of its own. Background work the turn waits for is kept. The session works again on the next hook event of its own, or when two looks in different seconds, by any process, find no question (`Action::Answered`, `Session::unseen`); one look could catch a redraw. An event of a child agent between the two looks leaves the question open and the first look counted. Only the session the pane shows is looked at: one whose recorded process is neither gone, nor stopped with Ctrl+Z, nor in the background of its terminal, and the only such open session in that pane. A process in the foreground of its own terminal is not enough, since a terminal multiplexer inside the pane gives each window a terminal of its own; two such sessions in one pane are ambiguous, and neither is looked at. Idle and finished sessions are not looked at, since a menu then is one the user opened. A look changes the record only under the lock, waiting for it at most 200 ms, and only if the record is still open, not accepted and at the same revision (`Session::rev`, raised by every step); a hook that came in meanwhile wins. By the records as they are under the lock, the session must also still be the only one the pane may show: another conversation may have come to the pane while it was read. A sweep reads the panes before anything else, all at once and by one deadline two seconds away: a zellij that hangs costs it that time once, and the panes of another zellij are read all the same. A pane not read in time does not count as silence, so a held turn is not ended for it; a pane zellij cannot show at all does not keep the turn. The end of a held turn for silence also checks, under the lock, that the record is open, not accepted and at the same revision, so a session removed with `disp ok` meanwhile stays removed; without the lock nothing is written, and the next sweep tries again. `disp yes` and the "yes" buttons read the pane themselves. Enter goes only to a working or waiting session the pane shows, only while a question is there, only if it is the question the row showed when you chose it, by the start of the record, the number and the key (`Session::shown_question`: the panel and the window pass the one their row showed, and an item of the tray menu carries the one it was built with; `disp yes` takes the one of the record as it read it), so a "yes" chosen for one request never answers a later one in the same words, and only with the first answer selected. All of it is decided by `panes::approve` under the lock of the state, and without the lock (busy for three seconds) no Enter goes; after the pane is read the record is read once more and must still show that question in the same place, and by the records as they are then the pane must still show this session alone, since a hook that waited too long for the lock writes without it, and another conversation may have come to the pane. So it never reaches a draft in the prompt, a menu you opened, or a question that replaced the one you read. Outside zellij a question still looks like work, and an interrupted turn stays "working" until the next prompt. The hook records the `agy` process; the sweep, and `disp ok`, `disp name` and `disp label` before they select, mark the session closed once that process is gone, an accepted one too (Linux only: on macOS such a session stays open until `disp ok`). The label of its pane stays until another session labels the pane or `disp unlabel` removes it: the exit is noticed late, when the pane may belong to another session or carry a title set by hand. A turn held for background work ends after `DISP_STALE_MIN` without events and without changes of its transcript or of the transcripts of its working subagents, as a Claude Code turn held for a server does.
 - **Agents in containers** (since 0.8.013) are visible without hooks, but more coarsely: Codex has no "waiting for permission", and no agent's subtasks or subagents are visible. Containers on another machine (Codespaces, remote Docker) are not visible. An agent under another user is not visible without access to `docker`/`podman`.
 - **Work outside agents is not visible**: manual tasks, CI, renders. That needs a task registry (Backlog.md), which is a separate layer.
@@ -375,6 +378,8 @@ The eighth review found two more faults, both fixed:
 **A child agent asking for permission, builds 0.8.031, 0.8.032 and 0.8.036.** A child agent of Codex (Newton, `nested_qa`) asked to run a command, and the session showed "✓ DONE". Codex 0.172 runs the hooks of a child thread in the session of its parent: `session_id` is the parent's, and `agent_id` with `agent_type` names the child thread in PermissionRequest, PostToolUse, SubagentStart and SubagentStop (`codex-rs/core/src/hook_runtime.rs`). The request did reach the dispatcher and the session went to waiting, but two seconds later a PostToolUse of the parent's own tool put it back to working, and the end of the parent's turn made it done while the child still waited. A background agent of Claude Code, which also sends `agent_id`, could hit the same. Now the session keeps the open requests in `asks`, by the thread that asked: the `agent_id` of a child agent, or an empty key for the session itself, with the detail to show. Only that thread closes its request: by its next tool (PostToolUse: it got the answer and went on) or by the end of its turn (SubagentStop for a child agent, Stop for the session). A request a person typed, an interrupt, a failure and the end of the session close all of them; a request from the agent itself, such as a Claude Code task notification, does not. While any request is open, the session waits: tools of other threads do not change that, and the end of the parent's turn records when the turn ended but leaves the session waiting, without a "finished" notification. When the last request closes, the session is done if its own turn ended meanwhile, and working otherwise. The detail names the child agent, "permission for Newton: exec_command": by the name from the session's list of agents, else by the role the agent reports, else just "an agent". This is also the first time PermissionRequest from Codex came live (codex-cli 0.172.0). Unit tests cover the reported case and its neighbours: two child agents asking, a child ending its turn without running the tool, a request from the agent itself against one a person typed, and the session's own request that a child's tool does not close. Section 16 of the acceptance suite replays the report on the binary; build 0.8.030 fails four of its checks. The review of PR #27 found two errors in 0.8.031, both confirmed, fixed in 0.8.032. Whether the session's own turn was over when the last request closed was inferred from `done_at > turn_started`. A parent that went on after its Stop, with its own tool or a task notification, left that `done_at` in place, so the child's answer made a working session done. And in whole seconds a turn that started and ended in the same second looked unfinished, so the answer made a done session working. Now the session keeps this as a flag, `turn_over`: the parent's Stop sets it while a child agent waits, and so does a request from a child agent made after the turn ended; any activity of the session itself — its own tool or request, any prompt — clears it. Unit tests cover both ways of going on and both orders within one second; section 16 replays a parent going on after its Stop, which 0.8.031 fails. In 0.8.036 a Codex session stayed "waiting" after it had finished. Its child agent Meitner asked to run a command, and three minutes later its turn was aborted (`turn_aborted` in its rollout); the parent then ended its turn. Codex reports the end of a child agent to no hook, and an aborted turn runs no tool, so nothing closed the request. Now the session keeps, with each open request, the turn it was asked in (`ask_turns`, from `turn_id` of the hook; Codex writes the same id in the turn events of the rollout). The sweep finds the rollouts of the asking thread by their names, `rollout-<time>-<thread>.jsonl`, whoever started the thread, so a grandchild agent is found as well. A thread may have more than one: after a revert Codex goes on in a new rollout, `rollout-<time>-<thread>_<rollout>.jsonl`, and archiving moves them all to `archived_sessions`, which is looked at when `sessions` has none. In either folder Codex compresses a rollout it has not touched for a week into `….jsonl.zst` and removes the plain one; such a rollout is decompressed as it is read (`ruzstd`, a decoder in pure Rust), once, since it no longer grows. They are found anew at every sweep, in the dated folders from the day before the thread was made (its id is a UUIDv7). The sweep closes the request as a SubagentStop would once any of them shows the very turn of the request completed or aborted: the session is done if its own turn is over, and working otherwise. Another turn of the same thread does not count: the end of an earlier turn does not close a request from a later one, and a request stays closable after the thread has started its next turn. A thread that is only silent keeps its request, however long, and so does a request recorded without a turn. Under the lock the sweep closes a request only if the thread still asks in the same turn, so a request made meanwhile, even in the same second, stays; the count of running subagents is left as the hooks set it. A rollout is read once and then only as it grows, in pieces of 64 KiB: of a line only its first 64 KiB are kept, which hold the type of the event and its turn, so a rollout of any size costs no more memory than that: with a rollout of 64 MiB and an open request `disp ls` peaks at about 3.5 MB, as without the request, and at about 7 MB when the rollout is compressed. Unit tests cover an aborted turn, an aborted turn followed by the next one, a request newer than the end in the rollout, a grandchild, a request without a turn, a request made while the sweep waited for the lock, a reverted thread, an archived one, a rollout moved to the archive after it was read, compressed rollouts in both folders, a last message longer than what is kept of a line and a tool output that quotes the end of the turn; section 16 replays the first three and the revert on the binary.
 
 **A Codex turn ended by its usage limit, build 0.8.037.** Codex in pane 2 ran out of its usage limit in the middle of a review, and the tray showed one session waiting for you: "x LOST · agent closed". Two things were wrong. Codex 0.175 ends a turn with an error without the Stop hook (`codex-rs/core/src/session/turn.rs`: the error is sent as an event and the turn loop breaks; only a turn that completes runs the Stop hooks), and it has no hook for errors, so the record stayed "working" until 30 minutes of silence made it quiet. Then the process check looked for a Codex window in the directory the hooks named, the fresh clone of the review under `/tmp`, while the window had stayed in the project where Codex was started, and called the agent closed. Now the sweep ends such a turn by the rollout, as failed with until when the limit is spent, and the window is also looked for in the directory Codex was started in (see the limitations). The tray used to have one yellow level for everything that waits for you, failures included, while `disp watch` showed failed and closed sessions in red. Now a failed turn or a closed agent paints the tray icon red (`Level::Alarm`, ahead of the yellow `Level::Attention`), with the number of such sessions; the menu still lists them under "Waiting for you" together with questions and hung agents. The help of `disp-tray` named the colours without the red one until build 0.8.038.
+
+**A request answered while the row kept waiting, build 0.8.039.** Codex in pane 3 asked to run a long check, you approved it, and the row went on "waiting · permission: Bash" for six more minutes. Codex runs no hook when a request is answered: the next one, PostToolUse, came when the command ended. No process of the thread was there to look at either. zellij 0.46 had the answer all along: `list-panes --json` showed pane 3 `Working`, app `codex`, from the moment of the approval, since Codex reports its state by OSC 7501. Claude Code reports the same way (`claude-code`, `Blocked` with kind `Permission` while it asks). Now the sweep reads those reports for sessions that wait for their own request in a zellij pane and takes the request as answered once the agent reports that it works again (see the limitations). The same happened at once to Claude Code in VS Code, where no terminal reports anything: you approved a command four minutes after the request, and the row kept waiting while it ran. There the process tells it: Claude Code had started a shell for the approved command, with the snapshot of its settings, four minutes after the hook. The sweep takes that as the answer too. The review of the first version found that the report was compared with the last change of the whole record, in whole seconds: an answer given within the second of the request, which Codex reports once and never again during the command, or a hook of a child agent after the answer, left the row waiting. The request now keeps its own moment, to the millisecond. The listings were also read only after the screens of agy panes, by the same deadline, so a zellij that hung on a screen left no time for them; now both are read at once. The second round of the review found that the process sign took any command of the session for the answer: a request to edit a file, with the agent still reporting `blocked`, went to "working" as soon as another Bash command of the session started. Now the request keeps the digest of the command it asks to run, only the shell of that very command counts, a request for another tool is left to its hook, and a `blocked` report in zellij outweighs the commands. The third round found that the command was looked for after every ` eval ` of the script, the ones in the text of the command included: a command that printed `eval "printf ready"` as an example closed a request to run `printf ready`. Now the script is read word by word, and only the argument of the wrapper's own `eval` counts, whole.
 
 **Hooks after an update: `disp install` repairs instead of adding, builds 0.8.028, 0.8.029 and 0.8.030.** A hook holds the canonical path of the program, and `disp install` used to recognise its own hook only by that exact command. Under Nix and Homebrew the path changes with every update, so a second `disp install` added a second set of hooks: while the old program was still there every event was handled twice, Telegram notifications included, and once it was collected every event ran a hook that failed with 127 (PR #24). Now `disp install` reads the command the way a shell would and takes it for its own when it is a plain call `[NAME=value …] <program> hook <agent>`, redirections allowed, whose program is disp. Such a hook gets the current path in place: only the program word changes, so the matcher, the timeout, other keys and the position stay. Disp hooks that repeat one another — the same matcher and the same command apart from the program path, as a run of earlier installs leaves them — are reduced to one. Hooks under different matchers, or with a different `NAME=value` prefix or redirection, are separate on purpose and all stay (in 0.8.028 any second disp hook under a matcher went, so of two hooks writing to different `DISP_STATE_DIR` one was lost). Of the repeats, the most durable one stays: a stable name of this program, then its versioned path, then an earlier install. In 0.8.028 the first one stayed, so a path of an earlier install standing before a stable link was repaired and the link removed; in 0.8.029 the versioned path of the current version standing before the link still won. In both cases the next update left a hook that failed with 127. This is done for every event in the file, not only the ones this version subscribes to. A hook that already reaches this program by a stable name — a link kept by the package manager, the bare name in `PATH`, a path with `~` or `$HOME` — is current and is not touched. A command that only has a disp path among its arguments, several commands in one line, wrappers and commands with substitutions are foreign: they are never changed, and the disp hook is added next to them. The path is quoted when the shell needs it. Two more things in the same place. A settings file that is a symbolic link (stow, a dotfiles repository) stays a link and the text goes to the file behind it; before, the link became a regular file with the mode of its target. When the target cannot be written, as in home-manager's read-only store, nothing changes and the message says where the link leads. And the copy made before a change no longer overwrites the only earlier one: the five most recent copies are kept, `<file>.bak-disp` being the newest and `<file>.1.bak-disp` … `<file>.4.bak-disp` the older ones.
 
@@ -1781,6 +1786,75 @@ has "молчит, процесса агента нет = ПРЕРВАНА" "x �
 has "пометка о закрытом агенте" "агент закрыт" "$row"
 "$DISP" ok 0057c4 >/dev/null
 check "строку закрытого агента убирают без -f" "true" "$(field "claude-$SP" .accepted)"
+# Claude Code runs an approved Bash command in a shell it starts itself, loading the
+# snapshot of its settings first, and no hook comes until the command ends. Outside
+# zellij, in VS Code say, that shell is the only sign that the request was answered. The
+# start of a process is real time, so these hooks and sweeps run at the real time too.
+cat >"$T/fake-claude" <<'FAKE'
+#!/bin/bash
+# fake-claude <dir> <session>: plays Claude Code. It runs the command in each file
+# <dir>/run-* the way Claude Code runs a Bash command, in a shell of its own, and ends
+# with its commands once <dir>/stop appears.
+export CLAUDE_CODE_SESSION_ID="$2" CLAUDE_PID=$$
+q="'\"'\"'"
+while [ ! -e "$1/stop" ]; do
+  for f in "$1"/run-*; do
+    [ -e "$f" ] || continue
+    c="$(cat "$f")"
+    rm "$f"
+    bash -c "source /nonexistent/.claude/shell-snapshots/snapshot-bash-1.sh 2>/dev/null || true && eval '${c//\'/$q}' < /dev/null" &
+  done
+  sleep 0.05
+done
+for shell in $(jobs -p); do pkill -P "$shell"; done
+wait
+FAKE
+chmod +x "$T/fake-claude"
+ran() { # ran <dir> <mark> <command>: fake-claude in <dir> runs <command>, and <mark> shows it runs
+  printf '%s' "$3" >"$1/run-${2// /-}"
+  for _ in $(seq 50); do pgrep -f "snapshot-bash-1.*$2" >/dev/null && return; sleep 0.1; done
+}
+if [ -r /proc/uptime ]; then
+  SA="cccccccc-3333-4333-8333-0000000057c5"
+  mkdir -p "$T/fc-$SA"
+  "$T/fake-claude" "$T/fc-$SA" "$SA" &
+  AGENT=$!
+  sa() { # sa <event> <JSON fields>: an event of session SA in VS Code, at the real time
+    DISP_NOW= ev claude "{\"session_id\":\"$SA\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"$1\",$2}" \
+      "${V[@]}" CLAUDE_CODE_SESSION_ID="$SA" CLAUDE_PID="$AGENT"
+  }
+  sa UserPromptSubmit '"prompt":"Прогони полную проверку"'
+  # A request to edit a file starts no command: another command of the session is no answer.
+  sa PermissionRequest '"tool_name":"Edit","tool_input":{"file_path":"/w/a.rs"}'
+  ran "$T/fc-$SA" "sleep 301" "sleep 301; echo 'side'"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "Claude в VS Code просит правку файла, идёт другая команда: ждёт" "waiting/vscode/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.where)/\(.asks | length)"')"
+  sa PostToolUse '"tool_name":"Edit"'
+  CMD="sleep 302; echo \"it's done\""
+  sa PermissionRequest "\"tool_name\":\"Bash\",\"tool_input\":{\"command\":$(jq -n --arg c "$CMD" '$c')}"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "Claude в VS Code ждёт разрешения, команда не запущена: ждёт" "waiting/vscode" \
+    "$(field "claude-$SA" '"\(.status)/\(.where)"')"
+  ran "$T/fc-$SA" "sleep 303" "sleep 303; true"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "после запроса запущена другая команда, не та, что просили: ждёт" "waiting/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
+  ran "$T/fc-$SA" "sleep 302" "$CMD"
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "разрешение дано, Claude запустил одобренную команду: работает, запрос закрыт" "working/0" \
+    "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
+  # Another command only mentions an `eval` of the command asked for: Claude Code quotes
+  # its whole text for its own `eval`, and the mention is part of it.
+  sa PostToolUse '"tool_name":"Bash"'
+  sa PermissionRequest '"tool_name":"Bash","tool_input":{"command":"sleep 306; true"}'
+  ran "$T/fc-$SA" "sleep 307" 'sleep 307; : eval "sleep 306; true" here'
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "другая команда лишь упоминает eval запрошенной: ждёт" "waiting/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
+  touch "$T/fc-$SA/stop"
+  wait "$AGENT" 2>/dev/null
+fi
 
 echo "== 15. Claude: сессия ушла в фон"
 # Claude Code goes on with the conversation in a new background session and appends
@@ -1953,6 +2027,78 @@ check "ход Codex оборвался ошибкой лимита без хук
 has "и видно, до какого времени исчерпан лимит" "лимит исчерпан до " "$(field "codex-$CE" .detail)"
 check "и пришло одно уведомление о сбое" "$((before + 1))" "$(wc -l <"$NOTES")"
 has "уведомление со знаком сбоя" "⛔" "$(tail -n 1 "$NOTES")"
+# Codex runs no hook when you answer its request: the next one, PostToolUse, comes when
+# the approved command ends, many minutes later for a long one. Codex reports its own
+# state to its terminal (OSC 7501), and zellij 0.46 lists it for the pane: blocked while
+# the request is open, working once it is answered. The sweep reads it with
+# `zellij action list-panes` and takes the request as answered.
+CQ="019a0000-0000-7000-8000-0000000c0dee"
+QZ=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=21)
+cq() { # cq <DISP_NOW> <event> <JSON fields>: an event of session CQ in pane main#21
+  DISP_NOW="$1" ev codex "{\"session_id\":\"$CQ\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"$2\",$3}" "${QZ[@]}"
+}
+ZS="$T/statuszj"
+mkdir -p "$ZS"
+cat >"$ZS/zellij" <<EOF
+#!/bin/sh
+[ "\$4 \$5" = "list-panes -j" ] && exec cat "$ZS/panes.json"
+exit 1
+EOF
+chmod +x "$ZS/zellij"
+reported() { # reported <pane> <state> <app> <ms>: the last report of the program in the pane
+  printf '[{"id":%s,"is_plugin":false,"program_status":[{"id":null,"state":"%s","app":"%s","updated_ms":%s}]}]' \
+    "$1" "$2" "$3" "$4" >"$ZS/panes.json"
+}
+swept() { DISP_NOW="$1" PATH="$ZS:$PATH" "$DISP" ls >/dev/null; }
+cq 22600 UserPromptSubmit '"prompt":"Запусти долгую проверку","turn_id":"q-1"'
+reported 21 Working codex 22610300
+# The request is compared with the report to the millisecond (`DISP_NOW` takes a fraction).
+cq 22610.5 PermissionRequest '"tool_name":"Bash","turn_id":"q-1"'
+swept 22611
+check "working из времени до запроса — не ответ: ждёт" "waiting/1" \
+  "$(field "codex-$CQ" '"\(.status)/\(.asks | length)"')"
+reported 21 Blocked codex 22610600
+swept 22612
+check "Codex ждёт разрешения, панель сообщает blocked: ждёт" "waiting" "$(field "codex-$CQ" .status)"
+# A child agent goes on meanwhile: its hook changes the record, not the request.
+cq 22630 PostToolUse '"tool_name":"exec_command","agent_id":"q-child","agent_type":"default","turn_id":"qc-1"'
+reported 21 Working claude-code 22631000
+swept 22632
+check "working от другой программы в панели: ждёт" "waiting" "$(field "codex-$CQ" .status)"
+before="$(wc -l <"$NOTES")"
+# You answered within the second of the request. Codex reports a state only when it
+# changes, so this report stays the last one all through the command, older than the
+# hook of the child agent.
+reported 21 Working codex 22610900
+swept 22640
+settle
+check "разрешение дано в ту же секунду, хук дочернего агента позже: работает, запрос закрыт" "working/0" \
+  "$(field "codex-$CQ" '"\(.status)/\(.asks | length)"')"
+check "и без нового уведомления" "$before" "$(wc -l <"$NOTES")"
+# Claude Code reports its state the same way, by the name claude-code.
+CQL="0c1d2e3f-0000-4000-8000-00000000c39a"
+QL=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=22)
+DISP_NOW=22700 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Собери архив\"}" "${QL[@]}"
+DISP_NOW=22710 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"sleep 304; true\"}}" "${QL[@]}"
+reported 22 Blocked claude-code 22710300
+# What Claude Code reports outweighs its commands: while it reports blocked, even the
+# command it asked to run, started by another call of the same message, is no answer.
+if [ -r /proc/uptime ]; then
+  mkdir -p "$T/fc-$CQL"
+  "$T/fake-claude" "$T/fc-$CQL" "$CQL" &
+  AGENT=$!
+  ran "$T/fc-$CQL" "sleep 304" "sleep 304; true"
+fi
+swept 22720
+check "Claude ждёт разрешения, панель сообщает blocked: ждёт" "waiting" "$(field "claude-$CQL" .status)"
+reported 22 Working claude-code 22730000
+swept 22731
+check "разрешение Claude дано, Claude сообщает working: работает" "working/0" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
+if [ -r /proc/uptime ]; then
+  touch "$T/fc-$CQL/stop"
+  wait "$AGENT" 2>/dev/null
+fi
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code lists the background tasks at the end of a turn: when they finish, it goes on
@@ -2226,6 +2372,7 @@ case "\$*" in
     cat "$ZQ/screen" ;;
   *"dump-screen -p terminal_15") cat "$ZQ/screen15" ;;
   *"--session spare "*"dump-screen -p terminal_3") cat "$ZQ/spare" ;;
+  *"--session spare action list-panes -j") cat "$ZQ/spare-panes" ;;
   *list-sessions*) echo main ;;
 esac
 EOF
@@ -2391,12 +2538,20 @@ EOF
   for _ in $(seq 50); do [ "$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .awaiting)" = 31301 ] && break; sleep 0.1; done
   waits_for "0c1d2e3f-0000-4000-8000-00000000a703" working
   printf 'Allow this command?\n> 1. Yes\n  2. No\n' >"$ZQ/spare"
+  # What the programs report is read at the same time: a request of Codex answered in a
+  # pane of the other zellij is taken as answered all the same.
+  CSP="019a0000-0000-7000-8000-0000000c0def"
+  DISP_NOW=31400 ev codex "{\"session_id\":\"$CSP\",\"cwd\":\"$T/site-31\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\"}" \
+    ZELLIJ=0 ZELLIJ_SESSION_NAME=spare ZELLIJ_PANE_ID=4
+  printf '[{"id":4,"is_plugin":false,"program_status":[{"id":null,"state":"Working","app":"codex","updated_ms":31450000}]}]' >"$ZQ/spare-panes"
   started=$(date +%s%N)
   DISP_NOW=31500 DISP_STALE_MIN=1 sweep
   took=$((($(date +%s%N) - started) / 1000000))
   check "agy: zellij не отвечает — сверка ждёт его один раз, панель другого прочитана, ход не окончен" \
     "true/waiting/working" \
     "$([ "$took" -lt 3500 ] && echo true)/$(field "agy-0c1d2e3f-0000-4000-8000-00000000a703" .status)/$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .status)"
+  check "и запрос Codex в панели другого zellij закрыт по его сообщению" "working/0" \
+    "$(field "codex-$CSP" '"\(.status)/\(.asks | length)"')"
   DISP_NOW=31500 DISP_STALE_MIN=1 "$DISP" ls >/dev/null
   check "agy: zellij нет вовсе — молчащий ход окончен" "done" "$(field "agy-0c1d2e3f-0000-4000-8000-00000000a702" .status)"
   rm -f "$T/agy-hold4" "$T/agy-hold5" "$T/agy-hold6" "$T/agy-hold7"

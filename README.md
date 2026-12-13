@@ -82,6 +82,16 @@ When a Codex turn ends with an error, such as a spent usage limit, Codex runs no
 hook. The dispatcher reads the end of the turn from the session's log and shows the
 session as failed; for a spent limit it shows when the limit is restored.
 
+Neither Codex nor Claude Code runs a hook when you answer its permission request:
+the next one comes when the approved command ends, many minutes later for a long
+one. So the dispatcher looks for other signs that you answered. Both agents report
+their state to the terminal (OSC 7501), and zellij 0.46 and newer keeps that report
+for each pane: once the agent in the pane of a waiting session reports that it works
+again, the session is “working”. On Linux, a Claude Code session that asked to run a
+Bash command is “working” once that very command has started, wherever it runs, VS
+Code included; in zellij, only if the agent does not report that it still waits.
+Otherwise the session stays “waiting” until the next hook.
+
 Agents inside desktop apps are seen through the same hooks: Codex in the ChatGPT
 desktop app reads `~/.codex` and its hooks, as Codex CLI does. The WHERE column
 then names the app: `chatgpt` for Codex in the ChatGPT app, `claude-desktop` for
