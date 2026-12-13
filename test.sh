@@ -809,16 +809,20 @@ DISP_NOW=22769 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook
 check "дочерний пошёл дальше: готово" "done/0" \
   "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
 # The child asks after Escape, before the sweep has read the report: the sweep ends the
-# turn of the session and keeps the request.
+# turn of the session and keeps the request. The child, a background agent, goes on and
+# stays counted.
 DISP_NOW=22770 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Ещё раз\"}" "${QL[@]}"
+DISP_NOW=22771 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"SubagentStart\",\"agent_id\":\"sub-q\",\"agent_type\":\"general-purpose\"}" "${QL[@]}"
 reported 22 Idle claude-code 22775000
 DISP_NOW=22778 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Read\",\"agent_id\":\"sub-q\",\"agent_type\":\"general-purpose\"}" "${QL[@]}"
 swept 22780
-check "запрос дочернего до первого чтения idle: остаётся" "waiting/1/true" \
-  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)/\(.turn_over // false)"')"
+check "запрос дочернего до первого чтения idle: остаётся, агент в счёте" "waiting/1/true/1" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)/\(.turn_over // false)/\(.subagents)"')"
 DISP_NOW=22781 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Read\",\"agent_id\":\"sub-q\",\"agent_type\":\"general-purpose\"}" "${QL[@]}"
-check "и после дочернего — готово" "done/0" \
-  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
+check "и после дочернего — готово, агент ещё в счёте" "done/0/1" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)/\(.subagents)"')"
+DISP_NOW=22782 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"SubagentStop\",\"agent_id\":\"sub-q\",\"agent_type\":\"general-purpose\"}" "${QL[@]}"
+check "агент закончил: счёт пуст" "done/0" "$(field "claude-$CQL" '"\(.status)/\(.subagents)"')"
 # Another session comes to the pane while the sweep waits for the listing of zellij,
 # and the idle it reports as it starts is the last report: the turn of the old session
 # is not ended by it. The pane is judged again under the lock, by fresh records.

@@ -269,8 +269,9 @@ fn own_turn_end(session: &Session, now: i64) -> Option<observe::TurnEnd> {
 /// [`finish`], the record must be untouched since the sweep saw it, still at work in the
 /// same turn, and still one the end was read for (`still`, by the records as they are
 /// under the lock); without the lock nothing is written. Escape stops the subagents of
-/// agy with its turn, but not the background agents of Claude Code: a request one of
-/// them made stays open ([`keep_child_asks`]).
+/// agy with its turn, but not the background agents of Claude Code: they stay counted
+/// (`Session::subagents`), and a request one of them made stays open
+/// ([`keep_child_asks`]).
 fn end_turn(
     store: &Store,
     settings: &Settings,
@@ -333,18 +334,24 @@ fn end_turn(
     if old.agent == antigravity::AGENT {
         // Escape stops the subagents of agy with its turn.
         antigravity::children_ended(&mut outcome.state);
-    } else if old.agent == "claude" && keep_child_asks(&old, &mut outcome.state) {
-        // The session waits on: the journal gets the status it is left in, and nothing
-        // when that is the one it had.
-        let status = outcome.state.status.as_str();
-        outcome.event = outcome
-            .event
-            .take()
-            .filter(|event| event.from != status)
-            .map(|mut event| {
-                event.to = status.to_string();
-                event
-            });
+    } else if old.agent == "claude" {
+        // Escape stops the turn of Claude Code itself, and its background agents go on:
+        // they stay counted, so a command one of them starts is not taken for the answer
+        // to a request of the session (`answerable_by_command`).
+        outcome.state.subagents = old.subagents;
+        if keep_child_asks(&old, &mut outcome.state) {
+            // The session waits on: the journal gets the status it is left in, and
+            // nothing when that is the one it had.
+            let status = outcome.state.status.as_str();
+            outcome.event = outcome
+                .event
+                .take()
+                .filter(|event| event.from != status)
+                .map(|mut event| {
+                    event.to = status.to_string();
+                    event
+                });
+        }
     }
     if store::write_session(file, &outcome.state).is_err() {
         return;
@@ -2336,6 +2343,7 @@ mod tests {
         let mut seen = claude_working("p41-child");
         seen.place = "zellij:dev#9".to_string();
         seen.status = Status::Waiting;
+        seen.subagents = 2;
         seen.asks
             .insert(String::new(), "permission: Bash".to_string());
         seen.asks
@@ -2357,6 +2365,8 @@ mod tests {
         );
         assert_eq!(waits.asks.keys().collect::<Vec<_>>(), ["child-1"]);
         assert_eq!(waits.detail, "permission for x: Read");
+        // The background agents go on, and stay counted.
+        assert_eq!(waits.subagents, 2);
         // It waited before and waits on: the journal gets no change.
         let journal = |store: &Store| {
             fs::read_to_string(store.paths.events())
@@ -2380,10 +2390,32 @@ mod tests {
         );
         let done = store::read_session(&file).unwrap_or_default();
         assert_eq!(
-            (done.status, done.asks.len(), done.turn_over),
-            (Status::Done, 0, false)
+            (done.status, done.asks.len(), done.turn_over, done.subagents),
+            (Status::Done, 0, false, 2)
         );
         assert_eq!(journal(&store), 1);
+
+        // In the next turn the session asks to run a command: one of its agents may run
+        // the same, so its commands do not answer the request.
+        let ctx = Context {
+            agent: "claude".to_string(),
+            now: 1010,
+            now_ms: Some(1_010_000),
+            ..Context::default()
+        };
+        let mut payload = serde_json::Map::new();
+        let next = hook::step(Some(&done), &payload, Action::Prompt, &ctx).state;
+        payload.insert("tool_name".to_string(), "Bash".into());
+        payload.insert(
+            "tool_input".to_string(),
+            serde_json::json!({"command": "cargo test"}),
+        );
+        let asks = hook::step(Some(&next), &payload, Action::Ask, &ctx).state;
+        assert!(asks.asked_command.is_some());
+        assert!(!answerable_by_command(&asks));
+        let mut alone = asks.clone();
+        alone.subagents = 0;
+        assert!(answerable_by_command(&alone));
     }
 
     #[test]
