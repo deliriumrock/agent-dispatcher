@@ -92,6 +92,11 @@ Bash command is “working” once that very command has started, wherever it ru
 Code included; in zellij, only if the agent does not report that it still waits.
 Otherwise the session stays “waiting” until the next hook.
 
+Claude Code runs no hook when you stop its turn with Esc either, and neither does
+agy. In a zellij pane both report that they are idle again, and a couple of seconds
+later the dispatcher marks such a turn interrupted. Elsewhere the row stays
+“working”.
+
 Agents inside desktop apps are seen through the same hooks: Codex in the ChatGPT
 desktop app reads `~/.codex` and its hooks, as Codex CLI does. The WHERE column
 then names the app: `chatgpt` for Codex in the ChatGPT app, `claude-desktop` for
@@ -115,8 +120,8 @@ the table showed, the file it asks about included, and its first answer is selec
 A session that is idle or done gets no Enter: a menu in its pane is one you opened.
 Only the numbers and the mark of the selected answer are read, so the language of
 the question does not matter. Outside zellij such a session looks as if it is
-working. agy does not report an Esc in the middle of a turn either: an interrupted
-turn stays “working” until the next prompt. agy does not report its exit either; on
+working. Outside zellij an Esc in the middle of a turn is not seen either: the
+interrupted turn stays “working” until the next prompt. agy does not report its exit either; on
 Linux the dispatcher notices that the process is gone and marks the session closed,
 an accepted one included, and `disp ok --ended` checks for that itself. The pane
 keeps its label until another session labels it or `disp unlabel` removes it. The
