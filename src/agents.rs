@@ -93,6 +93,8 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
         if report
             .is_some_and(|report| stoppable(&session, &all) && stopped_by(&session, report, now_ms))
         {
+            // By the records as they are under the lock, the session must still be the
+            // one its pane shows: another may have come to the pane while it was read.
             end_turn(
                 store,
                 settings,
@@ -100,6 +102,7 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
                 &session,
                 &observe::TurnEnd::Aborted,
                 now,
+                &|old: &Session| stoppable(old, &store.all()),
             );
             continue;
         }
@@ -127,7 +130,7 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
                 close_asks(store, &file, &over, now);
             }
             if let Some(end) = own_turn_end(&session, now) {
-                end_turn(store, settings, &file, &session, &end, now);
+                end_turn(store, settings, &file, &session, &end, now, &|_| true);
             }
         }
         if session.agent == antigravity::AGENT {
@@ -264,7 +267,8 @@ fn own_turn_end(session: &Session, now: i64) -> Option<observe::TurnEnd> {
 /// interrupted. The end is read from the rollout of Codex ([`own_turn_end`]), or from
 /// the report of Claude Code or agy stopped with Escape ([`stopped_by`]). As in
 /// [`finish`], the record must be untouched since the sweep saw it, still at work in the
-/// same turn, and without the lock nothing is written.
+/// same turn, and still one the end was read for (`still`, by the records as they are
+/// under the lock); without the lock nothing is written.
 fn end_turn(
     store: &Store,
     settings: &Settings,
@@ -272,6 +276,7 @@ fn end_turn(
     seen: &Session,
     end: &observe::TurnEnd,
     now: i64,
+    still: &dyn Fn(&Session) -> bool,
 ) {
     let Some(lock) = store.try_lock() else {
         return;
@@ -284,6 +289,7 @@ fn end_turn(
         || old.updated != seen.updated
         || old.turn_id != seen.turn_id
         || !matches!(old.status, Status::Working | Status::Waiting)
+        || !still(&old)
     {
         return;
     }
@@ -636,16 +642,20 @@ fn stoppable(session: &Session, all: &[(PathBuf, Session)]) -> bool {
 
 /// Whether `report`, the last report of the program in the pane of the session `seen`
 /// at work, shows that you stopped its turn with Escape: the agent itself reports
-/// `idle`, received in a later second than the last change of the record
-/// (`Session::updated`), and has kept it for `IDLE_SETTLE_MS` by `now_ms`. A turn that
-/// ends well reports `done`, and one that waits for you `blocked`; Escape on a request
-/// stops the turn as well. The `idle` that agy reports as a turn begins comes in the
-/// second of its hook, and `working` replaces it at once. Escape within the second of
-/// the last hook is missed: the record stays at work, as before.
+/// `idle`, received in a later second than the start of the turn
+/// (`Session::turn_started`, or the last change of a record that has none), and has
+/// kept it for `IDLE_SETTLE_MS` by `now_ms`. A turn that ends well reports `done`, and
+/// one that waits for you `blocked`; Escape on a request stops the turn as well. An
+/// `idle` from before the turn, such as the one an agent reports as it starts, does not
+/// count, nor does the one agy reports as a turn begins: it comes in the second of its
+/// hook, and `working` replaces it at once. Hooks within the turn, of a child agent or
+/// late ones of the tool you stopped, do not move the bound. Escape within the second
+/// the turn began in is missed: the record stays at work, as before.
 fn stopped_by(seen: &Session, report: &panes::Report, now_ms: i64) -> bool {
+    let began = seen.turn_started.unwrap_or(seen.updated);
     stopping_app(&seen.agent) == Some(report.app.as_str())
         && report.state == "idle"
-        && report.at_ms >= (seen.updated + 1) * 1000
+        && report.at_ms >= (began + 1) * 1000
         && now_ms - report.at_ms >= IDLE_SETTLE_MS
 }
 
@@ -2112,14 +2122,36 @@ mod tests {
 
     #[test]
     fn an_idle_report_in_the_middle_of_a_turn_tells_it_stopped() {
+        // The turn began in second 900, the record last changed in second 1000.
         let seen = claude_working("p41-esc");
         let stopped = |seen: &Session, state: &str, app: &str, at: i64, now: i64| {
             stopped_by(seen, &report(state, app, at), now)
         };
         assert!(stopped(&seen, "idle", "claude-code", 1_001_000, 1_003_000));
-        // In the second of the last change of the record: agy reports idle as a turn
-        // begins, and the hook that began it came in that second.
-        assert!(!stopped(&seen, "idle", "claude-code", 1_000_999, 1_010_000));
+        // A hook within the turn, a late one of a child agent say, does not move the
+        // bound: the report came before it.
+        assert!(stopped(&seen, "idle", "claude-code", 901_000, 1_003_000));
+        // In the second the turn began in: agy reports idle as a turn begins, and the
+        // hook that began it came in that second. Before it: the idle of the start.
+        assert!(!stopped(&seen, "idle", "claude-code", 900_999, 1_010_000));
+        assert!(!stopped(&seen, "idle", "claude-code", 800_000, 1_010_000));
+        // A record that has no start of its turn: its last change is the bound.
+        let mut unknown = seen.clone();
+        unknown.turn_started = None;
+        assert!(!stopped(
+            &unknown,
+            "idle",
+            "claude-code",
+            1_000_999,
+            1_010_000
+        ));
+        assert!(stopped(
+            &unknown,
+            "idle",
+            "claude-code",
+            1_001_000,
+            1_010_000
+        ));
         // Not kept for long enough yet: working may replace it.
         assert!(!stopped(&seen, "idle", "claude-code", 1_001_000, 1_002_999));
         for state in ["working", "done", "blocked", "error"] {
@@ -2197,6 +2229,7 @@ mod tests {
             &seen,
             &observe::TurnEnd::Aborted,
             1005,
+            &|old: &Session| stoppable(old, &store.all()),
         );
         let ended = store::read_session(&file).unwrap_or_default();
         assert_eq!(ended.status, Status::Done);
@@ -2207,6 +2240,28 @@ mod tests {
         // Escape stops the subagents with the turn.
         assert!(!ended.agents.iter().any(|agent| agent.running));
         assert!(!ended.accepted);
+
+        // Another session came to the pane while the sweep read it: the report may be
+        // its own, and the turn stays.
+        assert!(store::write_session(&file, &seen).is_ok());
+        let other = store.session_file("claude", "p41-came");
+        let mut came = claude_working("p41-came");
+        came.status = Status::Idle;
+        assert!(store::write_session(&other, &came).is_ok());
+        end_turn(
+            &store,
+            &settings,
+            &file,
+            &seen,
+            &observe::TurnEnd::Aborted,
+            1005,
+            &|old: &Session| stoppable(old, &store.all()),
+        );
+        assert_eq!(
+            store::read_session(&file).unwrap_or_default().status,
+            Status::Working
+        );
+        assert!(fs::remove_file(&other).is_ok());
 
         // A record changed since the sweep read it is left alone.
         let mut newer = seen.clone();
@@ -2219,6 +2274,7 @@ mod tests {
             &seen,
             &observe::TurnEnd::Aborted,
             1005,
+            &|old: &Session| stoppable(old, &store.all()),
         );
         assert_eq!(
             store::read_session(&file).unwrap_or_default().status,

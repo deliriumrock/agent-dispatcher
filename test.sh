@@ -702,7 +702,11 @@ ZS="$T/statuszj"
 mkdir -p "$ZS"
 cat >"$ZS/zellij" <<EOF
 #!/bin/sh
-[ "\$4 \$5" = "list-panes -j" ] && exec cat "$ZS/panes.json"
+# on-list runs once, while the sweep waits for the listing.
+if [ "\$4 \$5" = "list-panes -j" ]; then
+  [ -x "$ZS/on-list" ] && "$ZS/on-list"
+  exec cat "$ZS/panes.json"
+fi
 exit 1
 EOF
 chmod +x "$ZS/zellij"
@@ -762,19 +766,41 @@ if [ -r /proc/uptime ]; then
 fi
 # Escape stops a turn of Claude Code with no hook: it reports idle at once. The sweep
 # takes it once the report has stayed for two seconds, and only if it came after the
-# second of the last change of the record (here 22731, the answer).
-reported 22 Idle claude-code 22731500
+# second the turn began in (22700).
+reported 22 Idle claude-code 22700500
 swept 22740
-check "idle в секунду последней записи: работает" "working" "$(field "claude-$CQL" .status)"
+check "idle в секунду начала хода: работает" "working" "$(field "claude-$CQL" .status)"
 reported 22 Idle claude-code 22750000
 swept 22751
 check "idle держится меньше двух секунд: работает" "working" "$(field "claude-$CQL" .status)"
+# A late hook of the tool you stopped changes the record after the report: the bound
+# is the start of the turn, not the last change.
+DISP_NOW=22751 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Bash\"}" "${QL[@]}"
 before="$(wc -l <"$NOTES")"
-swept 22752
+swept 22753
 settle
 check "Claude прерван Escape, сообщает idle: ход прерван" "done/ход прерван" \
   "$(field "claude-$CQL" '"\(.status)/\(.detail)"')"
 check "и без уведомления" "$before" "$(wc -l <"$NOTES")"
+# Another session comes to the pane while the sweep waits for the listing of zellij,
+# and the idle it reports as it starts is the last report: the turn of the old session
+# is not ended by it. The pane is judged again under the lock, by fresh records.
+CQX="0c1d2e3f-0000-4000-8000-00000000c41a"
+CQY="0c1d2e3f-0000-4000-8000-00000000c41b"
+QX=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=24)
+DISP_NOW=22800 ev claude "{\"session_id\":\"$CQX\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Проверь логи\"}" "${QX[@]}"
+reported 24 Idle claude-code 22810000
+cat >"$ZS/on-list" <<EOF
+#!/bin/sh
+rm -f "$ZS/on-list"
+printf '%s' '{"session_id":"$CQY","cwd":"$T/nbx-142","hook_event_name":"SessionStart","source":"startup"}' |
+  env ${QX[*]} DISP_NOW=22812 "$DISP" hook claude
+EOF
+chmod +x "$ZS/on-list"
+swept 22815
+check "в панель пришла другая сессия, пока читался zellij: ход старой не прерван" "working" \
+  "$(field "claude-$CQX" .status)"
+check "а новая записана" "idle/zellij:main#24" "$(field "claude-$CQY" '"\(.status)/\(.where)"')"
 # Codex writes an aborted turn to its rollout: its idle is not read.
 reported 21 Idle codex 22750000
 swept 22760
@@ -889,6 +915,8 @@ reported 5 Idle antigravity 30800200
 swept 30805
 check "agy: idle в начале хода — не прерывание" "working" "$(field "agy-$AG" .status)"
 reported 5 Idle antigravity 30810000
+# A child agent's hook after the report does not hide it.
+AGC="0c1d2e3f-0000-4000-8000-00000000a6f2" ag 30811 PostToolUse '"toolCall":{"name":"view_file"}'
 swept 30813
 settle
 check "agy: Escape, сообщает idle — ход прерван" "done/ход прерван" "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
