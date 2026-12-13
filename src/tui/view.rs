@@ -1499,6 +1499,26 @@ mod tests {
         app.set_rows(rows(Status::Waiting), 1003);
         assert_eq!(chosen(&app).as_deref(), Some("zzz"));
 
+        // A terminal too small for the list shows neither: they wait until it is drawn.
+        let mut app = App::default();
+        app.sort = Sort {
+            key: SortKey::Task,
+            reversed: false,
+        };
+        app.set_rows(rows(Status::Working), 1000);
+        app.selected = 10;
+        app.set_rows(rows(Status::Waiting), 1001);
+        let lines = screen(&mut app, 20, 12);
+        assert!(!lines.iter().any(|line| line.contains("aaa")));
+        app.set_rows(rows(Status::Waiting), 1002);
+        assert_eq!(chosen(&app).as_deref(), Some("aaa"));
+        screen(&mut app, 20, 12);
+        app.set_rows(rows(Status::Waiting), 1003);
+        assert_eq!(chosen(&app).as_deref(), Some("aaa"));
+        screen(&mut app, 100, 12);
+        app.set_rows(rows(Status::Waiting), 1004);
+        assert_eq!(chosen(&app).as_deref(), Some("zzz"));
+
         // A screen that holds both: the first keeps the selection.
         let mut app = App::default();
         app.sort = Sort {

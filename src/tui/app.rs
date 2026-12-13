@@ -142,8 +142,8 @@ pub struct App {
     /// The key of the selected row: the selection follows the session, not the row index.
     selected_key: Option<String>,
     /// The keys of the rows in alarm that you have been shown ([`App::follow_alarms`]),
-    /// while they stay in alarm: one that took the selection, and those on the screen
-    /// with it.
+    /// while they stay in alarm: those the list drew after one took the selection, that
+    /// one included.
     alarmed: HashSet<String>,
     /// Whether the list has not been drawn since a row in alarm took the selection: the
     /// drawing tells which other rows in alarm are on the screen with it
@@ -211,10 +211,12 @@ impl App {
     /// see such a row: it stands on top. The selection goes to the first such row in the
     /// order of the list you have not been shown, and the list shows its top again. A row
     /// is shown once each time it comes into alarm, so you can move away from it, and a
-    /// row that goes back to work and then waits again takes the selection anew. The other
-    /// rows in alarm that the drawing puts on the screen with it count as shown
-    /// ([`App::list_drawn`]); one that stays off the screen, under another sort order,
-    /// takes the selection at the next refresh.
+    /// row that goes back to work and then waits again takes the selection anew. It counts
+    /// as shown once the list has drawn it, with the other rows in alarm the drawing puts
+    /// on the screen with it ([`App::list_drawn`]): a terminal too small for the list
+    /// shows none of them, and the row keeps the selection until the list is drawn. One
+    /// that stays off the screen, under another sort order, takes the selection at the
+    /// next refresh.
     ///
     /// The selection moves only in the list, not in the journal or the help, nor while
     /// you type a title or answer whether to remove a session, which act on the selected
@@ -239,13 +241,12 @@ impl App {
             self.select(index);
             self.offset = 0;
         }
-        self.alarmed.insert(first.clone());
         self.surfacing = true;
     }
 
     /// Called by the drawing of the list, once the rows from `App::offset` to
-    /// `App::page` are on the screen: after a row in alarm took the selection, the other
-    /// rows in alarm among them count as shown ([`App::follow_alarms`]).
+    /// `App::page` are on the screen: after a row in alarm took the selection, the rows in
+    /// alarm among them, that one included, count as shown ([`App::follow_alarms`]).
     pub fn list_drawn(&mut self) {
         if !std::mem::take(&mut self.surfacing) {
             return;
@@ -721,6 +722,12 @@ pub mod tests {
         app
     }
 
+    /// The list drawn whole, as on a screen that holds it.
+    fn drawn(app: &mut App) {
+        (app.offset, app.page) = (0, app.rows.len());
+        app.list_drawn();
+    }
+
     /// Lets the pause after the last key run out.
     fn pause_over(app: &mut App) {
         app.key_at = app.key_at.and_then(|at| at.checked_sub(KEY_PAUSE));
@@ -739,6 +746,7 @@ pub mod tests {
         app.set_rows(long_list(Status::Waiting), 1002);
         assert_eq!(chosen(&app), Some("turn"));
         assert_eq!(app.offset, 0, "the list shows its top again");
+        drawn(&mut app);
 
         // You may move away from it: it stays where you put it.
         press(&mut app, KeyCode::End);
@@ -846,6 +854,31 @@ pub mod tests {
         assert_eq!(chosen(&app), Some("busy"));
     }
 
+    #[test]
+    fn a_row_counts_as_shown_once_the_list_draws_it() {
+        let mut app = App {
+            sort: Sort {
+                key: SortKey::Task,
+                reversed: false,
+            },
+            ..App::default()
+        };
+        app.set_rows(far_apart(Status::Working), 1000);
+        app.select(6);
+        app.set_rows(far_apart(Status::Waiting), 1001);
+        assert_eq!(chosen(&app), Some("aaa"));
+        // A terminal too small for the list draws none of it: the row keeps the
+        // selection, and the other one waits for its turn.
+        for now in 1002..1006 {
+            app.set_rows(far_apart(Status::Waiting), now);
+            assert_eq!(chosen(&app), Some("aaa"));
+        }
+        (app.offset, app.page) = (0, 5);
+        app.list_drawn();
+        app.set_rows(far_apart(Status::Waiting), 1006);
+        assert_eq!(chosen(&app), Some("zzz"));
+    }
+
     /// Two sessions that sort on both sides of twelve finished ones, sorted by task.
     fn far_apart(status: Status) -> Vec<Row> {
         let mut rows = long_list(Status::Done);
@@ -909,6 +942,12 @@ pub mod tests {
         app.list_drawn();
         app.set_rows(middle(Status::Waiting), 1002);
         assert_eq!(chosen(&app), Some("done05a"));
+        // Both have been shown: you may go elsewhere.
+        press(&mut app, KeyCode::End);
+        pause_over(&mut app);
+        app.set_rows(middle(Status::Waiting), 1003);
+        assert_ne!(chosen(&app), Some("done05a"));
+        assert_ne!(chosen(&app), Some("done05b"));
 
         // A row shown while it was at work takes the selection when it comes into alarm.
         let mut app = App::default();
