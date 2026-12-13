@@ -796,7 +796,28 @@ DISP_NOW=22760 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook
 check "дочерний агент спросил после прерванного хода: ждёт" "waiting/1" \
   "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
 swept 22765
-check "старый idle не стирает его запрос" "waiting/1" \
+check "старый idle не стирает его запрос и не заканчивает ход заново" "waiting/1/22757" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)/\(.done_at)"')"
+# A late hook of the stopped tool after the child asked: the turn of the session is
+# ended again, and the child's request stays; the session is done once the child goes
+# on.
+DISP_NOW=22766 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Bash\"}" "${QL[@]}"
+swept 22768
+check "поздний хук после запроса дочернего: запрос остаётся" "waiting/1/true" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)/\(.turn_over // false)"')"
+DISP_NOW=22769 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Read\",\"agent_id\":\"sub-q\",\"agent_type\":\"general-purpose\"}" "${QL[@]}"
+check "дочерний пошёл дальше: готово" "done/0" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
+# The child asks after Escape, before the sweep has read the report: the sweep ends the
+# turn of the session and keeps the request.
+DISP_NOW=22770 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"Ещё раз\"}" "${QL[@]}"
+reported 22 Idle claude-code 22775000
+DISP_NOW=22778 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Read\",\"agent_id\":\"sub-q\",\"agent_type\":\"general-purpose\"}" "${QL[@]}"
+swept 22780
+check "запрос дочернего до первого чтения idle: остаётся" "waiting/1/true" \
+  "$(field "claude-$CQL" '"\(.status)/\(.asks | length)/\(.turn_over // false)"')"
+DISP_NOW=22781 ev claude "{\"session_id\":\"$CQL\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Read\",\"agent_id\":\"sub-q\",\"agent_type\":\"general-purpose\"}" "${QL[@]}"
+check "и после дочернего — готово" "done/0" \
   "$(field "claude-$CQL" '"\(.status)/\(.asks | length)"')"
 # Another session comes to the pane while the sweep waits for the listing of zellij,
 # and the idle it reports as it starts is the last report: the turn of the old session

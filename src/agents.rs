@@ -268,7 +268,9 @@ fn own_turn_end(session: &Session, now: i64) -> Option<observe::TurnEnd> {
 /// the report of Claude Code or agy stopped with Escape ([`stopped_by`]). As in
 /// [`finish`], the record must be untouched since the sweep saw it, still at work in the
 /// same turn, and still one the end was read for (`still`, by the records as they are
-/// under the lock); without the lock nothing is written.
+/// under the lock); without the lock nothing is written. Escape stops the subagents of
+/// agy with its turn, but not the background agents of Claude Code: a request one of
+/// them made stays open ([`keep_child_asks`]).
 fn end_turn(
     store: &Store,
     settings: &Settings,
@@ -331,6 +333,18 @@ fn end_turn(
     if old.agent == antigravity::AGENT {
         // Escape stops the subagents of agy with its turn.
         antigravity::children_ended(&mut outcome.state);
+    } else if old.agent == "claude" && keep_child_asks(&old, &mut outcome.state) {
+        // The session waits on: the journal gets the status it is left in, and nothing
+        // when that is the one it had.
+        let status = outcome.state.status.as_str();
+        outcome.event = outcome
+            .event
+            .take()
+            .filter(|event| event.from != status)
+            .map(|mut event| {
+                event.to = status.to_string();
+                event
+            });
     }
     if store::write_session(file, &outcome.state).is_err() {
         return;
@@ -342,6 +356,30 @@ fn end_turn(
     if let Some(note) = &outcome.note {
         notify::send(note, settings);
     }
+}
+
+/// Keeps in `state`, the session `old` after its turn was stopped with Escape, the
+/// requests of its child agents. Escape stops the turn of Claude Code itself, and its
+/// background agents go on: a request one of them made, before the end was read or
+/// after it, still needs an answer. The session then waits for it with its own turn
+/// over (`Session::turn_over`), as after a `Stop` with a request open, and is done once
+/// the child goes on. The request of the session itself is gone: Escape declines it.
+/// Returns whether a request was kept.
+fn keep_child_asks(old: &Session, state: &mut Session) -> bool {
+    let asks: indexmap::IndexMap<String, String> = old
+        .asks
+        .iter()
+        .filter(|(thread, _)| !thread.is_empty())
+        .map(|(thread, asked)| (thread.clone(), asked.clone()))
+        .collect();
+    let Some(asked) = asks.values().last().cloned() else {
+        return false;
+    };
+    state.asks = asks;
+    state.status = Status::Waiting;
+    state.detail = asked;
+    state.turn_over = true;
+    true
 }
 
 /// What a turn of Codex that failed shows: for a spent usage limit, until when it is
@@ -2291,6 +2329,61 @@ mod tests {
             store::read_session(&file).unwrap_or_default().status,
             Status::Working
         );
+
+        // A background agent of Claude Code asked, and Escape stopped the turn of the
+        // session itself: the agent's request stays, the session's own is declined.
+        let file = store.session_file("claude", "p41-child");
+        let mut seen = claude_working("p41-child");
+        seen.place = "zellij:dev#9".to_string();
+        seen.status = Status::Waiting;
+        seen.asks
+            .insert(String::new(), "permission: Bash".to_string());
+        seen.asks
+            .insert("child-1".to_string(), "permission for x: Read".to_string());
+        assert!(store::write_session(&file, &seen).is_ok());
+        end_turn(
+            &store,
+            &settings,
+            &file,
+            &seen,
+            &observe::TurnEnd::Aborted,
+            1005,
+            &|old: &Session| stoppable(old, &store.all()),
+        );
+        let waits = store::read_session(&file).unwrap_or_default();
+        assert_eq!(
+            (waits.status, waits.turn_over, waits.done_at),
+            (Status::Waiting, true, Some(1005))
+        );
+        assert_eq!(waits.asks.keys().collect::<Vec<_>>(), ["child-1"]);
+        assert_eq!(waits.detail, "permission for x: Read");
+        // It waited before and waits on: the journal gets no change.
+        let journal = |store: &Store| {
+            fs::read_to_string(store.paths.events())
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("p41-child"))
+                .count()
+        };
+        assert_eq!(journal(&store), 0);
+        // Without a request of a child agent the turn is simply interrupted.
+        seen.asks.shift_remove("child-1");
+        assert!(store::write_session(&file, &seen).is_ok());
+        end_turn(
+            &store,
+            &settings,
+            &file,
+            &seen,
+            &observe::TurnEnd::Aborted,
+            1005,
+            &|old: &Session| stoppable(old, &store.all()),
+        );
+        let done = store::read_session(&file).unwrap_or_default();
+        assert_eq!(
+            (done.status, done.asks.len(), done.turn_over),
+            (Status::Done, 0, false)
+        );
+        assert_eq!(journal(&store), 1);
     }
 
     #[test]
