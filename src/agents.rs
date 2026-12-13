@@ -62,13 +62,14 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
         .cloned()
         .collect();
     // zellij is read before anything else, all at once: the panes of agy sessions, and
-    // what the programs reported in the panes of sessions that wait for an answer.
+    // what the programs reported in the panes of sessions that wait for an answer or
+    // may have been stopped with Escape.
     let looked: HashSet<String> = open
         .iter()
         .filter(|(_, session)| watched(session, &all))
         .map(|(_, session)| session.place.clone())
         .collect();
-    let (screens, reports) = read_zellij(looked, asking(&open, &all));
+    let (screens, reports) = read_zellij(looked, reported(&open, &all));
     // The commands of Claude Code sessions that wait for an answer are looked for in
     // `/proc`, once for the sweep.
     let commands = open
@@ -85,9 +86,23 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
     } else {
         observe::codex_children(&codex_home.join("sessions"), &parents, now, stale)
     };
+    let now_ms = now * 1000;
     for (file, session) in open {
         let report =
             panes::target(&session.place).and_then(|(zellij, pane)| reports.get(zellij)?.get(pane));
+        if report
+            .is_some_and(|report| stoppable(&session, &all) && stopped_by(&session, report, now_ms))
+        {
+            end_turn(
+                store,
+                settings,
+                &file,
+                &session,
+                &observe::TurnEnd::Aborted,
+                now,
+            );
+            continue;
+        }
         if report.is_some_and(|report| answerable(&session, &all) && answered_by(&session, report))
         {
             take_answer(store, &file, &session, now, &|old: &Session| {
@@ -243,12 +258,13 @@ fn own_turn_end(session: &Session, now: i64) -> Option<observe::TurnEnd> {
     observe::codex_turn_end(Path::new(rollout), &session.turn_id)
 }
 
-/// Ends the turn of Codex session `seen` as its rollout shows it ended (`end`), with the
-/// status and the notification that the hook would have given: a turn that failed with
-/// an error is "failed", with what went wrong; one that completed is "done"; one that
-/// was aborted is interrupted. As in [`finish`], the record must be untouched since the
-/// sweep saw it, still at work in the same turn, and without the lock nothing is
-/// written.
+/// Ends the turn of session `seen` as it ended with no hook (`end`), with the status and
+/// the notification that the hook would have given: a turn that failed with an error is
+/// "failed", with what went wrong; one that completed is "done"; one that was aborted is
+/// interrupted. The end is read from the rollout of Codex ([`own_turn_end`]), or from
+/// the report of Claude Code or agy stopped with Escape ([`stopped_by`]). As in
+/// [`finish`], the record must be untouched since the sweep saw it, still at work in the
+/// same turn, and without the lock nothing is written.
 fn end_turn(
     store: &Store,
     settings: &Settings,
@@ -305,7 +321,11 @@ fn end_turn(
             Action::Fail
         }
     };
-    let outcome = hook::step(Some(&old), &payload, action, &ctx);
+    let mut outcome = hook::step(Some(&old), &payload, action, &ctx);
+    if old.agent == antigravity::AGENT {
+        // Escape stops the subagents of agy with its turn.
+        antigravity::children_ended(&mut outcome.state);
+    }
     if store::write_session(file, &outcome.state).is_err() {
         return;
     }
@@ -560,10 +580,13 @@ fn read_zellij(places: HashSet<String>, zellijs: HashSet<String>) -> ZellijReads
 /// reported (`panes::reports_until`), one for each: those with a pane of a session that
 /// waits for an answer to its request, whether the report tells the answer
 /// ([`answerable`]) or the commands do ([`answerable_by_command`]), since a report of
-/// `blocked` outweighs the commands ([`still_blocked`]).
-fn asking(open: &[(PathBuf, Session)], all: &[(PathBuf, Session)]) -> HashSet<String> {
+/// `blocked` outweighs the commands ([`still_blocked`]); and those with a pane of a
+/// session at work whose report tells a turn stopped with Escape ([`stoppable`]).
+fn reported(open: &[(PathBuf, Session)], all: &[(PathBuf, Session)]) -> HashSet<String> {
     open.iter()
-        .filter(|(_, session)| answerable(session, all) || answerable_by_command(session))
+        .filter(|(_, session)| {
+            answerable(session, all) || answerable_by_command(session) || stoppable(session, all)
+        })
         .filter_map(|(_, session)| panes::target(&session.place))
         .map(|(zellij, _)| zellij.to_string())
         .collect()
@@ -580,6 +603,50 @@ fn reporting_app(agent: &str) -> Option<&'static str> {
         "claude" => Some("claude-code"),
         _ => None,
     }
+}
+
+/// The name that the program of `agent` gives itself in its reports, for the agents
+/// whose report of `idle` in the middle of a turn tells that you stopped the turn with
+/// Escape: Claude Code 2.1 and Antigravity CLI 1.5, as seen live. Neither runs a hook
+/// then, and the record would stay at work. Codex writes the end of an aborted turn to
+/// its rollout ([`own_turn_end`]).
+fn stopping_app(agent: &str) -> Option<&'static str> {
+    match agent {
+        "claude" => Some("claude-code"),
+        antigravity::AGENT => Some("antigravity"),
+        _ => None,
+    }
+}
+
+/// How long, in milliseconds, a report of `idle` must have been the last one before the
+/// sweep takes the turn for stopped ([`stopped_by`]): agy reports `idle` for half a
+/// second as a turn begins, and `working` after it.
+const IDLE_SETTLE_MS: i64 = 2_000;
+
+/// Whether the sweep reads the report of the program in the pane of `session` for a turn
+/// you stopped: a session of an agent whose reports tell it ([`stopping_app`]), at work
+/// (working, or waiting for you), in a zellij pane that shows it ([`in_front`]).
+fn stoppable(session: &Session, all: &[(PathBuf, Session)]) -> bool {
+    stopping_app(&session.agent).is_some()
+        && matches!(session.status, Status::Working | Status::Waiting)
+        && !session.ended
+        && panes::target(&session.place).is_some()
+        && in_front(session, all)
+}
+
+/// Whether `report`, the last report of the program in the pane of the session `seen`
+/// at work, shows that you stopped its turn with Escape: the agent itself reports
+/// `idle`, received in a later second than the last change of the record
+/// (`Session::updated`), and has kept it for `IDLE_SETTLE_MS` by `now_ms`. A turn that
+/// ends well reports `done`, and one that waits for you `blocked`; Escape on a request
+/// stops the turn as well. The `idle` that agy reports as a turn begins comes in the
+/// second of its hook, and `working` replaces it at once. Escape within the second of
+/// the last hook is missed: the record stays at work, as before.
+fn stopped_by(seen: &Session, report: &panes::Report, now_ms: i64) -> bool {
+    stopping_app(&seen.agent) == Some(report.app.as_str())
+        && report.state == "idle"
+        && report.at_ms >= (seen.updated + 1) * 1000
+        && now_ms - report.at_ms >= IDLE_SETTLE_MS
 }
 
 /// Whether `session` waits for an answer to its own request alone, the one the sweep
@@ -2024,10 +2091,139 @@ mod tests {
             (PathBuf::from("b.json"), bystander),
         ];
         assert!(!answerable(&seen, &all));
-        assert_eq!(asking(&all, &all), HashSet::from(["dev".to_string()]));
+        assert_eq!(reported(&all, &all), HashSet::from(["dev".to_string()]));
         seen.asked_command = None;
         let all = vec![(PathBuf::from("a.json"), seen.clone()), all[1].clone()];
-        assert!(asking(&all, &all).is_empty());
+        assert!(reported(&all, &all).is_empty());
+    }
+
+    /// A Claude Code session at work in pane `dev#3`, its record last changed in second
+    /// 1000.
+    fn claude_working(id: &str) -> Session {
+        let mut session = codex_waiting(id);
+        session.agent = "claude".to_string();
+        session.status = Status::Working;
+        session.turn_id.clear();
+        session.asks.clear();
+        session.ask_turns.clear();
+        session.asked_ms = None;
+        session
+    }
+
+    #[test]
+    fn an_idle_report_in_the_middle_of_a_turn_tells_it_stopped() {
+        let seen = claude_working("p41-esc");
+        let stopped = |seen: &Session, state: &str, app: &str, at: i64, now: i64| {
+            stopped_by(seen, &report(state, app, at), now)
+        };
+        assert!(stopped(&seen, "idle", "claude-code", 1_001_000, 1_003_000));
+        // In the second of the last change of the record: agy reports idle as a turn
+        // begins, and the hook that began it came in that second.
+        assert!(!stopped(&seen, "idle", "claude-code", 1_000_999, 1_010_000));
+        // Not kept for long enough yet: working may replace it.
+        assert!(!stopped(&seen, "idle", "claude-code", 1_001_000, 1_002_999));
+        for state in ["working", "done", "blocked", "error"] {
+            assert!(!stopped(&seen, state, "claude-code", 1_001_000, 1_010_000));
+        }
+        // The report of another program in the pane.
+        assert!(!stopped(&seen, "idle", "antigravity", 1_001_000, 1_010_000));
+        assert!(!stopped(&seen, "idle", "", 1_001_000, 1_010_000));
+
+        let mut agy = seen.clone();
+        agy.agent = antigravity::AGENT.to_string();
+        assert!(stopped(&agy, "idle", "antigravity", 1_001_000, 1_003_000));
+        assert!(!stopped(&agy, "idle", "claude-code", 1_001_000, 1_003_000));
+        // Codex writes an aborted turn to its rollout.
+        let mut codex = seen.clone();
+        codex.agent = "codex".to_string();
+        assert!(!stopped(&codex, "idle", "codex", 1_001_000, 1_003_000));
+    }
+
+    #[test]
+    fn a_session_at_work_in_front_of_its_pane_is_watched_for_escape() {
+        let seen = claude_working("p41-front");
+        let alone = |session: &Session| vec![(PathBuf::from("a.json"), session.clone())];
+        let watched = |change: &dyn Fn(&mut Session)| {
+            let mut session = seen.clone();
+            change(&mut session);
+            stoppable(&session, &alone(&session))
+        };
+        assert!(watched(&|_| {}));
+        assert!(watched(&|s| s.status = Status::Waiting));
+        assert!(watched(&|s| s.agent = antigravity::AGENT.to_string()));
+        for status in [Status::Idle, Status::Done, Status::Error] {
+            assert!(!watched(&|s| s.status = status));
+        }
+        assert!(!watched(&|s| s.ended = true));
+        assert!(!watched(&|s| s.place = "vscode".to_string()));
+        assert!(!watched(&|s| s.agent = "codex".to_string()));
+
+        // Another open session in the pane: the report may be its own.
+        let mut other = seen.clone();
+        other.session_id = "p41-other".to_string();
+        let both = vec![
+            (PathBuf::from("a.json"), seen.clone()),
+            (PathBuf::from("b.json"), other),
+        ];
+        assert!(!stoppable(&seen, &both));
+
+        // The listing of its zellij is read for it.
+        assert_eq!(
+            reported(&alone(&seen), &alone(&seen)),
+            HashSet::from(["dev".to_string()])
+        );
+        let mut done = seen.clone();
+        done.status = Status::Done;
+        assert!(reported(&alone(&done), &alone(&done)).is_empty());
+    }
+
+    #[test]
+    fn a_turn_stopped_with_escape_ends_as_interrupted() {
+        let scratch = Scratch::new("escape");
+        let (store, settings) = scratch.store();
+        let file = store.session_file("agy", "p41-agy");
+        let mut seen = claude_working("p41-agy");
+        seen.agent = antigravity::AGENT.to_string();
+        seen.agents.push(SubAgent {
+            id: "c1".to_string(),
+            running: true,
+            ..SubAgent::default()
+        });
+        assert!(store::write_session(&file, &seen).is_ok());
+        end_turn(
+            &store,
+            &settings,
+            &file,
+            &seen,
+            &observe::TurnEnd::Aborted,
+            1005,
+        );
+        let ended = store::read_session(&file).unwrap_or_default();
+        assert_eq!(ended.status, Status::Done);
+        assert_eq!(
+            ended.detail,
+            tr!("turn interrupted", "ход прерван", "хід перервано")
+        );
+        // Escape stops the subagents with the turn.
+        assert!(!ended.agents.iter().any(|agent| agent.running));
+        assert!(!ended.accepted);
+
+        // A record changed since the sweep read it is left alone.
+        let mut newer = seen.clone();
+        newer.rev += 1;
+        assert!(store::write_session(&file, &newer).is_ok());
+        end_turn(
+            &store,
+            &settings,
+            &file,
+            &seen,
+            &observe::TurnEnd::Aborted,
+            1005,
+        );
+        assert_eq!(
+            store::read_session(&file).unwrap_or_default().status,
+            Status::Working
+        );
     }
 
     #[test]

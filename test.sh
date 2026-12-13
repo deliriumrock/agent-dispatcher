@@ -760,6 +760,25 @@ if [ -r /proc/uptime ]; then
   touch "$T/fc-$CQL/stop"
   wait "$AGENT" 2>/dev/null
 fi
+# Escape stops a turn of Claude Code with no hook: it reports idle at once. The sweep
+# takes it once the report has stayed for two seconds, and only if it came after the
+# second of the last change of the record (here 22731, the answer).
+reported 22 Idle claude-code 22731500
+swept 22740
+check "idle в секунду последней записи: работает" "working" "$(field "claude-$CQL" .status)"
+reported 22 Idle claude-code 22750000
+swept 22751
+check "idle держится меньше двух секунд: работает" "working" "$(field "claude-$CQL" .status)"
+before="$(wc -l <"$NOTES")"
+swept 22752
+settle
+check "Claude прерван Escape, сообщает idle: ход прерван" "done/ход прерван" \
+  "$(field "claude-$CQL" '"\(.status)/\(.detail)"')"
+check "и без уведомления" "$before" "$(wc -l <"$NOTES")"
+# Codex writes an aborted turn to its rollout: its idle is not read.
+reported 21 Idle codex 22750000
+swept 22760
+check "idle Codex не прерывает его ход" "working" "$(field "codex-$CQ" .status)"
 
 echo "== 17. Claude: ход ждёт фоновую команду"
 # Claude Code lists the background tasks at the end of a turn: when they finish, it goes on
@@ -862,6 +881,17 @@ check "agy: пока молчание короче порога, ход ждёт
 DISP_NOW=$(($(date +%s) + 120)) "$DISP" ls >/dev/null
 settle
 check "agy: молчание дольше порога — ход окончен сверкой" "done" "$(field "agy-$AG" .status)"
+# Escape in the middle of a command: agy 1.5 runs no hook and reports idle (section 16
+# has the stand-in zellij). As a turn begins it reports idle for half a second, in the
+# second of the hook, and then working.
+ag 30800 PreInvocation '"invocationNum":0'
+reported 5 Idle antigravity 30800200
+swept 30805
+check "agy: idle в начале хода — не прерывание" "working" "$(field "agy-$AG" .status)"
+reported 5 Idle antigravity 30810000
+swept 30813
+settle
+check "agy: Escape, сообщает idle — ход прерван" "done/ход прерван" "$(field "agy-$AG" '"\(.status)/\(.detail)"')"
 # The Antigravity app keeps its transcripts apart from the CLI: such a session has no pane.
 AGA="0c1d2e3f-0000-4000-8000-00000000a6f3"
 printf '{"conversationId":"%s","cwd":"%s","transcriptPath":"%s/.gemini/antigravity/brain/%s/transcript_full.jsonl","hookEventName":"PreInvocation","lastUserInput":"x"}' \
