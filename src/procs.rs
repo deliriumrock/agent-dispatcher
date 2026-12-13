@@ -321,15 +321,14 @@ impl Procs {
     /// Whether Claude Code session `sid` started the Bash command with the digest `digest`
     /// ([`command_digest`]) after `since`, unix milliseconds, and it still runs: a shell of
     /// the session ([`Self::claude_shells`]) that loads the snapshot of the settings first
-    /// and runs that very command with `eval` ([`claude_evals`]). Claude Code runs its
+    /// and runs that very command with `eval` ([`claude_eval`]). Claude Code runs its
     /// hooks in shells with the same environment, but without the snapshot, and its other
     /// commands have other text. `false` without `/proc` or `/proc/uptime`.
     pub fn claude_command_after(&self, sid: &str, since: i64, digest: &str) -> bool {
         self.claude_shells(sid)
             .filter(|proc| {
-                claude_evals(&self.cmdline(proc.pid))
-                    .iter()
-                    .any(|command| command_digest(command) == digest)
+                claude_eval(&self.cmdline(proc.pid))
+                    .is_some_and(|command| command_digest(&command) == digest)
             })
             .filter_map(|proc| self.unix_start_ms(proc))
             .any(|started| started > since)
@@ -488,20 +487,107 @@ fn shell_script(args: &[String]) -> Option<&String> {
         })
 }
 
-/// The commands that `args` runs if it is the shell in which Claude Code runs a Bash
+/// The command that `args` runs if it is the shell in which Claude Code runs a Bash
 /// command: one that loads the snapshot of the settings (`…/shell-snapshots/snapshot-…`),
-/// then runs the command word for word with `eval '…'`. Each `eval` of the script gives
-/// one, with its quotes resolved ([`shell_word`]); another program gives none.
-fn claude_evals(args: &[String]) -> Vec<String> {
-    shell_script(args)
-        .filter(|script| script.contains("/shell-snapshots/snapshot-"))
-        .map(|script| {
-            script
-                .match_indices(" eval ")
-                .map(|(at, eval)| shell_word(&script[at + eval.len()..]))
-                .collect()
-        })
-        .unwrap_or_default()
+/// then runs the command word for word with `… && eval '…'`. That `eval` is the only
+/// unquoted one that starts a command at the top level of the script (Claude Code quotes
+/// the one before it, `'eval'`), and it takes one word, read whole ([`shell_tokens`]): an
+/// `eval` in the text of the command is part of that word. `None` for another program,
+/// and for a script that does not read so for sure, which leaves the request to its hook.
+fn claude_eval(args: &[String]) -> Option<String> {
+    let script =
+        shell_script(args).filter(|script| script.contains("/shell-snapshots/snapshot-"))?;
+    let tokens = shell_tokens(script)?;
+    let starts = |at: usize| at == 0 || matches!(tokens[at - 1], Token::Op(_));
+    let evals: Vec<usize> = (0..tokens.len())
+        .filter(|&at| starts(at))
+        .filter(|&at| matches!(&tokens[at], Token::Word { text, quoted: false } if text == "eval"))
+        .collect();
+    let [at] = evals[..] else {
+        return None;
+    };
+    match (tokens.get(at + 1), tokens.get(at + 2)) {
+        (Some(Token::Word { text, .. }), None | Some(Token::Op(_))) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// A token of a shell script at its top level ([`shell_tokens`]).
+#[derive(Debug, PartialEq)]
+enum Token {
+    /// A word with its quotes resolved; `quoted` when any of it was quoted or escaped.
+    Word { text: String, quoted: bool },
+    /// An operator character: `&`, `|`, `;`, `<`, `>`, `(`, `)`, or a line break.
+    Op(char),
+}
+
+/// Splits a shell script into words and operators at its top level, the way the shell
+/// reads the quoting Claude Code uses: single quotes, double quotes with their escapes,
+/// backslashes, comments. `None` for a script it cannot read for sure: a quote left open,
+/// a backslash at the end, or a command substitution or a `${…}` expansion outside single
+/// quotes, whose own quotes it would read wrong.
+fn shell_tokens(script: &str) -> Option<Vec<Token>> {
+    let mut tokens = Vec::new();
+    let mut word: Option<(String, bool)> = None;
+    let mut chars = script.chars().peekable();
+    let end = |word: &mut Option<(String, bool)>, tokens: &mut Vec<Token>| {
+        if let Some((text, quoted)) = word.take() {
+            tokens.push(Token::Word { text, quoted });
+        }
+    };
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' => end(&mut word, &mut tokens),
+            '&' | '|' | ';' | '<' | '>' | '(' | ')' | '\n' => {
+                end(&mut word, &mut tokens);
+                tokens.push(Token::Op(ch));
+            }
+            '#' if word.is_none() => while chars.next_if(|next| *next != '\n').is_some() {},
+            '\'' => {
+                let (text, quoted) = word.get_or_insert_with(Default::default);
+                *quoted = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        other => text.push(other),
+                    }
+                }
+            }
+            '"' => {
+                let (text, quoted) = word.get_or_insert_with(Default::default);
+                *quoted = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            '\n' => {}
+                            escaped @ ('$' | '`' | '"' | '\\') => text.push(escaped),
+                            other => {
+                                text.push('\\');
+                                text.push(other);
+                            }
+                        },
+                        '`' => return None,
+                        '$' if matches!(chars.peek(), Some('(' | '{')) => return None,
+                        other => text.push(other),
+                    }
+                }
+            }
+            '\\' => match chars.next()? {
+                '\n' => {}
+                escaped => {
+                    let (text, quoted) = word.get_or_insert_with(Default::default);
+                    *quoted = true;
+                    text.push(escaped);
+                }
+            },
+            '`' => return None,
+            '$' if matches!(chars.peek(), Some('(' | '{')) => return None,
+            other => word.get_or_insert_with(Default::default).0.push(other),
+        }
+    }
+    end(&mut word, &mut tokens);
+    Some(tokens)
 }
 
 /// A digest of a Bash command, the same for the command in a permission request of Claude
@@ -723,29 +809,79 @@ mod tests {
         assert!(!coarse.claude_command_after("s1", 0, &cargo));
     }
 
+    /// The script in which Claude Code 2.1 runs a Bash command, as seen live, with `CMD`
+    /// for the command quoted for `eval`.
+    const CLAUDE_WRAPPER: &str = concat!(
+        r#"source /home/u/.claude/shell-snapshots/snapshot-zsh-1797158618947-e5yopq.sh "#,
+        r#"2>/dev/null || true && \builtin setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL "#,
+        r#"NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST NO_RC_QUOTES NO_EQUALS 2>/dev/null || true "#,
+        r#"&& { \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null "#,
+        r#"2>&1 || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- "#,
+        r#"'unsetenv'; } >/dev/null 2>&1 || true && { 'eval' 'case "#,
+        r#"":${LD_LIBRARY_PATH:-/}:" in *[:\;[:cntrl:]][!/]*) "#,
+        r#"__cc_lib_rest="${LD_LIBRARY_PATH}:"; __cc_lib_kept=; __cc_lib_drop=; while :; "#,
+        r#"do case "$__cc_lib_rest" in '"'"''"'"') break;; esac; "#,
+        r#"__cc_lib_size=${#__cc_lib_rest}; "#,
+        r#"__cc_lib_entry="${__cc_lib_rest%%[:;[:cntrl:]]*}"; "#,
+        r#"__cc_lib_rest="${__cc_lib_rest#"$__cc_lib_entry"?}"; case $((${#__cc_lib_rest} "#,
+        r#"< __cc_lib_size)) in 0*) __cc_lib_drop=1; break;; esac; case "$__cc_lib_entry" "#,
+        r#"in "#,
+        r#"/*|'"'"'$ORIGIN'"'"'|'"'"'$ORIGIN/'"'"'*|'"'"'${ORIGIN}'"'"'|'"'"'${ORIGIN}/'"'"'*) "#,
+        r#"__cc_lib_kept="${__cc_lib_kept:+${__cc_lib_kept}:}$__cc_lib_entry";; *) "#,
+        r#"__cc_lib_drop=1;; esac; done; case "$__cc_lib_drop" in '"'"''"'"') ;; *) ( "#,
+        r#"LD_LIBRARY_PATH= ) 2>/dev/null && "#,
+        r#"LD_LIBRARY_PATH="${__cc_lib_kept:-/dev/null/none}";; esac; unset -v "#,
+        r#"__cc_lib_rest __cc_lib_kept __cc_lib_entry __cc_lib_size __cc_lib_drop;; esac' "#,
+        r#"2>/dev/null || :; } && eval 'CMD' < /dev/null && pwd -P >| /tmp/claude-1-cwd"#,
+    );
+
+    /// The command line of the shell in which Claude Code runs `command`.
+    fn wrapped(command: &str) -> Vec<String> {
+        let script = CLAUDE_WRAPPER.replace("CMD", &command.replace('\'', "'\"'\"'"));
+        vec!["/usr/bin/zsh".to_string(), "-c".to_string(), script]
+    }
+
     #[test]
     fn the_command_claude_code_runs_is_read_word_for_word() {
-        // As Claude Code 2.1 wraps a command: a heredoc, quotes and `$` stay as they are,
-        // and an `eval` of its own before the command gives nothing that matters.
-        let command = "cat <<'EOF' >/dev/null\na 'b' \"$HOME\"\nEOF";
-        let script = format!(
-            "source /h/.claude/shell-snapshots/snapshot-zsh-1.sh 2>/dev/null || true && \
-             {{ 'eval' 'case x in esac' 2>/dev/null || :; }} && eval '{}' \
-             && pwd -P >| /tmp/claude-1e11-cwd",
-            command.replace('\'', "'\"'\"'")
-        );
-        let shell = |script: &str| {
-            vec![
-                "/usr/bin/zsh".to_string(),
-                "-c".to_string(),
-                script.to_string(),
-            ]
-        };
-        assert!(claude_evals(&shell(&script)).contains(&command.to_string()));
+        // A heredoc, quotes, `$` and backquotes stay as they are; the `'eval'` before the
+        // command is quoted.
+        let heredoc = "cat <<'EOF' >/dev/null\na 'b' \"$HOME\" `x` $(y)\nEOF";
+        assert_eq!(claude_eval(&wrapped(heredoc)).as_deref(), Some(heredoc));
+        // An `eval` in the text of the command is part of it (the review of PR #43).
+        let tutorial = "printf 'Example: eval \"printf ready\" in a tutorial\\n'; sleep 300";
+        assert_eq!(claude_eval(&wrapped(tutorial)).as_deref(), Some(tutorial));
+        let nested = "eval \"printf ready\"";
+        assert_eq!(claude_eval(&wrapped(nested)).as_deref(), Some(nested));
         // Without the snapshot, a hook say, or not a shell.
-        assert!(claude_evals(&shell(&script.replace("shell-snapshots", "x"))).is_empty());
-        let tool = vec!["eval".to_string(), "-c".to_string(), script];
-        assert!(claude_evals(&tool).is_empty());
+        let mut hook = wrapped("make");
+        hook[2] = hook[2].replace("shell-snapshots", "x");
+        assert_eq!(claude_eval(&hook), None);
+        let mut tool = wrapped("make");
+        tool[0] = "eval".to_string();
+        assert_eq!(claude_eval(&tool), None);
+        // Scripts not read for sure: a second unquoted `eval` that starts a command, an
+        // `eval` of two words, a quote left open, a substitution outside single quotes.
+        let shell = |tail: &str| {
+            let script = format!("source /h/.claude/shell-snapshots/snapshot-zsh-1.sh {tail}");
+            vec!["zsh".to_string(), "-c".to_string(), script]
+        };
+        assert_eq!(
+            claude_eval(&shell("&& eval 'make'")).as_deref(),
+            Some("make")
+        );
+        assert_eq!(
+            claude_eval(&shell("&& echo eval x && eval 'make'")).as_deref(),
+            Some("make")
+        );
+        assert_eq!(
+            claude_eval(&shell("&& 'eval' 'a' && eval 'make'")).as_deref(),
+            Some("make")
+        );
+        assert_eq!(claude_eval(&shell("&& eval 'a' && eval 'make'")), None);
+        assert_eq!(claude_eval(&shell("&& eval 'make' x")), None);
+        assert_eq!(claude_eval(&shell("&& eval 'make")), None);
+        assert_eq!(claude_eval(&shell("$(x) && eval 'make'")), None);
+        assert_eq!(claude_eval(&shell("&& eval")), None);
         // FNV-1a, fixed; the white space around the command does not count.
         assert_eq!(command_digest(""), "cbf29ce484222325");
         assert_eq!(command_digest("a"), "af63dc4c8601ec8c");
@@ -1027,5 +1163,38 @@ mod tests {
             "echo \"hi\""
         );
         assert_eq!(shell_word("'a'\"'\"'b' c"), "a'b");
+    }
+
+    #[test]
+    fn a_script_is_split_at_its_top_level() {
+        let word = |text: &str, quoted: bool| Token::Word {
+            text: text.to_string(),
+            quoted,
+        };
+        assert_eq!(
+            shell_tokens("a\\ b \"c\\\"d\\x\\$\" 'e'\"f\"&&g # h\ni\\\nj a#b ''"),
+            Some(vec![
+                word("a b", true),
+                word("c\"d\\x$", true),
+                word("ef", true),
+                Token::Op('&'),
+                Token::Op('&'),
+                word("g", false),
+                Token::Op('\n'),
+                word("ij", false),
+                word("a#b", false),
+                word("", true),
+            ])
+        );
+        assert_eq!(
+            shell_tokens("$x \"$x\""),
+            Some(vec![word("$x", false), word("$x", true)])
+        );
+        // What it cannot read for sure.
+        for script in [
+            "'a", "\"a", "a\\", "`x`", "$(x)", "${x}", "\"$(x)\"", "\"${x}\"", "\"`x`\"",
+        ] {
+            assert_eq!(shell_tokens(script), None, "{script}");
+        }
     }
 }

@@ -505,6 +505,14 @@ if [ -r /proc/uptime ]; then
   DISP_NOW= "$DISP" ls >/dev/null
   check "разрешение дано, Claude запустил одобренную команду: работает, запрос закрыт" "working/0" \
     "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
+  # Another command only mentions an `eval` of the command asked for: Claude Code quotes
+  # its whole text for its own `eval`, and the mention is part of it.
+  sa PostToolUse '"tool_name":"Bash"'
+  sa PermissionRequest '"tool_name":"Bash","tool_input":{"command":"sleep 306; true"}'
+  ran "$T/fc-$SA" "sleep 307" 'sleep 307; : eval "sleep 306; true" here'
+  DISP_NOW= "$DISP" ls >/dev/null
+  check "другая команда лишь упоминает eval запрошенной: ждёт" "waiting/1" \
+    "$(field "claude-$SA" '"\(.status)/\(.asks | length)"')"
   touch "$T/fc-$SA/stop"
   wait "$AGENT" 2>/dev/null
 fi
