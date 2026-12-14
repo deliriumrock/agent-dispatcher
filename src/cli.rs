@@ -466,13 +466,19 @@ pub fn yes(args: &[String]) -> u8 {
 /// once the focus has left it.
 pub const SAY_FOCUSED: u8 = 3;
 
-/// Exit code of `disp say` when the agent is not done yet or the list is busy: try again
+/// Exit code of `disp say` when the agent is not done yet, the session changed while it
+/// was looked at, the list is busy or zellij did not answer: nothing was typed, try again
 /// later.
 pub const SAY_BUSY: u8 = 4;
 
+/// Exit code of `disp say` when the text was pasted but the Enter did not go or is not
+/// confirmed: the text may wait in the prompt, and calling again could add it twice.
+pub const SAY_UNSENT: u8 = 5;
+
 /// `disp say <id> <text>`: type a message into the zellij pane of an agent that has
-/// finished its turn, then press Enter. Only for one session. Exit codes: 0 typed, 1
-/// impossible, 2 usage, [`SAY_FOCUSED`] and [`SAY_BUSY`] for "try again later".
+/// finished its turn, then press Enter. Only for one session. Exit codes: 0 sent, 1
+/// impossible, 2 usage, [`SAY_FOCUSED`] and [`SAY_BUSY`] for "nothing typed, try again
+/// later", [`SAY_UNSENT`] for "typed, not sent".
 pub fn say(args: &[String]) -> u8 {
     let usage = || {
         warn(t!(
@@ -533,6 +539,7 @@ pub fn say(args: &[String]) -> u8 {
                 panes::Refusal::Cannot(_) => 1,
                 panes::Refusal::Focused(_) => SAY_FOCUSED,
                 panes::Refusal::Busy(_) => SAY_BUSY,
+                panes::Refusal::Unsent(_) => SAY_UNSENT,
             }
         }
     }
@@ -1171,7 +1178,7 @@ pub fn usage() -> String {
   disp yes <id>      answer a waiting agent “yes”: Enter in its zellij pane
   disp say <id> <text>     type a message to an agent that has finished its turn,
                      into its zellij pane, and press Enter; not into a pane in
-                     focus (exit code 3) nor to a busy agent (4)
+                     focus (exit code 3) nor to a busy agent (4); 5: typed, not sent
   disp name <id> <text>    give the row a clear name
   disp log [N]       status journal: what happened while you were away
   disp gc [days]     delete removed and empty records older than N days (7)
@@ -1211,7 +1218,7 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
   disp yes <id>      ответить ждущему агенту «да»: Enter в его панели zellij
   disp say <id> <текст>    напечатать сообщение агенту, закончившему ход, в его
                      панели zellij и нажать Enter; не в панель в фокусе
-                     (код выхода 3) и не занятому агенту (4)
+                     (код выхода 3) и не занятому агенту (4); 5: напечатано, не отправлено
   disp name <id> <текст>   дать строке понятное название
   disp log [N]       журнал смен статуса: что происходило, пока тебя не было
   disp gc [дней]     удалить убранные и пустые записи старше N дней (7)
@@ -1251,7 +1258,7 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
   disp yes <id>      відповісти агентові, що чекає, «так»: Enter у його панелі zellij
   disp say <id> <текст>    надрукувати повідомлення агентові, що закінчив хід, у його
                      панелі zellij і натиснути Enter; не в панель у фокусі
-                     (код виходу 3) і не зайнятому агентові (4)
+                     (код виходу 3) і не зайнятому агентові (4); 5: надруковано, не надіслано
   disp name <id> <текст>   дати рядку зрозумілу назву
   disp log [N]       журнал змін статусу: що відбувалося, поки тебе не було
   disp gc [днів]     видалити прибрані й порожні записи, старші за N днів (7)

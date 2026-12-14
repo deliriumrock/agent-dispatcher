@@ -1342,31 +1342,52 @@ has "install agy: объясняет, что делать" "уже есть ху
 
 echo "== 19. disp say: сообщение агенту, закончившему ход"
 # The postman wakes an agent by typing a fixed sentence into its pane. The stand-in
-# zellij lists the panes and the clients from files and records what it is asked.
+# zellij lists the sessions, the panes and the clients from files, records what it is
+# asked, and runs a one-shot script of the test at a chosen step (on-sessions,
+# on-panes, on-paste) to play what happens meanwhile.
 SZ="$T/sayzj"
 mkdir -p "$SZ"
 cat >"$SZ/zellij" <<EOF
 #!/bin/sh
 echo "\$*" >>"$SZ/calls"
-[ "\$1" = list-sessions ] && { echo main; exit 0; }
+once() { [ -x "$SZ/\$1" ] && { mv "$SZ/\$1" "$SZ/\$1.ran"; "$SZ/\$1.ran"; }; }
+if [ "\$1" = list-sessions ]; then
+  once on-sessions
+  [ -f "$SZ/sessions" ] && exec cat "$SZ/sessions"
+  exit 1
+fi
 case "\$4" in
-  list-panes) cat "$SZ/panes.json" ;;
+  list-panes) once on-panes; cat "$SZ/panes.json" ;;
   list-clients) [ -f "$SZ/clients" ] && cat "$SZ/clients" || exit 1 ;;
+  paste) once on-paste ;;
+  write) [ -f "$SZ/write-fails" ] && exit 1 ;;
 esac
+exit 0
 EOF
 chmod +x "$SZ/zellij"
+echo main >"$SZ/sessions"
 panes_run() { # panes_run <command in pane 31> [<state the program reports>]
   local status='[]'
   [ -n "${2:-}" ] && status="[{\"id\":null,\"state\":\"$2\",\"app\":\"claude-code\",\"updated_ms\":33000000}]"
-  printf '[{"id":31,"is_plugin":false,"pane_command":"%s","program_status":%s},{"id":7,"is_plugin":false,"pane_command":"zsh"}]' \
+  printf '[{"id":31,"is_plugin":false,"exited":false,"pane_command":"%s","program_status":%s},{"id":7,"is_plugin":false,"pane_command":"zsh"}]' \
     "$1" "$status" >"$SZ/panes.json"
 }
 focus_on() { printf 'CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n1          terminal_%s     x\n' "$1" >"$SZ/clients"; }
 said() { said_out="$(env PATH="$SZ:$PATH" "$DISP" say "$@" 2>&1)"; said_rc=$?; }
 typed() { cat "$SZ/calls" 2>/dev/null | grep -c "paste -p terminal_$1"; }
+entered() { cat "$SZ/calls" 2>/dev/null | grep -c "write -p terminal_$1 13"; }
+on() { # on <step> <shell command>: run the command once, when zellij is asked for <step>
+  printf '#!/bin/sh\n%s\n' "$2" >"$SZ/on-$1"
+  chmod +x "$SZ/on-$1"
+}
 SY="0c1d2e3f-0000-4000-8000-00000000d501"
 SYZ=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=31)
 sy() { DISP_NOW="$1" ev claude "{\"session_id\":\"$SY\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"$2\"${3:+,$3}}" "${SYZ[@]}"; }
+# The hook as a script for the stand-in zellij, with the environment of the test.
+sy_hook() { # sy_hook <DISP_NOW> <event>: the line that runs that hook of session SY
+  printf "printf '%%s' '{\"session_id\":\"%s\",\"cwd\":\"%s\",\"hook_event_name\":\"%s\"}' | env DISP_STATE_DIR='%s' DISP_CONFIG='%s' DISP_DESKTOP=0 DISP_NOTIFY_CMD='%s' DISP_NOW=%s %s '%s' hook claude" \
+    "$SY" "$T/nbx-142" "$2" "$DISP_STATE_DIR" "$DISP_CONFIG" "$DISP_NOTIFY_CMD" "$1" "${SYZ[*]}" "$DISP"
+}
 MSG="Review r2 of PR #46 is in /w/_docs/tasks/x/pr-46-r2-review.md. Answer it."
 panes_run "claude --resume"
 focus_on 7
@@ -1377,56 +1398,131 @@ has "say: говорит, что агент не закончил ход" "не 
 sy 33010 Stop
 said "$SY" "$MSG"
 check "say: ход окончен, панель не в фокусе — текст и Enter, код 0" "0/1/1" \
-  "$said_rc/$(typed 31)/$(grep -c 'write -p terminal_31 13' "$SZ/calls")"
+  "$said_rc/$(typed 31)/$(entered 31)"
 check "say: сначала текст, потом Enter" "paste/write" \
   "$(grep -o -E '(paste|write) -p terminal_31' "$SZ/calls" | cut -d' ' -f1 | paste -sd/)"
-has "say: текст вставлен целиком одним аргументом" "paste -p terminal_31 $MSG" "$(cat "$SZ/calls")"
+has "say: текст вставлен целиком одним аргументом после --" "paste -p terminal_31 -- $MSG" "$(cat "$SZ/calls")"
 check "say: статус сессии не меняется" "done" "$(field "claude-$SY" .status)"
+# A text that begins with a hyphen is the text, not an option of zellij.
+said "$SY" "--help"
+check "say: текст с дефиса — текст, а не ключ zellij" "0/1" \
+  "$said_rc/$(grep -c -- 'paste -p terminal_31 -- --help' "$SZ/calls")"
 focus_on 31
 said "$SY" "$MSG"
-check "say: панель в фокусе клиента — не печатает, код 3" "3/1" "$said_rc/$(typed 31)"
+check "say: панель в фокусе клиента — не печатает, код 3" "3/2" "$said_rc/$(typed 31)"
 has "say: говорит про фокус" "в фокусе" "$said_out"
 rm -f "$SZ/clients"
 said "$SY" "$MSG"
-check "say: zellij не перечислил клиентов — не печатает, код 4" "4/1" "$said_rc/$(typed 31)"
+check "say: zellij не перечислил клиентов — не печатает, код 4" "4/2" "$said_rc/$(typed 31)"
 focus_on 7
 panes_run "claude --resume" working
 said "$SY" "$MSG"
-check "say: агент сам сообщает, что работает, — код 4" "4/1" "$said_rc/$(typed 31)"
+check "say: агент сам сообщает, что работает, — код 4" "4/2" "$said_rc/$(typed 31)"
 panes_run "/usr/bin/zsh"
 said "$SY" "$MSG"
-check "say: в панели уже шелл, а не агент, — код 1" "1/1" "$said_rc/$(typed 31)"
+check "say: в панели уже шелл, а не агент, — код 1" "1/2" "$said_rc/$(typed 31)"
 has "say: называет, что в панели" "«/usr/bin/zsh»" "$said_out"
-panes_run "claude --resume" done
+# An editor with a file named after the agent is not the agent.
+panes_run "vim /work/claude"
+said "$SY" "$MSG"
+check "say: редактор с файлом по имени агента — код 1" "1/2" "$said_rc/$(typed 31)"
+# The command of the pane has exited, and zellij holds the pane: Enter would start the
+# command anew. What the pane was started with tells nothing of what runs there now.
+printf '[{"id":31,"is_plugin":false,"exited":true,"pane_command":null,"terminal_command":"claude"}]' >"$SZ/panes.json"
+said "$SY" "$MSG"
+check "say: команда панели завершилась, панель удержана — код 1" "1/2" "$said_rc/$(typed 31)"
+has "say: говорит, что программа завершилась" "завершилась" "$said_out"
+# A zellij that does not tell what runs in front of the pane: its launch command is no
+# sign either.
+printf '[{"id":31,"is_plugin":false,"exited":false,"pane_command":null,"terminal_command":"claude"}]' >"$SZ/panes.json"
+said "$SY" "$MSG"
+check "say: zellij не говорит, что в панели, — код 1" "1/2" "$said_rc/$(typed 31)"
+# An agent started through a launcher is the launcher's first argument.
+panes_run "node /home/u/.npm-global/bin/claude" done
+said "$SY" "$MSG"
+check "say: агент через node — текст ушёл" "0/3/3" "$said_rc/$(typed 31)/$(entered 31)"
 said "$SY" "$(printf 'one\ntwo')"
-check "say: перевод строки в тексте — код 2" "2/1" "$said_rc/$(typed 31)"
+check "say: перевод строки в тексте — код 2" "2/3" "$said_rc/$(typed 31)"
 said "$SY" "$(printf 'up \033[A')"
-check "say: управляющий символ в тексте — код 2" "2/1" "$said_rc/$(typed 31)"
+check "say: управляющий символ в тексте — код 2" "2/3" "$said_rc/$(typed 31)"
 said "$SY"
 check "say: без текста — код 2" "2" "$said_rc"
+# zellij that does not answer is "not now"; a list of its sessions without this one is
+# "impossible".
+rm -f "$SZ/sessions"
+said "$SY" "$MSG"
+check "say: zellij не перечислил сессии — код 4" "4/3" "$said_rc/$(typed 31)"
+echo other >"$SZ/sessions"
+said "$SY" "$MSG"
+check "say: сессии zellij нет в списке — код 1" "1/3" "$said_rc/$(typed 31)"
+echo main >"$SZ/sessions"
 if command -v flock >/dev/null; then
   # disp say waits three seconds for the lock.
   flock "$DISP_STATE_DIR/lock" sleep 4 &
   locker=$!
   sleep 0.2
   said "$SY" "$MSG"
-  check "say: список занят — не печатает, код 4" "4/1" "$said_rc/$(typed 31)"
+  check "say: список занят — не печатает, код 4" "4/3" "$said_rc/$(typed 31)"
   has "say: говорит, что список занят" "список занят" "$said_out"
   wait "$locker"
 fi
+# A prompt submitted while zellij is looked up, before the lock: the record changed,
+# and nothing is typed.
+on sessions "$(sy_hook 33020 UserPromptSubmit)"
 said "$SY" "$MSG"
-check "say: снова можно — текст ушёл" "0/2" "$said_rc/$(typed 31)"
+check "say: новый ход начался, пока искалась сессия zellij, — код 4" "4/3/working" \
+  "$said_rc/$(typed 31)/$(field "claude-$SY" .status)"
+has "say: говорит, что сессия изменилась" "сессия изменилась" "$said_out"
+sy 33030 Stop
+# A prompt submitted while the panes are read under the lock: its hook waits for the
+# lock, the reading runs out of its second, and nothing is typed. The hook writes once
+# it stops waiting.
+on panes "$(sy_hook 33040 UserPromptSubmit)"
+said "$SY" "$MSG"
+check "say: хук ждёт блокировку, пока читаются панели, — код 4" "4/3" "$said_rc/$(typed 31)"
+for _ in $(seq 50); do [ "$(field "claude-$SY" .status)" = working ] && break; sleep 0.1; done
+check "say: и ход после этого начат" "working" "$(field "claude-$SY" .status)"
+sy 33050 Stop
+# A zellij that is slow under the lock is not waited for: a hook would stop waiting
+# for the lock and write without it.
+on panes "sleep 1.5"
+said "$SY" "$MSG"
+check "say: zellij медлит под блокировкой — код 4" "4/3" "$said_rc/$(typed 31)"
+# A hook that stopped waiting for the lock writes the record while the text is pasted:
+# no Enter.
+rec="$DISP_STATE_DIR/sessions/claude-$SY.json"
+on paste "jq '.rev += 1' '$rec' >'$rec.new' && mv '$rec.new' '$rec'"
+said "$SY" "$MSG"
+check "say: запись сменилась во время вставки — Enter не нажат, код 5" "5/4/3" \
+  "$said_rc/$(typed 31)/$(entered 31)"
+has "say: говорит, что сессия изменилась и текст ждёт" "сессия изменилась: текст ждёт" "$said_out"
+# The pane comes into focus while the text is pasted: no Enter. The text waits in the
+# prompt, and the exit code says so.
+on paste "printf 'CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n1          terminal_31     x\n' >'$SZ/clients'"
+said "$SY" "$MSG"
+check "say: панель в фокусе после вставки — Enter не нажат, код 5" "5/5/3" \
+  "$said_rc/$(typed 31)/$(entered 31)"
+has "say: говорит, что текст ждёт в строке ввода" "текст ждёт в строке ввода" "$said_out"
+focus_on 7
+# zellij fails the Enter after the text: not "impossible", but "typed, not sent".
+touch "$SZ/write-fails"
+said "$SY" "$MSG"
+check "say: Enter не подтверждён — код 5" "5/6" "$said_rc/$(typed 31)"
+has "say: говорит, что Enter не подтверждён" "не подтвердил Enter" "$said_out"
+rm -f "$SZ/write-fails"
+said "$SY" "$MSG"
+check "say: снова можно — текст ушёл" "0/7/5" "$said_rc/$(typed 31)/$(entered 31)"
 # A failed turn is the owner's to look at.
-sy 33020 UserPromptSubmit '"prompt":"Ещё"'
-sy 33030 StopFailure '"error":"rate_limit"'
+sy 33060 UserPromptSubmit '"prompt":"Ещё"'
+sy 33070 StopFailure '"error":"rate_limit"'
 said "$SY" "$MSG"
-check "say: ход окончился ошибкой — код 1" "error/1/2" "$(field "claude-$SY" .status)/$said_rc/$(typed 31)"
-sy 33040 SessionEnd '"reason":"exit"'
+check "say: ход окончился ошибкой — код 1" "error/1/7" "$(field "claude-$SY" .status)/$said_rc/$(typed 31)"
+sy 33080 SessionEnd '"reason":"exit"'
 said "$SY" "$MSG"
-check "say: сессия закрыта — код 1" "1/2" "$said_rc/$(typed 31)"
+check "say: сессия закрыта — код 1" "1/7" "$said_rc/$(typed 31)"
 # Outside zellij nothing can be typed.
 SV="0c1d2e3f-0000-4000-8000-00000000d502"
-DISP_NOW=33050 ev claude "{\"session_id\":\"$SV\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" "${V[@]}"
+DISP_NOW=33090 ev claude "{\"session_id\":\"$SV\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" "${V[@]}"
 said "$SV" "$MSG"
 check "say: сессия в VS Code — код 1" "done/1" "$(field "claude-$SV" .status)/$said_rc"
 has "say: говорит, что сессия не в zellij" "не в zellij" "$said_out"
@@ -1436,13 +1532,13 @@ if [ -r /proc/uptime ]; then
   SG="0c1d2e3f-0000-4000-8000-00000000d503"
   sleep 60 &
   gone=$!
-  DISP_NOW=33060 ev claude "{\"session_id\":\"$SG\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
+  DISP_NOW=33100 ev claude "{\"session_id\":\"$SG\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
     ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=31 CLAUDE_CODE_SESSION_ID="$SG" CLAUDE_PID="$gone"
   kill "$gone"
   wait "$gone" 2>/dev/null
   panes_run "claude --resume" done
   said "$SG" "$MSG"
-  check "say: процесс агента ушёл — код 1" "true/1/2" "$(field "claude-$SG" '.process.pid > 0')/$said_rc/$(typed 31)"
+  check "say: процесс агента ушёл — код 1" "true/1/7" "$(field "claude-$SG" '.process.pid > 0')/$said_rc/$(typed 31)"
 fi
 
 echo
