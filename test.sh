@@ -1340,6 +1340,111 @@ check "install agy: чужой хук с именем disp не тронут, к
   "$(DISP_AGY_HOOKS="$AF" "$DISP" install agy >/dev/null 2>&1; echo $?)/$(jq -r '.disp.PreToolUse[0].hooks[0].command' "$AF")"
 has "install agy: объясняет, что делать" "уже есть хук с именем «disp»" "$out"
 
+echo "== 19. disp say: сообщение агенту, закончившему ход"
+# The postman wakes an agent by typing a fixed sentence into its pane. The stand-in
+# zellij lists the panes and the clients from files and records what it is asked.
+SZ="$T/sayzj"
+mkdir -p "$SZ"
+cat >"$SZ/zellij" <<EOF
+#!/bin/sh
+echo "\$*" >>"$SZ/calls"
+[ "\$1" = list-sessions ] && { echo main; exit 0; }
+case "\$4" in
+  list-panes) cat "$SZ/panes.json" ;;
+  list-clients) [ -f "$SZ/clients" ] && cat "$SZ/clients" || exit 1 ;;
+esac
+EOF
+chmod +x "$SZ/zellij"
+panes_run() { # panes_run <command in pane 31> [<state the program reports>]
+  local status='[]'
+  [ -n "${2:-}" ] && status="[{\"id\":null,\"state\":\"$2\",\"app\":\"claude-code\",\"updated_ms\":33000000}]"
+  printf '[{"id":31,"is_plugin":false,"pane_command":"%s","program_status":%s},{"id":7,"is_plugin":false,"pane_command":"zsh"}]' \
+    "$1" "$status" >"$SZ/panes.json"
+}
+focus_on() { printf 'CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n1          terminal_%s     x\n' "$1" >"$SZ/clients"; }
+said() { said_out="$(env PATH="$SZ:$PATH" "$DISP" say "$@" 2>&1)"; said_rc=$?; }
+typed() { cat "$SZ/calls" 2>/dev/null | grep -c "paste -p terminal_$1"; }
+SY="0c1d2e3f-0000-4000-8000-00000000d501"
+SYZ=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=31)
+sy() { DISP_NOW="$1" ev claude "{\"session_id\":\"$SY\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"$2\"${3:+,$3}}" "${SYZ[@]}"; }
+MSG="Review r2 of PR #46 is in /w/_docs/tasks/x/pr-46-r2-review.md. Answer it."
+panes_run "claude --resume"
+focus_on 7
+sy 33000 UserPromptSubmit '"prompt":"Сделай ревью"'
+said "$SY" "$MSG"
+check "say: агент работает — не печатает, код 4" "4/0" "$said_rc/$(typed 31)"
+has "say: говорит, что агент не закончил ход" "не закончил ход" "$said_out"
+sy 33010 Stop
+said "$SY" "$MSG"
+check "say: ход окончен, панель не в фокусе — текст и Enter, код 0" "0/1/1" \
+  "$said_rc/$(typed 31)/$(grep -c 'write -p terminal_31 13' "$SZ/calls")"
+check "say: сначала текст, потом Enter" "paste/write" \
+  "$(grep -o -E '(paste|write) -p terminal_31' "$SZ/calls" | cut -d' ' -f1 | paste -sd/)"
+has "say: текст вставлен целиком одним аргументом" "paste -p terminal_31 $MSG" "$(cat "$SZ/calls")"
+check "say: статус сессии не меняется" "done" "$(field "claude-$SY" .status)"
+focus_on 31
+said "$SY" "$MSG"
+check "say: панель в фокусе клиента — не печатает, код 3" "3/1" "$said_rc/$(typed 31)"
+has "say: говорит про фокус" "в фокусе" "$said_out"
+rm -f "$SZ/clients"
+said "$SY" "$MSG"
+check "say: zellij не перечислил клиентов — не печатает, код 4" "4/1" "$said_rc/$(typed 31)"
+focus_on 7
+panes_run "claude --resume" working
+said "$SY" "$MSG"
+check "say: агент сам сообщает, что работает, — код 4" "4/1" "$said_rc/$(typed 31)"
+panes_run "/usr/bin/zsh"
+said "$SY" "$MSG"
+check "say: в панели уже шелл, а не агент, — код 1" "1/1" "$said_rc/$(typed 31)"
+has "say: называет, что в панели" "«/usr/bin/zsh»" "$said_out"
+panes_run "claude --resume" done
+said "$SY" "$(printf 'one\ntwo')"
+check "say: перевод строки в тексте — код 2" "2/1" "$said_rc/$(typed 31)"
+said "$SY" "$(printf 'up \033[A')"
+check "say: управляющий символ в тексте — код 2" "2/1" "$said_rc/$(typed 31)"
+said "$SY"
+check "say: без текста — код 2" "2" "$said_rc"
+if command -v flock >/dev/null; then
+  # disp say waits three seconds for the lock.
+  flock "$DISP_STATE_DIR/lock" sleep 4 &
+  locker=$!
+  sleep 0.2
+  said "$SY" "$MSG"
+  check "say: список занят — не печатает, код 4" "4/1" "$said_rc/$(typed 31)"
+  has "say: говорит, что список занят" "список занят" "$said_out"
+  wait "$locker"
+fi
+said "$SY" "$MSG"
+check "say: снова можно — текст ушёл" "0/2" "$said_rc/$(typed 31)"
+# A failed turn is the owner's to look at.
+sy 33020 UserPromptSubmit '"prompt":"Ещё"'
+sy 33030 StopFailure '"error":"rate_limit"'
+said "$SY" "$MSG"
+check "say: ход окончился ошибкой — код 1" "error/1/2" "$(field "claude-$SY" .status)/$said_rc/$(typed 31)"
+sy 33040 SessionEnd '"reason":"exit"'
+said "$SY" "$MSG"
+check "say: сессия закрыта — код 1" "1/2" "$said_rc/$(typed 31)"
+# Outside zellij nothing can be typed.
+SV="0c1d2e3f-0000-4000-8000-00000000d502"
+DISP_NOW=33050 ev claude "{\"session_id\":\"$SV\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" "${V[@]}"
+said "$SV" "$MSG"
+check "say: сессия в VS Code — код 1" "done/1" "$(field "claude-$SV" .status)/$said_rc"
+has "say: говорит, что сессия не в zellij" "не в zellij" "$said_out"
+# The agent left without its end: its recorded process is gone, and its pane now has a
+# shell that would run the text as a command.
+if [ -r /proc/uptime ]; then
+  SG="0c1d2e3f-0000-4000-8000-00000000d503"
+  sleep 60 &
+  gone=$!
+  DISP_NOW=33060 ev claude "{\"session_id\":\"$SG\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
+    ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=31 CLAUDE_CODE_SESSION_ID="$SG" CLAUDE_PID="$gone"
+  kill "$gone"
+  wait "$gone" 2>/dev/null
+  panes_run "claude --resume" done
+  said "$SG" "$MSG"
+  check "say: процесс агента ушёл — код 1" "true/1/2" "$(field "claude-$SG" '.process.pid > 0')/$said_rc/$(typed 31)"
+fi
+
 echo
 echo "итого: ok=$pass fail=$fail"
 rm -rf "$T" "$VS"

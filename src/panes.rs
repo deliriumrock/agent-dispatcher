@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -315,6 +315,213 @@ pub(crate) fn approve_in(store: &Store, path: &Path, shown: &str) -> Result<Stri
     }
 }
 
+/// The longest text [`say`] types, in characters.
+pub const SAY_MAX: usize = 1000;
+
+/// How long [`say`] lets the agent take in the pasted text before it presses Enter.
+const SAY_ENTER_DELAY: Duration = Duration::from_millis(300);
+
+/// Why [`say`] typed nothing. Each kind has its own exit code in `disp say`, so that a
+/// caller tells "try again later" from "impossible".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Not for this session as it is: it is closed, its turn failed, it is not in
+    /// zellij, or its pane shows another program.
+    Cannot(String),
+    /// Not now: the agent works or waits for you, or the list is busy.
+    Busy(String),
+    /// The pane is in the focus of a zellij client: a person may be typing there.
+    Focused(String),
+}
+
+impl Refusal {
+    /// The text for a person.
+    pub fn text(&self) -> &str {
+        match self {
+            Refusal::Cannot(text) | Refusal::Busy(text) | Refusal::Focused(text) => text,
+        }
+    }
+}
+
+/// Whether `text` may be typed by [`say`]: one line, without control characters, of at
+/// most [`SAY_MAX`] characters. A control character would reach the agent as a key.
+pub fn sayable(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.chars().count() <= SAY_MAX
+        && !text.chars().any(char::is_control)
+}
+
+/// Types `text` into the zellij pane of the session in file `path`, then presses Enter:
+/// a message to an agent that has finished its turn.
+///
+/// The record is read again under the lock of the state, as for [`approve`], and the
+/// text goes only to a session that is done, open, and alone in front of its pane
+/// (`crate::agents::in_front`). The pane must run the agent itself, not a shell it left
+/// (`pane_command` in `list-panes`), the agent must not report that it works or waits,
+/// and no zellij client may have the pane in focus: a person may be typing there. The
+/// text is pasted (bracketed paste), so that none of its characters acts as a key.
+pub fn say(path: &Path, text: &str) -> Result<String, Refusal> {
+    say_in(&Store::new(Paths::from_env()), path, text)
+}
+
+/// [`say`] with the state in `store`.
+pub(crate) fn say_in(store: &Store, path: &Path, text: &str) -> Result<String, Refusal> {
+    if !sayable(text) {
+        return Err(Refusal::Cannot(tr!(
+            "the text must be one line without control characters, at most {SAY_MAX} characters",
+            "текст должен быть одной строкой без управляющих символов, не длиннее {SAY_MAX} знаков",
+            "текст має бути одним рядком без керівних символів, не довшим за {SAY_MAX} знаків"
+        )));
+    }
+    let Some(_lock) = store.try_lock() else {
+        return Err(Refusal::Busy(tr!(
+            "the list is busy: try again in a moment",
+            "список занят: попробуй через мгновение",
+            "список зайнятий: спробуй за мить"
+        )));
+    };
+    let Some(session) = store::read_session(path) else {
+        return Err(Refusal::Cannot(tr!(
+            "this session is no longer in the list",
+            "этой сессии уже нет в списке",
+            "цієї сесії вже немає в списку"
+        )));
+    };
+    if session.ended || crate::agents::exited(&session) {
+        return Err(Refusal::Cannot(tr!(
+            "the session is closed: its pane is gone",
+            "сессия закрыта: её панели уже нет",
+            "сесію закрито: її панелі вже немає"
+        )));
+    }
+    match session.status {
+        Status::Done => {}
+        Status::Error => {
+            return Err(Refusal::Cannot(tr!(
+                "the turn of the agent failed: look at it yourself",
+                "ход агента окончился ошибкой: посмотри сам",
+                "хід агента закінчився помилкою: подивися сам"
+            )));
+        }
+        status => {
+            let status = status.as_str();
+            return Err(Refusal::Busy(tr!(
+                "the agent has not finished its turn: {status}",
+                "агент не закончил ход: {status}",
+                "агент не закінчив хід: {status}"
+            )));
+        }
+    }
+    let (_, zellij, pane) = pane_action(&session).map_err(Refusal::Cannot)?;
+    let place = session.place.as_str();
+    if !crate::agents::in_front(&session, &store.all()) {
+        return Err(Refusal::Cannot(tr!(
+            "pane {place} does not show this session now",
+            "панель {place} сейчас показывает не эту сессию",
+            "панель {place} зараз показує не цю сесію"
+        )));
+    }
+    let unanswered = || {
+        Refusal::Busy(tr!(
+            "zellij session «{zellij}» did not answer",
+            "сессия zellij «{zellij}» не ответила",
+            "сесія zellij «{zellij}» не відповіла"
+        ))
+    };
+    let listing =
+        run_with_timeout(action(zellij).args(["list-panes", "-j"])).ok_or_else(unanswered)?;
+    let Some(running) = pane_command(&listing, pane) else {
+        return Err(Refusal::Cannot(tr!(
+            "zellij session «{zellij}» has no pane {pane}",
+            "в сессии «{zellij}» нет панели {pane}",
+            "у сесії «{zellij}» немає панелі {pane}"
+        )));
+    };
+    if !runs_agent(&running, &session.agent) {
+        let agent = &session.agent;
+        return Err(Refusal::Cannot(tr!(
+            "pane {place} runs «{running}», not {agent}",
+            "в панели {place} работает «{running}», а не {agent}",
+            "у панелі {place} працює «{running}», а не {agent}"
+        )));
+    }
+    if let Some(report) = reports(&listing).get(pane)
+        && matches!(report.state.as_str(), "working" | "blocked")
+    {
+        let state = &report.state;
+        return Err(Refusal::Busy(tr!(
+            "the agent reports it is {state}",
+            "агент сообщает, что он {state}",
+            "агент повідомляє, що він {state}"
+        )));
+    }
+    let clients = run_with_timeout(action(zellij).args(["list-clients"])).ok_or_else(unanswered)?;
+    if focused(&clients, pane) {
+        return Err(Refusal::Focused(tr!(
+            "pane {place} is in focus: someone may be typing there",
+            "панель {place} в фокусе: там могут печатать",
+            "панель {place} у фокусі: там можуть друкувати"
+        )));
+    }
+    let target = format!("terminal_{pane}");
+    let failed = || {
+        Refusal::Cannot(tr!(
+            "could not type into pane {place}",
+            "не удалось напечатать в панели {place}",
+            "не вдалося надрукувати в панелі {place}"
+        ))
+    };
+    run_with_timeout(action(zellij).args(["paste", "-p", &target, text])).ok_or_else(failed)?;
+    std::thread::sleep(SAY_ENTER_DELAY);
+    run_with_timeout(action(zellij).args(["write", "-p", &target, "13"])).ok_or_else(failed)?;
+    Ok(tr!(
+        "sent: {place}",
+        "отправлено: {place}",
+        "надіслано: {place}"
+    ))
+}
+
+/// What runs in front of terminal pane `pane` by `listing`, the output of `list-panes
+/// -j`: its `pane_command`, or its `terminal_command` from a zellij that lists no
+/// `pane_command`. `None` when there is no such pane.
+fn pane_command(listing: &str, pane: &str) -> Option<String> {
+    let panes: Vec<Value> = serde_json::from_str(listing).unwrap_or_default();
+    let found = panes.iter().find(|entry| {
+        entry.get("is_plugin").and_then(Value::as_bool) != Some(true)
+            && entry
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(|id| id.to_string())
+                == Some(pane.to_string())
+    })?;
+    let text = |key: &str| found.get(key).and_then(Value::as_str).map(str::to_string);
+    Some(
+        text("pane_command")
+            .or_else(|| text("terminal_command"))
+            .unwrap_or_default(),
+    )
+}
+
+/// Whether `running`, what runs in front of a pane, is the program of `agent`: one of
+/// its words, without its directory, is the agent's name, which is also the name of its
+/// program (`claude`, `codex`, `gemini`, `agy`). A shell the agent has left is not.
+fn runs_agent(running: &str, agent: &str) -> bool {
+    running
+        .split_whitespace()
+        .any(|word| word.rsplit('/').next() == Some(agent))
+}
+
+/// Whether terminal pane `pane` is in the focus of a zellij client, by `clients`, the
+/// output of `list-clients`: a header, then a line for each client whose second column
+/// is its focused pane, as `terminal_4`.
+fn focused(clients: &str, pane: &str) -> bool {
+    let target = format!("terminal_{pane}");
+    clients
+        .lines()
+        .skip(1)
+        .any(|line| line.split_whitespace().nth(1) == Some(target.as_str()))
+}
+
 /// The command `zellij --session <session> action`.
 fn action(zellij: &str) -> Command {
     let mut command = Command::new("zellij");
@@ -333,6 +540,72 @@ fn run(command: &mut Command, wait: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_is_one_line_of_plain_text() {
+        assert!(sayable("Review r2 of PR #46 is in /w/_docs/tasks/x/r2.md."));
+        assert!(!sayable(""));
+        assert!(!sayable("   "));
+        assert!(!sayable("two\nlines"));
+        assert!(!sayable("enter\r"));
+        assert!(!sayable("escape \u{1b}[A"));
+        assert!(!sayable("tab\there"));
+        assert!(sayable(&"я".repeat(SAY_MAX)));
+        assert!(!sayable(&"я".repeat(SAY_MAX + 1)));
+    }
+
+    #[test]
+    fn what_runs_in_front_of_a_pane_is_read_from_the_listing() {
+        // As zellij 0.46 lists them: a plugin with the same number, a pane where Codex
+        // runs, a shell, and a pane from a zellij without `pane_command`.
+        let listing = r#"[
+            {"id": 3, "is_plugin": true, "pane_command": "codex"},
+            {"id": 3, "is_plugin": false, "terminal_command": null,
+             "pane_command": "/home/u/.npm/bin/codex resume"},
+            {"id": 4, "is_plugin": false, "pane_command": "/usr/bin/zsh"},
+            {"id": 5, "is_plugin": false, "terminal_command": "claude --resume"},
+            {"id": 6, "is_plugin": false}
+        ]"#;
+        assert_eq!(
+            pane_command(listing, "3").as_deref(),
+            Some("/home/u/.npm/bin/codex resume")
+        );
+        assert_eq!(pane_command(listing, "4").as_deref(), Some("/usr/bin/zsh"));
+        assert_eq!(
+            pane_command(listing, "5").as_deref(),
+            Some("claude --resume")
+        );
+        assert_eq!(pane_command(listing, "6").as_deref(), Some(""));
+        assert_eq!(pane_command(listing, "7"), None);
+        assert_eq!(pane_command("not json", "3"), None);
+    }
+
+    #[test]
+    fn only_the_agent_itself_takes_the_text() {
+        assert!(runs_agent("/home/u/.npm/bin/codex resume", "codex"));
+        assert!(runs_agent("claude --resume", "claude"));
+        assert!(runs_agent("agy", "agy"));
+        assert!(!runs_agent("/usr/bin/zsh", "claude"));
+        assert!(!runs_agent("", "claude"));
+        assert!(!runs_agent("claude-code-helper", "claude"));
+        assert!(!runs_agent("vim /w/claude.md", "claude"));
+        assert!(!runs_agent("codex", "claude"));
+    }
+
+    #[test]
+    fn the_focus_of_every_client_counts() {
+        let clients = "CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n\
+                       1          terminal_7     claude --resume\n\
+                       2          plugin_3       \n\
+                       3          terminal_12    zsh\n";
+        assert!(focused(clients, "7"));
+        assert!(focused(clients, "12"));
+        assert!(!focused(clients, "3"));
+        assert!(!focused(clients, "1"));
+        assert!(!focused(clients, "71"));
+        // A session with no client attached: only the header.
+        assert!(!focused("CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n", "7"));
+    }
 
     #[test]
     fn the_report_of_the_program_itself_is_read_for_each_pane() {

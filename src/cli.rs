@@ -462,6 +462,82 @@ pub fn yes(args: &[String]) -> u8 {
     }
 }
 
+/// Exit code of `disp say` when the pane is in the focus of a zellij client: try again
+/// once the focus has left it.
+pub const SAY_FOCUSED: u8 = 3;
+
+/// Exit code of `disp say` when the agent is not done yet or the list is busy: try again
+/// later.
+pub const SAY_BUSY: u8 = 4;
+
+/// `disp say <id> <text>`: type a message into the zellij pane of an agent that has
+/// finished its turn, then press Enter. Only for one session. Exit codes: 0 typed, 1
+/// impossible, 2 usage, [`SAY_FOCUSED`] and [`SAY_BUSY`] for "try again later".
+pub fn say(args: &[String]) -> u8 {
+    let usage = || {
+        warn(t!(
+            "usage: disp say <id|task> <text>",
+            "использование: disp say <id|задача> <текст>",
+            "використання: disp say <id|завдання> <текст>"
+        ));
+        2
+    };
+    let [query, words @ ..] = args else {
+        return usage();
+    };
+    if query.starts_with('-') || words.is_empty() {
+        return usage();
+    }
+    let text = words.join(" ");
+    if !panes::sayable(&text) {
+        let max = panes::SAY_MAX;
+        warn(&tr!(
+            "the text must be one line without control characters, at most {max} characters",
+            "текст должен быть одной строкой без управляющих символов, не длиннее {max} знаков",
+            "текст має бути одним рядком без керівних символів, не довшим за {max} знаків"
+        ));
+        return 2;
+    }
+    // A session whose agy has exited is closed first: its pane is not its own any more.
+    agents::close_exited(&Store::new(Paths::from_env()));
+    let board = Board::load();
+    let found = matching(&board, query);
+    let row = match found.as_slice() {
+        [] => {
+            warn(&not_found(query));
+            return 1;
+        }
+        [row] => row,
+        _ => {
+            let ids = found
+                .iter()
+                .map(|row| row.sid.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            warn(&tr!(
+                "Several sessions match «{query}» ({ids}); give the id",
+                "Под «{query}» несколько сессий ({ids}); укажи id",
+                "Під «{query}» кілька сесій ({ids}); вкажи id"
+            ));
+            return 1;
+        }
+    };
+    match panes::say(&row.path, &text) {
+        Ok(done) => {
+            emit(&format!("{done}\n"));
+            0
+        }
+        Err(refusal) => {
+            warn(refusal.text());
+            match refusal {
+                panes::Refusal::Cannot(_) => 1,
+                panes::Refusal::Focused(_) => SAY_FOCUSED,
+                panes::Refusal::Busy(_) => SAY_BUSY,
+            }
+        }
+    }
+}
+
 /// `disp name <id> <text>`: give a row a clear title.
 pub fn name(args: &[String]) -> u8 {
     let usage = || {
@@ -1093,6 +1169,9 @@ pub fn usage() -> String {
   disp ok --ended    remove all closed sessions; --done: all finished ones
   disp ok -f <id>    remove an active session (if it is actually dead)
   disp yes <id>      answer a waiting agent “yes”: Enter in its zellij pane
+  disp say <id> <text>     type a message to an agent that has finished its turn,
+                     into its zellij pane, and press Enter; not into a pane in
+                     focus (exit code 3) nor to a busy agent (4)
   disp name <id> <text>    give the row a clear name
   disp log [N]       status journal: what happened while you were away
   disp gc [days]     delete removed and empty records older than N days (7)
@@ -1130,6 +1209,9 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
   disp ok --ended    убрать все закрытые сессии; --done: все законченные
   disp ok -f <id>    убрать активную сессию (если она на самом деле мертва)
   disp yes <id>      ответить ждущему агенту «да»: Enter в его панели zellij
+  disp say <id> <текст>    напечатать сообщение агенту, закончившему ход, в его
+                     панели zellij и нажать Enter; не в панель в фокусе
+                     (код выхода 3) и не занятому агенту (4)
   disp name <id> <текст>   дать строке понятное название
   disp log [N]       журнал смен статуса: что происходило, пока тебя не было
   disp gc [дней]     удалить убранные и пустые записи старше N дней (7)
@@ -1167,6 +1249,9 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
   disp ok --ended    прибрати всі закриті сесії; --done: усі завершені
   disp ok -f <id>    прибрати активну сесію (якщо вона насправді мертва)
   disp yes <id>      відповісти агентові, що чекає, «так»: Enter у його панелі zellij
+  disp say <id> <текст>    надрукувати повідомлення агентові, що закінчив хід, у його
+                     панелі zellij і натиснути Enter; не в панель у фокусі
+                     (код виходу 3) і не зайнятому агентові (4)
   disp name <id> <текст>   дати рядку зрозумілу назву
   disp log [N]       журнал змін статусу: що відбувалося, поки тебе не було
   disp gc [днів]     видалити прибрані й порожні записи, старші за N днів (7)
