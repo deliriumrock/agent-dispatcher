@@ -473,12 +473,14 @@ mod tests {
         assert!(look.try_lock().is_ok());
         let lock = store.try_lock_for(LONG);
         assert!(lock.is_some());
-        let late = Duration::from_millis(500);
-        let (held, waited) = write_while(&store, || {
-            thread::sleep(late);
+        let mut seen_from = Instant::now();
+        let (held, _) = write_while(&store, || {
+            thread::sleep(Duration::from_millis(500));
+            seen_from = Instant::now();
             drop(look);
         });
-        assert!(held.is_ok() && waited >= late + LOCK_WAIT, "{waited:?}");
+        let waited = seen_from.elapsed();
+        assert!(held.is_ok() && waited >= LOCK_WAIT, "{waited:?}");
         // It writes without the lock now, and is seen.
         drop(lock);
         assert!(store.quiet_lock(SHORT).is_none());
