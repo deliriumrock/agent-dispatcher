@@ -582,13 +582,16 @@ impl Board {
 
     /// The session from the file `path`, read again under the store lock: between the display
     /// and the person's action the hook may have changed the file. The lock is held while the
-    /// first element of the result lives. `None` if the file is gone.
-    pub fn fresh(&self, path: &Path) -> Option<(Option<Held>, Row)> {
-        let lock = self.store.lock();
-        let session = store::read_session(path)?;
+    /// first element of the result lives. `Ok(None)` if the file is gone; an error when the
+    /// session must not be changed now ([`Store::lock`]).
+    pub fn fresh(&self, path: &Path) -> Result<Option<(Held, Row)>> {
+        let lock = self.store.lock()?;
+        let Some(session) = store::read_session(path) else {
+            return Ok(None);
+        };
         let mut row = self.row(path.to_path_buf(), session);
         settle_quiet(std::slice::from_mut(&mut row), self.now);
-        Some((lock, row))
+        Ok(Some((lock, row)))
     }
 
     /// All sessions in the order of file names; quiet ones settled by their processes.
@@ -718,7 +721,9 @@ pub fn repair_roots(board: &Board) -> usize {
     if repairs.is_empty() {
         return 0;
     }
-    let _lock = board.store.lock();
+    let Ok(_lock) = board.store.lock() else {
+        return 0;
+    };
     let mut repaired = 0;
     for repair in repairs {
         let Some(mut session) = store::read_session(&repair.path) else {

@@ -47,7 +47,9 @@ fn sweep_at(store: &Store, now: i64) {
 /// compared with the one the sweep saw, and the end of the transcript is read again. Returns
 /// whether the session was closed.
 fn close(store: &Store, file: &Path, seen: &Session, now: i64) -> bool {
-    let _lock = store.lock();
+    let Ok(_lock) = store.lock() else {
+        return false;
+    };
     let Some(fresh) = store::read_session(file) else {
         return false;
     };

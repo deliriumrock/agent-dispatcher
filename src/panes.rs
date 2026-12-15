@@ -427,13 +427,22 @@ pub(crate) fn say_in(store: &Store, path: &Path, text: &str) -> Result<String, R
     let (zellij, pane) = zellij_pane(&seen)?;
     let place = seen.place.as_str();
     let target = format!("terminal_{pane}");
-    let Some(_typing) = store.typing_lock(place) else {
-        return Err(Refusal::Busy(tr!(
-            "another message is being typed into pane {place}",
-            "в панель {place} сейчас печатается другое сообщение",
-            "у панель {place} зараз друкується інше повідомлення"
-        )));
-    };
+    let _typing = store
+        .typing_lock(place)
+        .map_err(|err| {
+            Refusal::Cannot(tr!(
+                "pane {place} cannot be locked: {err}",
+                "не удалось заблокировать панель {place}: {err}",
+                "не вдалося заблокувати панель {place}: {err}"
+            ))
+        })?
+        .ok_or_else(|| {
+            Refusal::Busy(tr!(
+                "another message is being typed into pane {place}",
+                "в панель {place} сейчас печатается другое сообщение",
+                "у панель {place} зараз друкується інше повідомлення"
+            ))
+        })?;
 
     let (quiet, until) = clear_to_type(store, path, &seen, zellij, pane)?;
     // `--`: a text that begins with a hyphen is the text, not an option of zellij, which

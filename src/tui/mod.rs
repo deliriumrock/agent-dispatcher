@@ -308,12 +308,16 @@ fn execute(command: Command, app: &mut App, paths: &Paths) {
 
 /// The selected row, read again from disk under the store lock. The lock is held while the
 /// second element of the result is alive.
-fn fresh(app: &mut App) -> Option<(Board, Option<Held>, Row)> {
+fn fresh(app: &mut App) -> Option<(Board, Held, Row)> {
     let path = app.selected_row()?.path.clone();
     let board = Board::load();
     match board.fresh(&path) {
-        Some((lock, row)) => Some((board, lock, row)),
-        None => {
+        Ok(Some((lock, row))) => Some((board, lock, row)),
+        Err(err) => {
+            app.notify(not_saved(&err), true);
+            None
+        }
+        Ok(None) => {
             app.notify(
                 t!(
                     "this session is no longer in the list",

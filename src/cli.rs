@@ -21,7 +21,7 @@ use crate::detect::{self, which};
 use crate::model::{Session, Status};
 use crate::observe;
 use crate::panes;
-use crate::store::{self, Store};
+use crate::store::{self, Held, Store};
 use crate::text::{age, clip, emit, local_time, pad, warn};
 use crate::{t, tr};
 
@@ -357,7 +357,9 @@ pub fn ok(args: &[String]) -> u8 {
     // `--ended` finds it even when no panel has swept since.
     agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
-    let _lock = board.store.lock();
+    let Some(_lock) = right_to_write(&board.store) else {
+        return 1;
+    };
     let (mut accepted, mut skipped) = (0, 0);
     for query in args.iter().filter(|arg| !is_force(arg)) {
         for mut row in matching(&board, query) {
@@ -565,7 +567,9 @@ pub fn name(args: &[String]) -> u8 {
     // A session whose agy has exited is closed first: its pane is not its own any more.
     agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
-    let _lock = board.store.lock();
+    let Some(_lock) = right_to_write(&board.store) else {
+        return 1;
+    };
     let mut renamed = 0;
     for mut row in matching(&board, query) {
         if board::rename(&mut row, &title).is_ok() {
@@ -641,8 +645,9 @@ pub fn label() -> u8 {
     }
     // The found titles are written under the lock and into a fresh copy: while zellij was
     // being queried, the hook may have changed the session.
-    if !found.is_empty() {
-        let _lock = board.store.lock();
+    if !found.is_empty()
+        && let Ok(_lock) = board.store.lock()
+    {
         for (row, title) in found {
             if let Some(mut session) = store::read_session(&row.path)
                 && session.title.is_empty()
@@ -1009,6 +1014,20 @@ pub fn log(args: &[String]) -> u8 {
     0
 }
 
+/// The right to change the records ([`Store::lock`]). Without it says why nothing was saved.
+fn right_to_write(store: &Store) -> Option<Held> {
+    store
+        .lock()
+        .map_err(|err| {
+            warn(&tr!(
+                "not saved: {err}",
+                "не записано: {err}",
+                "не записано: {err}"
+            ));
+        })
+        .ok()
+}
+
 /// `disp gc [days]`: delete accepted and empty records older than N days, and shorten the
 /// journal.
 pub fn gc(args: &[String]) -> u8 {
@@ -1018,7 +1037,9 @@ pub fn gc(args: &[String]) -> u8 {
         .and_then(|arg| arg.parse::<i64>().ok())
         .unwrap_or(7);
     let board = Board::load();
-    let _lock = board.store.lock();
+    let Some(_lock) = right_to_write(&board.store) else {
+        return 1;
+    };
     let mut removed = 0;
     for row in board.rows() {
         let s = &row.session;

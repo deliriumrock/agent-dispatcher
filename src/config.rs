@@ -111,19 +111,10 @@ impl Paths {
     }
 
     /// The lock of the zellij pane at `place` (`zellij:dev#4`), held while a message is
-    /// typed into it. Places that differ only in characters unfit for a file name share
-    /// one lock.
+    /// typed into it. Every place has a lock of its own: only a slash, which no file name
+    /// takes, and the percent sign that stands for it are written by their codes.
     pub fn typing_lock(&self, place: &str) -> PathBuf {
-        let name: String = place
-            .chars()
-            .map(|ch| {
-                if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                    ch
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let name = place.replace('%', "%25").replace('/', "%2F");
         self.state_dir.join(format!("typing.{name}.lock"))
     }
 

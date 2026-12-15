@@ -1557,6 +1557,10 @@ on paste "( $(sy_hook 33055 UserPromptSubmit "$SO" | sed 's/ZELLIJ_PANE_ID=31/ZE
 again
 check "say: хук другой сессии во время вставки не мешает" "0/1/1/working" \
   "$said_rc/$(typed 31)/$(entered 31)/$(field "claude-$SO" .status)"
+# Before any hook there is no state directory: a command says what it did not find, at
+# once, and does not take that for a lock.
+first_out="$(DISP_STATE_DIR="$T/no-state-yet" "$DISP" ok nothing 2>&1)"
+check "первая команда до всех хуков: такой сессии нет" "1/Ничего не найдено под: nothing" "$?/$first_out"
 # Two messages at once for one pane: the second is refused while the first is typed, so
 # that they do not become one prompt, and goes through later. A message for another pane
 # is not held up.
@@ -1583,6 +1587,22 @@ check "say: в панель ушло только первое, отдельно
 check "say: и в другую панель — своё" "Review C." "$(cat "$SZ/input-32")"
 said "$SY" "Review B."
 check "say: второе ушло следом своей строкой" "0/Review A.|Review B." "$said_rc/$(paste -sd'|' "$SZ/input-31")"
+# Panes with the same number in two zellij sessions whose names are alike are different
+# panes: neither is held up by the other.
+SA="0c1d2e3f-0000-4000-8000-00000000d506"
+SB="0c1d2e3f-0000-4000-8000-00000000d507"
+for alike in "$SA r4+build" "$SB r4_build"; do
+  DISP_NOW=33055 ev claude "{\"session_id\":\"${alike% *}\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
+    ZELLIJ=0 ZELLIJ_SESSION_NAME="${alike#* }" ZELLIJ_PANE_ID=31
+done
+printf 'main\nr4+build\nr4_build\n' >"$SZ/sessions"
+on paste "$(say_aside "$SB" "Review B." alike)"
+: >"$SZ/calls"
+said "$SA" "Review A."
+check "say: панели с одним номером в сессиях r4+build и r4_build друг другу не мешают" "0/0/1/1" \
+  "$said_rc/$(rc_of alike)/$(grep -cF -- "r4+build action paste" "$SZ/calls")/$(grep -cF -- "r4_build action paste" "$SZ/calls")"
+echo main >"$SZ/sessions"
+rm -f "$SZ"/input-*
 # The agent takes a moment to tell that its turn began. A message right after the first
 # must not find the session still done.
 on write "( sleep 0.5; $(sy_hook 33055 UserPromptSubmit) ) >/dev/null 2>&1 &"
@@ -1595,16 +1615,22 @@ panes_run "claude --resume" Done
 if command -v flock >/dev/null; then
   # A writer that waits for the lock may be about to write without it: nothing is typed
   # while one waits, though the lock itself is free.
-  flock "$DISP_STATE_DIR/waiting.1.2.3" sleep 4 &
+  # It shows that by a shared lock on the directory of the records. Files of other
+  # people in the state directory are none of disp's business, whatever their names.
+  echo "mine" >"$DISP_STATE_DIR/waiting.notes"
+  echo "mine" >"$DISP_STATE_DIR/waiting.1.2.3"
+  flock -s "$DISP_STATE_DIR/sessions" sleep 4 &
   writer=$!
   sleep 0.2
   again
   check "say: кто-то ждёт блокировку — не печатает, код 4" "4/0/0" "$said_rc/$(typed 31)/$(entered 31)"
   wait "$writer"
   again
-  check "say: ждавшего больше нет — текст ушёл, его файл убран" "0/1/1/0" \
-    "$said_rc/$(typed 31)/$(entered 31)/$(ls "$DISP_STATE_DIR" | grep -c '^waiting')"
-  on paste "flock '$DISP_STATE_DIR/waiting.1.2.4' sleep 4 >/dev/null 2>&1 &"
+  check "say: ждавшего больше нет — текст ушёл" "0/1/1" "$said_rc/$(typed 31)/$(entered 31)"
+  check "say: посторонние файлы в каталоге состояния целы" "mine/mine" \
+    "$(cat "$DISP_STATE_DIR/waiting.notes")/$(cat "$DISP_STATE_DIR/waiting.1.2.3")"
+  rm -f "$DISP_STATE_DIR"/waiting.*
+  on paste "flock -s '$DISP_STATE_DIR/sessions' sleep 4 >/dev/null 2>&1 &"
   again
   check "say: кто-то стал ждать блокировку после вставки — Enter не нажат, код 5" "5/1/0" \
     "$said_rc/$(typed 31)/$(entered 31)"
@@ -1623,6 +1649,17 @@ if command -v flock >/dev/null; then
   wait "$locker" "$hook"
   rm -f "$SZ/on-panes"
   sy 33058 Stop
+  # A hook that can neither take the lock nor show that it writes without it writes
+  # nothing: nobody would know that the record is about to change.
+  flock "$DISP_STATE_DIR/lock" sleep 5 &
+  locker=$!
+  flock "$DISP_STATE_DIR/sessions" sleep 5 &
+  looker=$!
+  sleep 0.2
+  sy 33059 UserPromptSubmit
+  check "хук без блокировки, которого не видно, запись не меняет" "done" "$(field "claude-$SY" .status)"
+  has "и говорит об этом в hook.log" "состояние заблокировано" "$(tail -n 1 "$DISP_STATE_DIR/hook.log")"
+  wait "$locker" "$looker"
 fi
 : >"$SZ/calls"
 # A failed turn is the owner's to look at.

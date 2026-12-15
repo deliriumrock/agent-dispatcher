@@ -404,9 +404,9 @@ The review after that found that the same step also set the count of running chi
 
 **`disp say`: a message to an agent that has finished its turn, build 0.8.042.** The first part of the postman, which carries the letters of the agent protocol between the agents so that the owner no longer has to: it wakes the author of a pull request when a review comes, by typing a fixed sentence that names the letter into the author's pane. `disp say <id> <text>` does it for exactly one session (`panes::say`). The text goes only to a session that is done, open, and alone in front of its pane (`agents::in_front`, so not after its recorded process has gone). The pane must still run the agent itself: by `pane_command` in `zellij action list-panes -j`, the foreground program, without its directory, is the agent's name, or node runs the agent as its script. Before the script only `--no-warnings` and `--max-old-space-size=…` may stand: after any other option (`--require <module>`, `--eval=<code>`) it is not certain which word is the script, and the pane is refused. So neither a shell the agent left behind, which would run the text as a command, nor an editor with a file named after the agent gets it. A pane whose command has exited and that zellij holds is refused too: Enter there would start the command anew, and `terminal_command`, what the pane was started with, says nothing of what runs there now. The agent must not report by OSC 7501 that it works or is blocked, and no zellij client may have the pane in focus (`zellij action list-clients`): a person may be typing there. The text is one line without control characters, at most 1000 characters, and is pasted with `zellij action paste -p <pane> -- <text>` (bracketed paste, and `--` so that a text that begins with a hyphen is not taken for an option of zellij, which would print its help and type nothing); Enter follows 300 ms later, as `write 13`.
 
-All of this is checked twice, right before the paste and right before the Enter (`panes::clear_to_type`): the record, which must still be the one read at the start (`Session::rev`), the other sessions of the pane, then `list-panes`, and last `list-clients`, since a person changes the focus at any moment. Each time it happens under the lock of the state, and the lock is held until the key is typed. A hook waits three seconds for that lock and then writes without it, and it may have spent most of them behind another holder. So a writer that has to wait puts a locked file of its own, `waiting.<pid>.…`, into the state directory for as long as it waits or writes without the lock (`Store::lock`), and `disp say` types only under a lock taken when there was no such file (`Store::quiet_lock`; one that is not locked was left by a killed writer and is removed): those that wait go first, and one that comes later has its three seconds before it, while the check must be over in one second and the typing in two. The slow look-up of the zellij session (`list-sessions`) comes before the lock, and the lock is free for the 300 ms between the paste and the Enter, so a hook of another session is not held up and does not stop the Enter.
+All of this is checked twice, right before the paste and right before the Enter (`panes::clear_to_type`): the record, which must still be the one read at the start (`Session::rev`), the other sessions of the pane, then `list-panes`, and last `list-clients`, since a person changes the focus at any moment. Each time it happens under the lock of the state, and the lock is held until the key is typed. A hook waits three seconds for that lock and then writes without it, and it may have spent most of them behind another holder. So a writer that has to wait holds a shared lock on the directory `sessions/` for as long as it waits or writes without the lock of the state (`Store::announce`), and `disp say` types only under a lock of the state taken when nobody held that one (`Store::quiet_lock`). Nothing is created for it and nothing has to be cleaned up. The three seconds of a writer count from the moment it can be seen, and one that has neither the lock nor the sign must not write: `Store::lock` gives it an error, the hook puts that into `hook.log`, and a command says that nothing was saved. Those that wait go first, and one that comes later has its three seconds before it, while the check must be over in one second and the typing in two. The slow look-up of the zellij session (`list-sessions`) comes before the lock, and the lock is free for the 300 ms between the paste and the Enter, so a hook of another session is not held up and does not stop the Enter.
 
-One message at a time goes into a pane: `disp say` holds `typing.<place>.lock` in the state directory from the first check to the end (`Store::typing_lock`), and a second call for the same pane ends with code 4 and types nothing. Without this, two calls could both paste in the 300 ms when the lock of the state is free, and the agent got one prompt of two messages and an empty Enter. After the Enter the pane is kept until the agent's hook changes the record, for two seconds at most: until then the session still looks done, and the next message would go to an agent already at work.
+One message at a time goes into a pane: `disp say` holds `typing.<place>.lock` in the state directory from the first check to the end (`Store::typing_lock`; the place is written as it is, only `/` and `%` by their codes, so two places never share a lock), and a second call for the same pane ends with code 4 and types nothing. Without this, two calls could both paste in the 300 ms when the lock of the state is free, and the agent got one prompt of two messages and an empty Enter. After the Enter the pane is kept until the agent's hook changes the record, for two seconds at most: until then the session still looks done, and the next message would go to an agent already at work.
 
 What zellij shows cannot be held. A client that focuses the pane, or a program that changes in it, after zellij answered and before it takes the input is not seen. This holds for the paste and for the Enter alike, and lasts as long as the two calls of `zellij` around it, 20 to 40 ms each on the owner's machine, longer under load.
 
@@ -418,7 +418,7 @@ The exit code tells the caller what to do:
 - 4 not now: the agent is not done or reports that it works, the session changed while it was looked at, another message is being typed into the pane, the list is busy, or zellij did not answer; nothing was typed;
 - 5 typed or maybe typed, not known to be sent: zellij did not confirm the paste or the Enter, or the check before the Enter failed (the focus, the session, the program in the pane, the agent's report); the text may wait in the prompt, and calling again could add it twice.
 
-Section 19 of the acceptance suite checks each case with a stand-in zellij that runs a step of the test at a chosen moment: a prompt submitted while the zellij session is looked up, a hook waiting for the lock while the panes are read, a hook that had waited behind another holder, a zellij slow under the lock; with the paste, a prompt, a focus, another program, a held pane, a request of the agent, a hook of another session; a paste and an Enter that fail; two messages at once for one pane and for two, and one right after another. A live check typed through `disp say` into Claude Code 2.1.346, Codex 0.177.4 and agy 1.5.30, each done and out of focus, and each took the line as one prompt; while Claude Code ran a command, `disp say` refused with code 4. A draft left in the agent's prompt is not looked at: the text is added to it and goes out with it, as the owner accepted.
+Section 19 of the acceptance suite checks each case with a stand-in zellij that runs a step of the test at a chosen moment: a prompt submitted while the zellij session is looked up, a hook waiting for the lock while the panes are read, a hook that had waited behind another holder, a zellij slow under the lock; with the paste, a prompt, a focus, another program, a held pane, a request of the agent, a hook of another session; a paste and an Enter that fail; two messages at once for one pane, for two, and for panes of two zellij sessions with names alike, and one right after another. A live check typed through `disp say` into Claude Code 2.1.346, Codex 0.177.4 and agy 1.5.30, each done and out of focus, and each took the line as one prompt; while Claude Code ran a command, `disp say` refused with code 4. A draft left in the agent's prompt is not looked at: the text is added to it and goes out with it, as the owner accepted.
 
 **Hooks after an update: `disp install` repairs instead of adding, builds 0.8.028, 0.8.029 and 0.8.030.** A hook holds the canonical path of the program, and `disp install` used to recognise its own hook only by that exact command. Under Nix and Homebrew the path changes with every update, so a second `disp install` added a second set of hooks: while the old program was still there every event was handled twice, Telegram notifications included, and once it was collected every event ran a hook that failed with 127 (PR #24). Now `disp install` reads the command the way a shell would and takes it for its own when it is a plain call `[NAME=value …] <program> hook <agent>`, redirections allowed, whose program is disp. Such a hook gets the current path in place: only the program word changes, so the matcher, the timeout, other keys and the position stay. Disp hooks that repeat one another — the same matcher and the same command apart from the program path, as a run of earlier installs leaves them — are reduced to one. Hooks under different matchers, or with a different `NAME=value` prefix or redirection, are separate on purpose and all stay (in 0.8.028 any second disp hook under a matcher went, so of two hooks writing to different `DISP_STATE_DIR` one was lost). Of the repeats, the most durable one stays: a stable name of this program, then its versioned path, then an earlier install. In 0.8.028 the first one stayed, so a path of an earlier install standing before a stable link was repaired and the link removed; in 0.8.029 the versioned path of the current version standing before the link still won. In both cases the next update left a hook that failed with 127. This is done for every event in the file, not only the ones this version subscribes to. A hook that already reaches this program by a stable name — a link kept by the package manager, the bare name in `PATH`, a path with `~` or `$HOME` — is current and is not touched. A command that only has a disp path among its arguments, several commands in one line, wrappers and commands with substitutions are foreign: they are never changed, and the disp hook is added next to them. The path is quoted when the shell needs it. Two more things in the same place. A settings file that is a symbolic link (stow, a dotfiles repository) stays a link and the text goes to the file behind it; before, the link became a regular file with the mode of its target. When the target cannot be written, as in home-manager's read-only store, nothing changes and the message says where the link leads. And the copy made before a change no longer overwrites the only earlier one: the five most recent copies are kept, `<file>.bak-disp` being the newest and `<file>.1.bak-disp` … `<file>.4.bak-disp` the older ones.
 
@@ -2935,6 +2935,10 @@ on paste "( $(sy_hook 33055 UserPromptSubmit "$SO" | sed 's/ZELLIJ_PANE_ID=31/ZE
 again
 check "say: хук другой сессии во время вставки не мешает" "0/1/1/working" \
   "$said_rc/$(typed 31)/$(entered 31)/$(field "claude-$SO" .status)"
+# Before any hook there is no state directory: a command says what it did not find, at
+# once, and does not take that for a lock.
+first_out="$(DISP_STATE_DIR="$T/no-state-yet" "$DISP" ok nothing 2>&1)"
+check "первая команда до всех хуков: такой сессии нет" "1/Ничего не найдено под: nothing" "$?/$first_out"
 # Two messages at once for one pane: the second is refused while the first is typed, so
 # that they do not become one prompt, and goes through later. A message for another pane
 # is not held up.
@@ -2961,6 +2965,22 @@ check "say: в панель ушло только первое, отдельно
 check "say: и в другую панель — своё" "Review C." "$(cat "$SZ/input-32")"
 said "$SY" "Review B."
 check "say: второе ушло следом своей строкой" "0/Review A.|Review B." "$said_rc/$(paste -sd'|' "$SZ/input-31")"
+# Panes with the same number in two zellij sessions whose names are alike are different
+# panes: neither is held up by the other.
+SA="0c1d2e3f-0000-4000-8000-00000000d506"
+SB="0c1d2e3f-0000-4000-8000-00000000d507"
+for alike in "$SA r4+build" "$SB r4_build"; do
+  DISP_NOW=33055 ev claude "{\"session_id\":\"${alike% *}\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
+    ZELLIJ=0 ZELLIJ_SESSION_NAME="${alike#* }" ZELLIJ_PANE_ID=31
+done
+printf 'main\nr4+build\nr4_build\n' >"$SZ/sessions"
+on paste "$(say_aside "$SB" "Review B." alike)"
+: >"$SZ/calls"
+said "$SA" "Review A."
+check "say: панели с одним номером в сессиях r4+build и r4_build друг другу не мешают" "0/0/1/1" \
+  "$said_rc/$(rc_of alike)/$(grep -cF -- "r4+build action paste" "$SZ/calls")/$(grep -cF -- "r4_build action paste" "$SZ/calls")"
+echo main >"$SZ/sessions"
+rm -f "$SZ"/input-*
 # The agent takes a moment to tell that its turn began. A message right after the first
 # must not find the session still done.
 on write "( sleep 0.5; $(sy_hook 33055 UserPromptSubmit) ) >/dev/null 2>&1 &"
@@ -2973,16 +2993,22 @@ panes_run "claude --resume" Done
 if command -v flock >/dev/null; then
   # A writer that waits for the lock may be about to write without it: nothing is typed
   # while one waits, though the lock itself is free.
-  flock "$DISP_STATE_DIR/waiting.1.2.3" sleep 4 &
+  # It shows that by a shared lock on the directory of the records. Files of other
+  # people in the state directory are none of disp's business, whatever their names.
+  echo "mine" >"$DISP_STATE_DIR/waiting.notes"
+  echo "mine" >"$DISP_STATE_DIR/waiting.1.2.3"
+  flock -s "$DISP_STATE_DIR/sessions" sleep 4 &
   writer=$!
   sleep 0.2
   again
   check "say: кто-то ждёт блокировку — не печатает, код 4" "4/0/0" "$said_rc/$(typed 31)/$(entered 31)"
   wait "$writer"
   again
-  check "say: ждавшего больше нет — текст ушёл, его файл убран" "0/1/1/0" \
-    "$said_rc/$(typed 31)/$(entered 31)/$(ls "$DISP_STATE_DIR" | grep -c '^waiting')"
-  on paste "flock '$DISP_STATE_DIR/waiting.1.2.4' sleep 4 >/dev/null 2>&1 &"
+  check "say: ждавшего больше нет — текст ушёл" "0/1/1" "$said_rc/$(typed 31)/$(entered 31)"
+  check "say: посторонние файлы в каталоге состояния целы" "mine/mine" \
+    "$(cat "$DISP_STATE_DIR/waiting.notes")/$(cat "$DISP_STATE_DIR/waiting.1.2.3")"
+  rm -f "$DISP_STATE_DIR"/waiting.*
+  on paste "flock -s '$DISP_STATE_DIR/sessions' sleep 4 >/dev/null 2>&1 &"
   again
   check "say: кто-то стал ждать блокировку после вставки — Enter не нажат, код 5" "5/1/0" \
     "$said_rc/$(typed 31)/$(entered 31)"
@@ -3001,6 +3027,17 @@ if command -v flock >/dev/null; then
   wait "$locker" "$hook"
   rm -f "$SZ/on-panes"
   sy 33058 Stop
+  # A hook that can neither take the lock nor show that it writes without it writes
+  # nothing: nobody would know that the record is about to change.
+  flock "$DISP_STATE_DIR/lock" sleep 5 &
+  locker=$!
+  flock "$DISP_STATE_DIR/sessions" sleep 5 &
+  looker=$!
+  sleep 0.2
+  sy 33059 UserPromptSubmit
+  check "хук без блокировки, которого не видно, запись не меняет" "done" "$(field "claude-$SY" .status)"
+  has "и говорит об этом в hook.log" "состояние заблокировано" "$(tail -n 1 "$DISP_STATE_DIR/hook.log")"
+  wait "$locker" "$looker"
 fi
 : >"$SZ/calls"
 # A failed turn is the owner's to look at.

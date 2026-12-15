@@ -8,46 +8,27 @@ use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Paths;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::model::Session;
+use crate::t;
 
-/// How long to wait for the lock before working without it.
+/// How long a writer that can be seen waits for the lock before it works without it.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
 /// How long [`Store::quiet_lock`] leaves the lock to the writers that wait for it.
 const QUIET_STEP: Duration = Duration::from_millis(5);
 
-/// What the name of the file of a waiting writer begins with ([`Waiting`]).
-const WAITING: &str = "waiting.";
-
-/// The lock of the state, or the right to write without it ([`Store::lock`]). Released
-/// when dropped.
+/// The right to change the records ([`Store::lock`]): the lock of the state, or the sign
+/// that a writer works without it ([`Store::announce`]). Released when dropped.
 #[derive(Debug)]
 pub struct Held {
-    _lock: File,
-    _waiting: Option<Waiting>,
-}
-
-/// The sign that a writer waits for the lock of the state or writes without it: a file of
-/// its own in the state directory, locked as long as the writer lives. One that is not
-/// locked was left by a writer that was killed.
-#[derive(Debug)]
-struct Waiting {
-    path: PathBuf,
     _file: File,
-}
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
 }
 
 /// The lock of the state, taken when no writer waited for it ([`Store::quiet_lock`]).
@@ -140,85 +121,61 @@ impl Store {
             .collect()
     }
 
-    /// Takes the shared lock of the state. If that fails within three seconds, goes on
-    /// without the lock: an event is better handled without it than lost.
+    /// The right to change the records. Takes the lock of the state; if that fails within
+    /// three seconds, goes on without it: an event is better handled without the lock than
+    /// lost.
     ///
-    /// While it waits, and as long as the result lives when it goes on without the lock,
-    /// [`Store::quiet_lock`] sees it ([`Waiting`]).
-    pub fn lock(&self) -> Option<Held> {
-        let lock = open_lock(&self.paths.lock())?;
-        if lock.try_lock().is_ok() {
-            return Some(Held {
-                _lock: lock,
-                _waiting: None,
-            });
+    /// From the start of its wait, and as long as the result lives when it goes on without
+    /// the lock, [`Store::quiet_lock`] sees the writer ([`Store::announce`]). The three
+    /// seconds count only from the moment it can be seen. A writer that has neither the
+    /// lock nor the sign gets an error and must not write.
+    pub fn lock(&self) -> Result<Held> {
+        // Both are in the state directory, which a command run before any hook finds
+        // missing.
+        self.ensure_dirs()?;
+        let started = Instant::now();
+        let mut lock = None;
+        let mut sign: Option<(File, Instant)> = None;
+        loop {
+            lock = lock.or_else(|| open_lock(&self.paths.lock()));
+            if let Some(file) = lock.take_if(|file| file.try_lock().is_ok()) {
+                return Ok(Held { _file: file });
+            }
+            if sign.is_none() {
+                sign = self.announce().map(|file| (file, Instant::now()));
+            }
+            let seen_since = sign.as_ref().map_or(started, |(_, since)| *since);
+            if seen_since.elapsed() >= LOCK_WAIT {
+                return match sign {
+                    Some((file, _)) => Ok(Held { _file: file }),
+                    None => Err(Error::Msg(
+                        t!(
+                            "the state is locked",
+                            "состояние заблокировано",
+                            "стан заблоковано"
+                        )
+                        .to_string(),
+                    )),
+                };
+            }
+            thread::sleep(Duration::from_millis(1));
         }
-        // The wait is counted only from here on, when the writer can be seen.
-        let waiting = self.announce();
-        let taken = acquire(&lock, LOCK_WAIT);
-        Some(Held {
-            _lock: lock,
-            _waiting: waiting.filter(|_| !taken),
-        })
     }
 
-    /// Shows that this writer waits for the lock. Nothing another process does can stand
-    /// in the way. `None` when the state directory takes no new file; then a session file,
-    /// which is written through a new file too, can hardly be written either.
-    fn announce(&self) -> Option<Waiting> {
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        let since_epoch = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let name = format!(
-            "{WAITING}{}.{}.{}",
-            std::process::id(),
-            since_epoch.as_nanos(),
-            COUNT.fetch_add(1, Ordering::Relaxed)
-        );
-        // Locked before it gets the name `writer_waits` looks for: whoever sees the file
-        // unlocked may take it for a leftover.
-        let hidden = self.paths.state_dir.join(format!(".{name}"));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&hidden)
-            .ok()?;
-        let waiting = Waiting {
-            path: self.paths.state_dir.join(name),
-            _file: file,
-        };
-        if waiting._file.try_lock().is_err() || fs::rename(&hidden, &waiting.path).is_err() {
-            let _ = fs::remove_file(&hidden);
-            return None;
-        }
-        Some(waiting)
+    /// Shows that this writer waits for the lock or works without it, as long as the
+    /// returned file is open: a shared lock on the directory of the records. It needs no
+    /// file of its own, so nothing has to be created and nothing is left behind by a
+    /// writer that was killed. `None` while [`Store::writer_waits`] looks, which takes
+    /// microseconds, or when the directory cannot be opened.
+    fn announce(&self) -> Option<File> {
+        let records = File::open(&self.paths.sessions).ok()?;
+        records.try_lock_shared().is_ok().then_some(records)
     }
 
-    /// Whether a writer waits for the lock of the state or writes without it. Also when
-    /// that cannot be told. Removes what killed writers left.
+    /// Whether a writer waits for the lock of the state or works without it. Also when
+    /// that cannot be told.
     fn writer_waits(&self) -> bool {
-        let Ok(mut entries) = fs::read_dir(&self.paths.state_dir) else {
-            return true;
-        };
-        entries.any(|entry| {
-            let Ok(entry) = entry else {
-                return true;
-            };
-            if !entry.file_name().to_string_lossy().starts_with(WAITING) {
-                return false;
-            }
-            let file = match File::open(entry.path()) {
-                Ok(file) => file,
-                Err(err) => return err.kind() != io::ErrorKind::NotFound,
-            };
-            if file.try_lock().is_err() {
-                return true;
-            }
-            let _ = fs::remove_file(entry.path());
-            false
-        })
+        !File::open(&self.paths.sessions).is_ok_and(|records| records.try_lock().is_ok())
     }
 
     /// The lock of the state at a moment when no writer waits for it, or `None` when
@@ -258,12 +215,11 @@ impl Store {
         acquire(&file, wait).then_some(file)
     }
 
-    /// The right to type a message into the zellij pane at `place`, or `None` while
-    /// another process has it. Hooks and other panes are not held up by it. Released when
-    /// the returned file is closed, including when the process crashes.
-    pub fn typing_lock(&self, place: &str) -> Option<File> {
-        let file = open_lock(&self.paths.typing_lock(place))?;
-        file.try_lock().is_ok().then_some(file)
+    /// The right to type a message into the zellij pane at `place`. `Ok(None)`: another
+    /// process has it. Hooks and other panes are not held up by it. Released when the
+    /// returned file is closed, including when the process crashes.
+    pub fn typing_lock(&self, place: &str) -> Result<Option<File>> {
+        try_lock_file(&self.paths.typing_lock(place))
     }
 
     /// The lock of the tray icon: a running `disp-tray` holds it so that a second one does
@@ -271,17 +227,7 @@ impl Store {
     /// when the returned file is closed, including when the process crashes.
     pub fn tray_lock(&self) -> Result<Option<File>> {
         self.ensure_dirs()?;
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(self.paths.tray_lock())?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(err)) => Err(err.into()),
-        }
+        try_lock_file(&self.paths.tray_lock())
     }
 
     /// Appends an entry to the journal of status changes.
@@ -372,14 +318,28 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 }
 
 /// Opens a lock file, creating it.
-fn open_lock(path: &Path) -> Option<File> {
+fn open_lock_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .mode(0o600)
         .open(path)
-        .ok()
+}
+
+/// [`open_lock_file`], or `None` when that fails.
+fn open_lock(path: &Path) -> Option<File> {
+    open_lock_file(path).ok()
+}
+
+/// Takes the lock file `path` at once. `Ok(None)`: another process holds it.
+fn try_lock_file(path: &Path) -> Result<Option<File>> {
+    let file = open_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(err)) => Err(err.into()),
+    }
 }
 
 /// Waits up to `wait` for the lock of `file`. Returns whether it is held.
@@ -407,7 +367,7 @@ mod tests {
         fn new(name: &str) -> Scratch {
             let dir =
                 std::env::temp_dir().join(format!("disp-store-{name}-{}", std::process::id()));
-            assert!(fs::create_dir_all(&dir).is_ok());
+            assert!(fs::create_dir_all(dir.join("sessions")).is_ok());
             Scratch(dir)
         }
 
@@ -439,16 +399,6 @@ mod tests {
         })
     }
 
-    /// The files of waiting writers, also those not shown yet.
-    fn announced(store: &Store) -> usize {
-        fs::read_dir(&store.paths.state_dir).map_or(0, |entries| {
-            entries
-                .flatten()
-                .filter(|entry| entry.file_name().to_string_lossy().contains(WAITING))
-                .count()
-        })
-    }
-
     const SHORT: Duration = Duration::from_millis(50);
     const LONG: Duration = Duration::from_secs(2);
 
@@ -461,61 +411,152 @@ mod tests {
         assert!(quiet.is_some());
         assert!(store.try_lock_for(SHORT).is_none());
         drop(quiet);
-        // A writer waits: the lock itself is free, but not quiet.
+        // Writers wait, two of them, then one: the lock itself is free, but not quiet.
         let waiting = store.announce();
-        assert!(waiting.is_some() && announced(&store) == 1);
+        let second = store.announce();
+        assert!(waiting.is_some() && second.is_some());
+        assert!(store.quiet_lock(SHORT).is_none());
+        drop(second);
         assert!(store.quiet_lock(SHORT).is_none());
         // The lock was given back, so that the writer could have it.
         assert!(store.try_lock_for(LONG).is_some());
         drop(waiting);
-        assert_eq!(announced(&store), 0);
         assert!(store.quiet_lock(LONG).is_some());
-        // What a killed writer left is no writer, and is removed.
-        let left = store.paths.state_dir.join(format!("{WAITING}1.2.3"));
-        assert!(File::create(&left).is_ok());
-        assert!(store.quiet_lock(LONG).is_some() && !left.exists());
+        // Whether writers wait cannot be told: not quiet either.
+        assert!(fs::remove_dir(&store.paths.sessions).is_ok());
+        assert!(store.quiet_lock(SHORT).is_none());
     }
 
     #[test]
-    fn writers_are_announced_whatever_others_do() {
-        let scratch = Scratch::new("announce");
+    fn the_quiet_lock_leaves_every_file_alone() {
+        let scratch = Scratch::new("files");
         let store = scratch.store();
-        // Looks at the queue, one after another, do not keep a writer from it, and no look
-        // takes a writer that waits for a leftover.
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let missed = thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
-                        store.writer_waits();
-                    }
-                });
-            }
-            // Nothing is asserted before the looks are stopped: a panic here would leave
-            // them running, and the test would hang instead of failing.
-            let missed = (0..2000).find(|_| {
-                let waiting = store.announce();
-                waiting.is_none() || !store.writer_waits() || announced(&store) != 1
+        let dir = &store.paths.state_dir;
+        let files = ["waiting.1.2.3", "waiting.notes", "sessions/claude-a.json"];
+        for name in files {
+            assert!(fs::write(dir.join(name), name).is_ok());
+        }
+        assert!(store.quiet_lock(LONG).is_some());
+        assert!(store.lock().is_ok());
+        for name in files {
+            assert_eq!(
+                fs::read_to_string(dir.join(name)).ok().as_deref(),
+                Some(name)
+            );
+        }
+    }
+
+    /// Waits for the right to write in a thread of its own while `meanwhile` runs. Returns
+    /// what the writer got and how long it took.
+    fn write_while(store: &Store, meanwhile: impl FnOnce()) -> (Result<Held>, Duration) {
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let started = Instant::now();
+                let held = store.lock();
+                (held, started.elapsed())
             });
-            stop.store(true, Ordering::Relaxed);
-            missed
+            meanwhile();
+            writer
+                .join()
+                .unwrap_or_else(|_| panic!("the writer failed"))
+        })
+    }
+
+    #[test]
+    fn a_writer_kept_from_showing_itself_waits_from_the_moment_it_can() {
+        let scratch = Scratch::new("late");
+        let store = scratch.store();
+        // A look at the queue that takes unusually long.
+        let Ok(look) = File::open(&store.paths.sessions) else {
+            panic!("the directory is there");
+        };
+        assert!(look.try_lock().is_ok());
+        let lock = store.try_lock_for(LONG);
+        assert!(lock.is_some());
+        let late = Duration::from_millis(500);
+        let (held, waited) = write_while(&store, || {
+            thread::sleep(late);
+            drop(look);
         });
-        assert_eq!(missed, None);
+        assert!(held.is_ok() && waited >= late + LOCK_WAIT, "{waited:?}");
+        // It writes without the lock now, and is seen.
+        drop(lock);
+        assert!(store.quiet_lock(SHORT).is_none());
+        drop(held);
+        assert!(store.quiet_lock(LONG).is_some());
+    }
+
+    #[test]
+    fn the_lock_is_had_at_once_before_anything_was_recorded() {
+        let scratch = Scratch::new("first");
+        let mut store = scratch.store();
+        store.paths.state_dir.push("new");
+        store.paths.sessions = store.paths.state_dir.join("sessions");
+        let started = Instant::now();
+        assert!(store.lock().is_ok() && started.elapsed() < LOCK_WAIT);
+    }
+
+    #[test]
+    fn a_writer_with_neither_the_lock_nor_the_sign_must_not_write() {
+        let scratch = Scratch::new("neither");
+        let store = scratch.store();
+        let Ok(look) = File::open(&store.paths.sessions) else {
+            panic!("the directory is there");
+        };
+        assert!(look.try_lock().is_ok());
+        let lock = store.try_lock_for(LONG);
+        assert!(lock.is_some());
+        assert!(write_while(&store, || {}).0.is_err());
+        // The lock alone is enough.
+        drop(lock);
+        assert!(store.lock().is_ok());
+    }
+
+    #[test]
+    fn a_writer_shows_itself_when_nothing_can_be_created_in_the_state_directory() {
+        let scratch = Scratch::new("closed");
+        let store = scratch.store();
+        let mode = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&store.paths.state_dir, fs::Permissions::from_mode(mode))
+        };
+        let lock = store.try_lock_for(LONG);
+        assert!(lock.is_some());
+        assert!(mode(0o555).is_ok());
+        let (held, _) = write_while(&store, || {});
+        drop(lock);
+        let quiet = store.quiet_lock(SHORT);
+        // Before anything is asserted, so that the directory can be removed.
+        assert!(mode(0o700).is_ok());
+        assert!(held.is_ok() && quiet.is_none());
     }
 
     #[test]
     fn one_message_at_a_time_is_typed_into_a_pane() {
         let scratch = Scratch::new("typing");
         let store = scratch.store();
-        let first = store.typing_lock("zellij:dev#4");
-        assert!(first.is_some());
-        assert!(store.typing_lock("zellij:dev#4").is_none());
-        // Another pane, another zellij session and the hooks go on.
-        assert!(store.typing_lock("zellij:dev#5").is_some());
-        assert!(store.typing_lock("zellij:a/b c#4").is_some());
+        let free = |place: &str| store.typing_lock(place).is_ok_and(|lock| lock.is_some());
+        let first = store.typing_lock("zellij:r4+build#4");
+        assert!(first.as_ref().is_ok_and(Option::is_some));
+        assert!(
+            store
+                .typing_lock("zellij:r4+build#4")
+                .is_ok_and(|lock| lock.is_none())
+        );
+        // Another pane, another zellij session, however alike its name, and the hooks go on.
+        for other in [
+            "zellij:r4+build#5",
+            "zellij:r4_build#4",
+            "zellij:r4 build#4",
+        ] {
+            assert!(free(other), "{other}");
+        }
         assert!(store.try_lock_for(LONG).is_some());
         drop(first);
-        assert!(soon(|| store.typing_lock("zellij:dev#4").is_some()));
+        assert!(soon(|| free("zellij:r4+build#4")));
+        // A slash cannot be in a file name, and what stands for it is not taken for it.
+        let slash = store.typing_lock("zellij:a/b#4");
+        assert!(slash.is_ok_and(|lock| lock.is_some() && free("zellij:a%2Fb#4")));
     }
 
     #[test]
@@ -524,25 +565,15 @@ mod tests {
         let store = scratch.store();
         // One that got the lock does not wait.
         let lock = store.lock();
-        assert!(lock.is_some() && !store.writer_waits());
-        thread::scope(|scope| {
-            let late = scope.spawn(|| {
-                let started = Instant::now();
-                let held = store.lock();
-                (held, started.elapsed())
-            });
-            assert!(soon(|| store.writer_waits()));
-            // It gives up after its three seconds, goes on without the lock, and is still
-            // seen, also once the lock is free again.
-            let Ok((held, waited)) = late.join() else {
-                panic!("the writer failed");
-            };
-            assert!(held.is_some() && waited >= LOCK_WAIT);
-            drop(lock);
-            assert!(store.quiet_lock(SHORT).is_none());
-            drop(held);
-            assert!(store.quiet_lock(LONG).is_some());
-        });
+        assert!(lock.is_ok() && soon(|| !store.writer_waits()));
+        // Another gives up after its three seconds, goes on without the lock, and is still
+        // seen, also once the lock is free again.
+        let (held, waited) = write_while(&store, || assert!(soon(|| store.writer_waits())));
+        assert!(held.is_ok() && waited >= LOCK_WAIT);
+        drop(lock);
+        assert!(store.quiet_lock(SHORT).is_none());
+        drop(held);
+        assert!(store.quiet_lock(LONG).is_some());
     }
 
     #[test]
@@ -556,7 +587,7 @@ mod tests {
         thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 let held = store.lock();
-                (held.is_some(), since.elapsed())
+                (held.is_ok(), since.elapsed())
             });
             // It is seen though the quiet lock is held, so another one cannot come
             // between and use up the rest of its wait.
