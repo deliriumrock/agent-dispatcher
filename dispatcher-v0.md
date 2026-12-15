@@ -406,6 +406,8 @@ The review after that found that the same step also set the count of running chi
 
 All of this is checked twice, right before the paste and right before the Enter (`panes::clear_to_type`): the record, which must still be the one read at the start (`Session::rev`), the other sessions of the pane, then `list-panes`, and last `list-clients`, since a person changes the focus at any moment. Each time it happens under the lock of the state, and the lock is held until the key is typed. A hook waits three seconds for that lock and then writes without it, and it may have spent most of them behind another holder. So a writer that has to wait holds a shared lock on the directory `sessions/` for as long as it waits or writes without the lock of the state (`Store::announce`), and `disp say` types only under a lock of the state taken when nobody held that one (`Store::quiet_lock`). Nothing is created for it and nothing has to be cleaned up. The three seconds of a writer count from the moment it can be seen, and one that has neither the lock nor the sign must not write: `Store::lock` gives it an error, the hook puts that into `hook.log`, and a command says that nothing was saved. Those that wait go first, and one that comes later has its three seconds before it, while the check must be over in one second and the typing in two. The slow look-up of the zellij session (`list-sessions`) comes before the lock, and the lock is free for the 300 ms between the paste and the Enter, so a hook of another session is not held up and does not stop the Enter.
 
+A hook of 0.8.041 or earlier does not show that it waits, and one that runs while the file is replaced goes on with the old version. So `make install` ends only when the hooks that were running are gone (`make drain`, ten seconds at most, then an error), and nothing may send messages by itself before that. The panel and the tray icon of the old version go on too, but they begin a turn of a zellij session only under the lock of the state.
+
 One message at a time goes into a pane: `disp say` holds `typing.<place>.lock` in the state directory from the first check to the end (`Store::typing_lock`; the place is written as it is, only `/` and `%` by their codes, so two places never share a lock), and a second call for the same pane ends with code 4 and types nothing. Without this, two calls could both paste in the 300 ms when the lock of the state is free, and the agent got one prompt of two messages and an empty Enter. After the Enter the pane is kept until the agent's hook changes the record, for two seconds at most: until then the session still looks done, and the next message would go to an agent already at work.
 
 What zellij shows cannot be held. A client that focuses the pane, or a program that changes in it, after zellij answered and before it takes the input is not seen. This holds for the paste and for the Enter alike, and lasts as long as the two calls of `zellij` around it, 20 to 40 ms each on the owner's machine, longer under load.
@@ -3027,6 +3029,24 @@ if command -v flock >/dev/null; then
   wait "$locker" "$hook"
   rm -f "$SZ/on-panes"
   sy 33058 Stop
+  # A hook that runs while disp is being replaced goes on with the old version, which the
+  # new one may not see: the installation is over only when that hook is gone.
+  ROOT="$(dirname "$(readlink -f "$0")")"
+  if command -v make >/dev/null && command -v pgrep >/dev/null && [ -f "$ROOT/Makefile" ]; then
+    flock "$DISP_STATE_DIR/lock" sleep 2 &
+    locker=$!
+    sleep 0.1
+    sh -c "$(sy_hook 33058 UserPromptSubmit)" >/dev/null 2>&1 &
+    hook=$!
+    sleep 0.2
+    before="$(field "claude-$SY" .status)"
+    make -s -C "$ROOT" drain >/dev/null 2>&1
+    drained=$?
+    check "установка ждёт хук, который уже работал" "done/0/working" \
+      "$before/$drained/$(field "claude-$SY" .status)"
+    wait "$locker" "$hook"
+    sy 33058 Stop
+  fi
   # A hook that can neither take the lock nor show that it writes without it writes
   # nothing: nobody would know that the record is about to change.
   flock "$DISP_STATE_DIR/lock" sleep 5 &

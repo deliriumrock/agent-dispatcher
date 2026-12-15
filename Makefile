@@ -13,7 +13,7 @@ PREFIX ?= $(HOME)/.local
 BIN := $(PREFIX)/bin/disp
 BUILT := target/release/disp
 
-.PHONY: build test install gui install-gui tray install-tray bump
+.PHONY: build test install drain gui install-gui tray install-tray bump
 
 build:
 	cargo build --release
@@ -27,7 +27,25 @@ test: build
 install: build
 	install -m 755 $(BUILT) $(BIN).new
 	mv -f $(BIN).new $(BIN)
+	@$(MAKE) --no-print-directory drain
 	@$(BIN) --version
+
+# Waits for the hooks that run now. One that was already running when the file was
+# replaced goes on with the old version and may write a session record in a way the new
+# one does not see coming, so `disp say` could type to an agent that has just begun a
+# turn. A hook lives for a few seconds at most.
+drain:
+	@command -v pgrep >/dev/null || { sleep 5; exit 0; }; \
+	left=$$(pgrep -u "$$(id -u)" -f '^([^ ]*/)?disp hook ' | tr '\n' ' '); \
+	for _ in $$(seq 100); do \
+	  now=$$left; left=; \
+	  for pid in $$now; do kill -0 "$$pid" 2>/dev/null && left="$$left $$pid"; done; \
+	  [ -z "$$left" ] && exit 0; \
+	  sleep 0.1; \
+	done; \
+	echo "hooks of the previous version still run, processes:$$left" >&2; \
+	echo "do not use disp say until they are gone" >&2; \
+	exit 1
 
 # The graphical shell is a separate package with heavy dependencies: it takes about two
 # minutes to build.

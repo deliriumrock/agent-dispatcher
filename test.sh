@@ -1649,6 +1649,24 @@ if command -v flock >/dev/null; then
   wait "$locker" "$hook"
   rm -f "$SZ/on-panes"
   sy 33058 Stop
+  # A hook that runs while disp is being replaced goes on with the old version, which the
+  # new one may not see: the installation is over only when that hook is gone.
+  ROOT="$(dirname "$(readlink -f "$0")")"
+  if command -v make >/dev/null && command -v pgrep >/dev/null && [ -f "$ROOT/Makefile" ]; then
+    flock "$DISP_STATE_DIR/lock" sleep 2 &
+    locker=$!
+    sleep 0.1
+    sh -c "$(sy_hook 33058 UserPromptSubmit)" >/dev/null 2>&1 &
+    hook=$!
+    sleep 0.2
+    before="$(field "claude-$SY" .status)"
+    make -s -C "$ROOT" drain >/dev/null 2>&1
+    drained=$?
+    check "установка ждёт хук, который уже работал" "done/0/working" \
+      "$before/$drained/$(field "claude-$SY" .status)"
+    wait "$locker" "$hook"
+    sy 33058 Stop
+  fi
   # A hook that can neither take the lock nor show that it writes without it writes
   # nothing: nobody would know that the record is about to change.
   flock "$DISP_STATE_DIR/lock" sleep 5 &
