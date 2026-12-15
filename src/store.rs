@@ -20,6 +20,29 @@ use crate::model::Session;
 /// How long to wait for the lock before working without it.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// How long a writer tries to announce that it waits for the lock. Only a look of
+/// [`Store::quiet_lock`], a few microseconds long, stands in its way.
+const ANNOUNCE_WAIT: Duration = Duration::from_millis(100);
+
+/// How long [`Store::quiet_lock`] leaves the lock to the writers that wait for it.
+const QUIET_STEP: Duration = Duration::from_millis(5);
+
+/// The lock of the state, taken when no writer waited for it ([`Store::quiet_lock`]).
+/// Released when dropped.
+#[derive(Debug)]
+pub struct Quiet {
+    since: Instant,
+    _lock: File,
+}
+
+impl Quiet {
+    /// When no writer waited: for less than three seconds from this moment none writes
+    /// without the lock.
+    pub fn since(&self) -> Instant {
+        self.since
+    }
+}
+
 /// A journal entry: a status change of a session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JournalEvent {
@@ -94,13 +117,48 @@ impl Store {
             .collect()
     }
 
-    /// Takes the shared lock of the state. If that fails within three seconds, returns the
-    /// file without the lock: an event is better handled without it than lost.
+    /// Takes the shared lock of the state. If that fails within three seconds, goes on
+    /// without the lock: an event is better handled without it than lost.
     /// The lock is released when the returned file is closed.
+    ///
+    /// While it waits, and as long as the returned file lives when it goes on without the
+    /// lock, the writer holds `Paths::waiting_lock` shared, so that [`Store::quiet_lock`]
+    /// sees it.
     pub fn lock(&self) -> Option<File> {
         let file = open_lock(&self.paths.lock())?;
-        let _ = acquire(&file, LOCK_WAIT);
-        Some(file)
+        let waiting = open_lock(&self.paths.waiting_lock())
+            .filter(|waiting| acquire(|| waiting.try_lock_shared(), ANNOUNCE_WAIT));
+        // The wait is counted only from here on, when the writer can be seen.
+        if acquire(|| file.try_lock(), LOCK_WAIT) {
+            return Some(file);
+        }
+        waiting.or(Some(file))
+    }
+
+    /// The lock of the state at a moment when no writer waits for it, or `None` when
+    /// there was no such moment within `wait`. Writers that wait are let through first.
+    ///
+    /// For work that a record must not change under: a writer waits for the lock three
+    /// seconds and then writes without it ([`Store::lock`]), and it may have spent most
+    /// of them behind another holder. With this lock no such writer is there, and one that
+    /// comes later has its three seconds before it. So for less than three seconds after
+    /// [`Quiet::since`] nothing is written.
+    pub fn quiet_lock(&self, wait: Duration) -> Option<Quiet> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let lock = self.try_lock_for(left)?;
+            let since = Instant::now();
+            // Only a look: the file is closed at once, so that the writers that come
+            // under the lock can be seen by the next one who asks.
+            match open_lock(&self.paths.waiting_lock())?.try_lock() {
+                Ok(()) => return Some(Quiet { since, _lock: lock }),
+                Err(TryLockError::WouldBlock) if since < deadline => {}
+                Err(_) => return None,
+            }
+            drop(lock);
+            thread::sleep(QUIET_STEP);
+        }
     }
 
     /// The lock of the state, or `None` when it cannot be had within three seconds. For
@@ -112,7 +170,7 @@ impl Store {
     /// The lock of the state, or `None` when it cannot be had within `wait`.
     pub fn try_lock_for(&self, wait: Duration) -> Option<File> {
         let file = open_lock(&self.paths.lock())?;
-        acquire(&file, wait).then_some(file)
+        acquire(|| file.try_lock(), wait).then_some(file)
     }
 
     /// The lock of the tray icon: a running `disp-tray` holds it so that a second one does
@@ -231,16 +289,139 @@ fn open_lock(path: &Path) -> Option<File> {
         .ok()
 }
 
-/// Waits up to `wait` for the lock of `file`. Returns whether it is held.
-fn acquire(file: &File, wait: Duration) -> bool {
+/// Waits up to `wait` for the lock that `attempt` tries to take. Returns whether it is
+/// held.
+fn acquire(attempt: impl Fn() -> std::result::Result<(), TryLockError>, wait: Duration) -> bool {
     let deadline = Instant::now() + wait;
     loop {
-        match file.try_lock() {
+        match attempt() {
             Ok(()) => return true,
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(1));
             }
             Err(_) => return false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A state directory of its own, removed at the end of the test.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let dir =
+                std::env::temp_dir().join(format!("disp-store-{name}-{}", std::process::id()));
+            assert!(fs::create_dir_all(&dir).is_ok());
+            Scratch(dir)
+        }
+
+        fn store(&self) -> Store {
+            Store::new(Paths {
+                state_dir: self.0.clone(),
+                sessions: self.0.join("sessions"),
+                conf_file: self.0.join("env"),
+            })
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Waits up to two seconds for `condition`. Another test that starts a process holds
+    /// a copy of every open lock until that process runs, so a lock just released may
+    /// still look taken.
+    fn soon(condition: impl Fn() -> bool) -> bool {
+        (0..2000).any(|_| {
+            let met = condition();
+            if !met {
+                thread::sleep(Duration::from_millis(1));
+            }
+            met
+        })
+    }
+
+    /// Whether some writer waits for the lock of `store` now.
+    fn awaited(store: &Store) -> bool {
+        open_lock(&store.paths.waiting_lock()).is_some_and(|file| file.try_lock().is_err())
+    }
+
+    const SHORT: Duration = Duration::from_millis(50);
+    const LONG: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn the_quiet_lock_lets_waiting_writers_through_first() {
+        let scratch = Scratch::new("quiet");
+        let store = scratch.store();
+        // Nobody waits: the lock is had, and nobody else gets it meanwhile.
+        let quiet = store.quiet_lock(LONG);
+        assert!(quiet.is_some());
+        assert!(store.try_lock_for(SHORT).is_none());
+        drop(quiet);
+        // A writer waits: the lock itself is free, but not quiet.
+        let waiting = open_lock(&store.paths.waiting_lock())
+            .filter(|file| acquire(|| file.try_lock_shared(), LONG));
+        assert!(waiting.is_some());
+        assert!(store.quiet_lock(SHORT).is_none());
+        // The lock was given back, so that the writer could have it.
+        assert!(store.try_lock_for(LONG).is_some());
+        drop(waiting);
+        assert!(store.quiet_lock(LONG).is_some());
+    }
+
+    #[test]
+    fn a_writer_is_seen_while_it_waits_and_while_it_writes_without_the_lock() {
+        let scratch = Scratch::new("writer");
+        let store = scratch.store();
+        // One that got the lock does not wait.
+        let lock = store.lock();
+        assert!(lock.is_some() && soon(|| !awaited(&store)));
+        thread::scope(|scope| {
+            let late = scope.spawn(|| {
+                let started = Instant::now();
+                let held = store.lock();
+                (held, started.elapsed())
+            });
+            assert!(soon(|| awaited(&store)));
+            // It gives up after its three seconds, goes on without the lock, and is still
+            // seen, also once the lock is free again.
+            let Ok((held, waited)) = late.join() else {
+                panic!("the writer failed");
+            };
+            assert!(held.is_some() && waited >= LOCK_WAIT);
+            drop(lock);
+            assert!(store.quiet_lock(SHORT).is_none());
+            drop(held);
+            assert!(store.quiet_lock(LONG).is_some());
+        });
+    }
+
+    #[test]
+    fn a_writer_that_comes_under_the_quiet_lock_is_before_the_next_one() {
+        let scratch = Scratch::new("next");
+        let store = scratch.store();
+        let Some(quiet) = store.quiet_lock(LONG) else {
+            panic!("the lock is free");
+        };
+        let since = quiet.since();
+        thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let held = store.lock();
+                (held.is_some(), since.elapsed())
+            });
+            // It is seen though the quiet lock is held, so another one cannot come
+            // between and use up the rest of its wait.
+            assert!(soon(|| awaited(&store)));
+            assert!(!writer.is_finished());
+            drop(quiet);
+            // It gets the lock itself as soon as it is free.
+            assert!(writer.join().is_ok_and(|(held, at)| held && at < LOCK_WAIT));
+        });
     }
 }

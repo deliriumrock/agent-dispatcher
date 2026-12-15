@@ -16,7 +16,7 @@ use crate::config::{Paths, Settings, env_nonempty};
 use crate::detect::{Unanswered, run_until, run_with_timeout};
 use crate::model::{Session, Status};
 use crate::notify;
-use crate::store::{self, Store};
+use crate::store::{self, Quiet, Store};
 use crate::text::clip;
 use crate::tr;
 
@@ -328,12 +328,15 @@ pub const SAY_MAX: usize = 1000;
 /// How long [`say`] lets the agent take in the pasted text before it presses Enter.
 const SAY_ENTER_DELAY: Duration = Duration::from_millis(300);
 
-/// How long [`say`] may read zellij under the lock before it types: a hook waits three
-/// seconds for the lock and then writes without it.
+/// How long [`say`] waits for the lock of the state with no hook waiting for it.
+const SAY_LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// How long [`say`] may check under the lock before it types.
 const SAY_READ_BUDGET: Duration = Duration::from_millis(1000);
 
-/// How long [`say`] may hold the lock in all, the Enter included.
-const SAY_LOCK_BUDGET: Duration = Duration::from_millis(2500);
+/// By when, from the moment the lock was taken, [`say`] must have typed: a hook that came
+/// meanwhile waits three seconds and then writes without the lock.
+const SAY_LOCK_BUDGET: Duration = Duration::from_millis(2000);
 
 /// Why [`say`] did not deliver its text. Each kind has its own exit code in `disp say`,
 /// so that a caller tells "try again later" from "impossible" and from "typed, but not
@@ -349,9 +352,10 @@ pub enum Refusal {
     /// Nothing was typed: the pane is in the focus of a zellij client, where a person
     /// may be typing.
     Focused(String),
-    /// The text was pasted into the prompt, but the Enter did not go or is not
-    /// confirmed: the pane came into focus, the session changed, or zellij failed. The
-    /// text may wait in the prompt, so calling again could add it a second time.
+    /// The text was or may have been pasted into the prompt, but it is not known to be
+    /// sent: zellij did not confirm the paste or the Enter, or a check before the Enter
+    /// failed. The text may wait in the prompt, so calling again could add it a second
+    /// time.
     Unsent(String),
 }
 
@@ -384,12 +388,15 @@ pub fn sayable(text: &str) -> bool {
 /// that it works or waits, and whose pane no zellij client has in focus. The text is
 /// pasted (bracketed paste), so that none of its characters acts as a key.
 ///
-/// The slow look-up of the zellij session is done before the lock of the state. Under
-/// the lock, which a hook waits for three seconds at most, all else is done within
-/// `SAY_LOCK_BUDGET`: the pane and the clients are read, the record must be the very one
-/// read before (`Session::rev`), the text is pasted, and right before the Enter the focus
-/// and the record are checked once more. Focus is not held: a client that focuses the
-/// pane between that last look and the Enter, a few milliseconds, is not seen.
+/// All of it is checked twice, right before the paste and right before the Enter
+/// (`clear_to_type`), each time under the lock of the state with no hook waiting for it
+/// (`Store::quiet_lock`), so the record cannot change between the check and the key.
+/// The slow look-up of the zellij session is done before the lock, and the lock is free
+/// between the two: other sessions' hooks are not held up.
+///
+/// zellij cannot hold the pane as it was: a client that focuses it, or a program that
+/// changes in it, after zellij answered and before it takes the input is not seen. That
+/// is the time of one or two calls of `zellij`, tens of milliseconds each.
 pub fn say(path: &Path, text: &str) -> Result<String, Refusal> {
     say_in(&Store::new(Paths::from_env()), path, text)
 }
@@ -403,33 +410,93 @@ pub(crate) fn say_in(store: &Store, path: &Path, text: &str) -> Result<String, R
             "текст має бути одним рядком без керівних символів, не довшим за {SAY_MAX} знаків"
         )));
     }
-    let gone = || {
-        Refusal::Cannot(tr!(
-            "this session is no longer in the list",
-            "этой сессии уже нет в списке",
-            "цієї сесії вже немає в списку"
-        ))
-    };
-    // Before the lock: the record as it is now, and the zellij session it names.
-    let seen = store::read_session(path).ok_or_else(gone)?;
+    let seen = store::read_session(path).ok_or_else(not_listed)?;
     sayable_session(&seen)?;
     let (zellij, pane) = zellij_pane(&seen)?;
     let place = seen.place.as_str();
-    let changed = || {
-        Refusal::Busy(tr!(
-            "the session changed while it was looked at: try again",
-            "сессия изменилась, пока её проверяли: попробуй ещё раз",
-            "сесія змінилася, поки її перевіряли: спробуй ще раз"
+    let target = format!("terminal_{pane}");
+
+    let (quiet, until) = clear_to_type(store, path, &seen, zellij, pane)?;
+    // `--`: a text that begins with a hyphen is the text, not an option of zellij, which
+    // would print its help instead and type nothing.
+    let pasted = run_until(
+        action(zellij).args(["paste", "-p", &target, "--", text]),
+        until,
+    );
+    drop(quiet);
+    // zellij may have taken the text and failed after that, so anything but a plain
+    // success leaves it open whether the text is in the prompt.
+    if !pasted.is_ok_and(|output| output.trim().is_empty()) {
+        return Err(Refusal::Unsent(tr!(
+            "zellij did not confirm the text in pane {place}: it may wait in the prompt, unsent",
+            "zellij не подтвердил текст в панели {place}: он может ждать в строке ввода неотправленным",
+            "zellij не підтвердив текст у панелі {place}: він може чекати в рядку введення невідправленим"
+        )));
+    }
+
+    std::thread::sleep(SAY_ENTER_DELAY);
+    let unsent = |why: &str| {
+        Refusal::Unsent(tr!(
+            "{why}; the text waits in the prompt of pane {place}, unsent",
+            "{why}; текст ждёт в строке ввода панели {place}, не отправлен",
+            "{why}; текст чекає в рядку введення панелі {place}, не надісланий"
         ))
     };
-    let Some(_lock) = store.try_lock() else {
-        return Err(Refusal::Busy(tr!(
+    let (quiet, until) = clear_to_type(store, path, &seen, zellij, pane)
+        .map_err(|refusal| unsent(refusal.text()))?;
+    let entered = run_until(action(zellij).args(["write", "-p", &target, "13"]), until);
+    drop(quiet);
+    entered.map_err(|_| {
+        unsent(&tr!(
+            "zellij did not confirm the Enter",
+            "zellij не подтвердил Enter",
+            "zellij не підтвердив Enter"
+        ))
+    })?;
+    Ok(tr!(
+        "sent: {place}",
+        "отправлено: {place}",
+        "надіслано: {place}"
+    ))
+}
+
+/// Checks, right before [`say`] types, that pane `pane` of zellij session `zellij` may be
+/// typed into for the session in file `path`, which must still be as `seen`. Returns the
+/// lock to hold while typing, and the moment by which the typing must be over.
+///
+/// The focus, which a person changes at any moment, is read last.
+fn clear_to_type(
+    store: &Store,
+    path: &Path,
+    seen: &Session,
+    zellij: &str,
+    pane: &str,
+) -> Result<(Quiet, Instant), Refusal> {
+    let place = seen.place.as_str();
+    let quiet = store.quiet_lock(SAY_LOCK_WAIT).ok_or_else(|| {
+        Refusal::Busy(tr!(
             "the list is busy: try again in a moment",
             "список занят: попробуй через мгновение",
             "список зайнятий: спробуй за мить"
+        ))
+    })?;
+    // The record must be the one read before the lock: a hook that came in meanwhile may
+    // have begun a turn.
+    let now = store::read_session(path).ok_or_else(not_listed)?;
+    if now.rev != seen.rev {
+        return Err(Refusal::Busy(tr!(
+            "the session changed while it was looked at",
+            "сессия изменилась, пока её проверяли",
+            "сесія змінилася, поки її перевіряли"
         )));
-    };
-    let locked = Instant::now();
+    }
+    if !crate::agents::in_front(&now, &store.all()) {
+        return Err(Refusal::Cannot(tr!(
+            "pane {place} does not show this session now",
+            "панель {place} сейчас показывает не эту сессию",
+            "панель {place} зараз показує не цю сесію"
+        )));
+    }
     let unanswered = || {
         Refusal::Busy(tr!(
             "zellij session «{zellij}» did not answer",
@@ -437,11 +504,33 @@ pub(crate) fn say_in(store: &Store, path: &Path, text: &str) -> Result<String, R
             "сесія zellij «{zellij}» не відповіла"
         ))
     };
-    // Under the lock, before the text: the pane, its program, its report and the focus.
-    let reads = locked + SAY_READ_BUDGET;
+    let reads = quiet.since() + SAY_READ_BUDGET;
     let listing =
         run_until(action(zellij).args(["list-panes", "-j"]), reads).map_err(|_| unanswered())?;
-    let shown = pane_shown(&listing, pane).ok_or_else(|| {
+    shows_agent(&listing, zellij, pane, seen)?;
+    let clients =
+        run_until(action(zellij).args(["list-clients"]), reads).map_err(|_| unanswered())?;
+    if focused(&clients, pane) {
+        return Err(Refusal::Focused(tr!(
+            "pane {place} is in focus: someone may be typing there",
+            "панель {place} в фокусе: там могут печатать",
+            "панель {place} у фокусі: там можуть друкувати"
+        )));
+    }
+    if Instant::now() >= reads {
+        return Err(unanswered());
+    }
+    let until = quiet.since() + SAY_LOCK_BUDGET;
+    Ok((quiet, until))
+}
+
+/// Whether pane `pane` of `listing`, the output of `list-panes -j` in zellij session
+/// `zellij`, runs the agent of `session` itself, and the agent does not report that it
+/// works or waits.
+fn shows_agent(listing: &str, zellij: &str, pane: &str, session: &Session) -> Result<(), Refusal> {
+    let place = session.place.as_str();
+    let agent = session.agent.as_str();
+    let shown = pane_shown(listing, pane).ok_or_else(|| {
         Refusal::Cannot(tr!(
             "zellij session «{zellij}» has no pane {pane}",
             "в сессии «{zellij}» нет панели {pane}",
@@ -455,115 +544,33 @@ pub(crate) fn say_in(store: &Store, path: &Path, text: &str) -> Result<String, R
             "програма в панелі {place} завершилася"
         )));
     }
-    let agent = seen.agent.as_str();
-    if !shown
-        .running
-        .as_deref()
-        .is_some_and(|running| runs_agent(running, agent))
-    {
-        let running = shown.running.as_deref().unwrap_or("?");
+    let running = shown.running.as_deref().unwrap_or("?");
+    if !runs_agent(running, agent) {
         return Err(Refusal::Cannot(tr!(
             "pane {place} runs «{running}», not {agent}",
             "в панели {place} работает «{running}», а не {agent}",
             "у панелі {place} працює «{running}», а не {agent}"
         )));
     }
-    if let Some(report) = reports(&listing).get(pane)
-        && matches!(report.state.as_str(), "working" | "blocked")
-    {
-        let state = &report.state;
-        return Err(Refusal::Busy(tr!(
-            "the agent reports it is {state}",
-            "агент сообщает, что он {state}",
-            "агент повідомляє, що він {state}"
-        )));
-    }
-    let clients =
-        run_until(action(zellij).args(["list-clients"]), reads).map_err(|_| unanswered())?;
-    if focused(&clients, pane) {
-        return Err(Refusal::Focused(tr!(
-            "pane {place} is in focus: someone may be typing there",
-            "панель {place} в фокусе: там могут печатать",
-            "панель {place} у фокусі: там можуть друкувати"
-        )));
-    }
-    // The record must be the one read before the lock: a hook that came in meanwhile
-    // may have begun a turn.
-    let now = store::read_session(path).ok_or_else(gone)?;
-    if now.rev != seen.rev {
-        return Err(changed());
-    }
-    if !crate::agents::in_front(&now, &store.all()) {
-        return Err(Refusal::Cannot(tr!(
-            "pane {place} does not show this session now",
-            "панель {place} сейчас показывает не эту сессию",
-            "панель {place} зараз показує не цю сесію"
-        )));
-    }
-    let target = format!("terminal_{pane}");
-    let input = locked + SAY_LOCK_BUDGET;
-    // `--`: a text that begins with a hyphen is the text, not an option of zellij, which
-    // would print its help instead and type nothing.
-    match run_until(
-        action(zellij).args(["paste", "-p", &target, "--", text]),
-        input,
-    ) {
-        Ok(output) if output.trim().is_empty() => {}
-        Ok(_) | Err(Unanswered::Failed) => {
-            return Err(Refusal::Cannot(tr!(
-                "zellij did not take the text for pane {place}",
-                "zellij не принял текст для панели {place}",
-                "zellij не прийняв текст для панелі {place}"
-            )));
+    match reports(listing).get(pane) {
+        Some(report) if matches!(report.state.as_str(), "working" | "blocked") => {
+            let state = &report.state;
+            Err(Refusal::Busy(tr!(
+                "the agent reports it is {state}",
+                "агент сообщает, что он {state}",
+                "агент повідомляє, що він {state}"
+            )))
         }
-        Err(Unanswered::Late) => {
-            return Err(Refusal::Unsent(tr!(
-                "zellij did not confirm the text in pane {place}: it may wait in the prompt, unsent",
-                "zellij не подтвердил текст в панели {place}: он может ждать в строке ввода неотправленным",
-                "zellij не підтвердив текст у панелі {place}: він може чекати в рядку введення невідправленим"
-            )));
-        }
+        _ => Ok(()),
     }
-    std::thread::sleep(SAY_ENTER_DELAY);
-    let unsent = |why: String| {
-        Refusal::Unsent(tr!(
-            "{why}: the text waits in the prompt of pane {place}, unsent",
-            "{why}: текст ждёт в строке ввода панели {place}, не отправлен",
-            "{why}: текст чекає в рядку введення панелі {place}, не надісланий"
-        ))
-    };
-    let clients = run_until(action(zellij).args(["list-clients"]), input).map_err(|_| {
-        unsent(tr!(
-            "zellij did not tell the focus",
-            "zellij не сообщил фокус",
-            "zellij не повідомив фокус"
-        ))
-    })?;
-    if focused(&clients, pane) {
-        return Err(unsent(tr!(
-            "the pane came into focus",
-            "панель оказалась в фокусе",
-            "панель опинилася у фокусі"
-        )));
-    }
-    if store::read_session(path).is_none_or(|last| last.rev != seen.rev) {
-        return Err(unsent(tr!(
-            "the session changed",
-            "сессия изменилась",
-            "сесія змінилася"
-        )));
-    }
-    run_until(action(zellij).args(["write", "-p", &target, "13"]), input).map_err(|_| {
-        unsent(tr!(
-            "zellij did not confirm the Enter",
-            "zellij не подтвердил Enter",
-            "zellij не підтвердив Enter"
-        ))
-    })?;
-    Ok(tr!(
-        "sent: {place}",
-        "отправлено: {place}",
-        "надіслано: {place}"
+}
+
+/// The refusal for a session whose record is gone.
+fn not_listed() -> Refusal {
+    Refusal::Cannot(tr!(
+        "this session is no longer in the list",
+        "этой сессии уже нет в списке",
+        "цієї сесії вже немає в списку"
     ))
 }
 
@@ -670,28 +677,32 @@ fn pane_shown(listing: &str, pane: &str) -> Option<Shown> {
     })
 }
 
-/// Programs that run an agent given to them as their first argument: `node
-/// /usr/lib/node_modules/.bin/claude`.
-const LAUNCHERS: [&str; 4] = ["node", "nodejs", "bun", "deno"];
-
 /// Whether `running`, what runs in front of a pane, is the program of `agent`: the agent's
 /// name, which is also the name of its program (`claude`, `codex`, `gemini`, `agy`), is
-/// the program itself, without its directory, or the first argument of a launcher
-/// ([`LAUNCHERS`]). An agent's name elsewhere, as a file an editor or a shell has open,
-/// does not count.
+/// the program itself, without its directory, or the script that node runs. An agent's
+/// name elsewhere, as a file an editor has open or a module node loads first, does not
+/// count.
 fn runs_agent(running: &str, agent: &str) -> bool {
-    let name = |word: &str| word.rsplit('/').next().unwrap_or(word).to_string();
+    let is_agent = |word: &str| word.rsplit('/').next() == Some(agent);
     let mut words = running.split_whitespace();
-    let Some(program) = words.next().map(name) else {
+    let Some(program) = words.next() else {
         return false;
     };
-    if program == agent {
-        return true;
-    }
-    LAUNCHERS.contains(&program.as_str())
-        && words
-            .find(|word| !word.starts_with('-'))
-            .is_some_and(|script| name(script) == agent)
+    is_agent(program)
+        || matches!(program.rsplit('/').next(), Some("node" | "nodejs"))
+            && words
+                .find(|word| !plain_node_option(word))
+                .is_some_and(|script| !script.starts_with('-') && is_agent(script))
+}
+
+/// Whether `word` is an option of node after which the script still comes: one that takes
+/// no separate value and runs nothing itself. Any other option (`--require <module>`,
+/// `--eval=<code>`) leaves it unknown which word is the script, so [`runs_agent`] takes
+/// none.
+fn plain_node_option(word: &str) -> bool {
+    word == "--no-warnings"
+        || word.starts_with("--no-warnings=")
+        || word.starts_with("--max-old-space-size=")
 }
 
 /// Whether terminal pane `pane` is in the focus of a zellij client, by `clients`, the
@@ -784,13 +795,26 @@ mod tests {
         assert!(runs_agent("/home/u/.npm/bin/codex resume", "codex"));
         assert!(runs_agent("claude --resume", "claude"));
         assert!(runs_agent("agy", "agy"));
-        // Through a launcher, the agent is its first argument.
+        // Through node, the agent is the script.
         assert!(runs_agent("node /home/u/.npm-global/bin/claude", "claude"));
         assert!(runs_agent(
             "node --no-warnings /usr/lib/node_modules/.bin/gemini",
             "gemini"
         ));
-        assert!(runs_agent("/usr/bin/bun /w/bin/codex exec", "codex"));
+        assert!(runs_agent(
+            "/usr/bin/nodejs --max-old-space-size=8192 --no-warnings=DEP0040 /w/bin/codex exec",
+            "codex"
+        ));
+        // An option that takes a value, or runs code itself, hides which word is the
+        // script.
+        assert!(!runs_agent(
+            "node --require /work/codex /work/viewer.js",
+            "codex"
+        ));
+        assert!(!runs_agent("node -r /work/codex /work/viewer.js", "codex"));
+        assert!(!runs_agent("node --require=/work/codex", "codex"));
+        assert!(!runs_agent("node --eval=1 /work/codex", "codex"));
+        assert!(!runs_agent("bun codex", "codex"));
         // Its name anywhere else is a file, not the program.
         assert!(!runs_agent("vim /work/codex", "codex"));
         assert!(!runs_agent("less /w/claude", "claude"));

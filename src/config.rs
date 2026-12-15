@@ -110,6 +110,11 @@ impl Paths {
         self.state_dir.join("lock")
     }
 
+    /// The lock file a writer holds shared while it waits for [`Paths::lock`].
+    pub fn waiting_lock(&self) -> PathBuf {
+        self.state_dir.join("waiting.lock")
+    }
+
     /// The lock of the running tray icon.
     pub fn tray_lock(&self) -> PathBuf {
         self.state_dir.join("tray.lock")

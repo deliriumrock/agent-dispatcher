@@ -1359,7 +1359,7 @@ fi
 case "\$4" in
   list-panes) once on-panes; cat "$SZ/panes.json" ;;
   list-clients) [ -f "$SZ/clients" ] && cat "$SZ/clients" || exit 1 ;;
-  paste) once on-paste ;;
+  paste) once on-paste; [ -f "$SZ/paste-fails" ] && exit 1 ;;
   write) [ -f "$SZ/write-fails" ] && exit 1 ;;
 esac
 exit 0
@@ -1384,9 +1384,9 @@ SY="0c1d2e3f-0000-4000-8000-00000000d501"
 SYZ=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=31)
 sy() { DISP_NOW="$1" ev claude "{\"session_id\":\"$SY\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"$2\"${3:+,$3}}" "${SYZ[@]}"; }
 # The hook as a script for the stand-in zellij, with the environment of the test.
-sy_hook() { # sy_hook <DISP_NOW> <event>: the line that runs that hook of session SY
+sy_hook() { # sy_hook <DISP_NOW> <event> [<session>]: the line that runs that hook, of session SY unless told otherwise
   printf "printf '%%s' '{\"session_id\":\"%s\",\"cwd\":\"%s\",\"hook_event_name\":\"%s\"}' | env DISP_STATE_DIR='%s' DISP_CONFIG='%s' DISP_DESKTOP=0 DISP_NOTIFY_CMD='%s' DISP_NOW=%s %s '%s' hook claude" \
-    "$SY" "$T/nbx-142" "$2" "$DISP_STATE_DIR" "$DISP_CONFIG" "$DISP_NOTIFY_CMD" "$1" "${SYZ[*]}" "$DISP"
+    "${3:-$SY}" "$T/nbx-142" "$2" "$DISP_STATE_DIR" "$DISP_CONFIG" "$DISP_NOTIFY_CMD" "$1" "${SYZ[*]}" "$DISP"
 }
 MSG="Review r2 of PR #46 is in /w/_docs/tasks/x/pr-46-r2-review.md. Answer it."
 panes_run "claude --resume"
@@ -1437,7 +1437,11 @@ has "say: говорит, что программа завершилась" "з�
 printf '[{"id":31,"is_plugin":false,"exited":false,"pane_command":null,"terminal_command":"claude"}]' >"$SZ/panes.json"
 said "$SY" "$MSG"
 check "say: zellij не говорит, что в панели, — код 1" "1/2" "$said_rc/$(typed 31)"
-# An agent started through a launcher is the launcher's first argument.
+# A module that node loads first is not the program node runs.
+panes_run "node --require /work/claude /work/viewer.js"
+said "$SY" "$MSG"
+check "say: node с модулем по имени агента — код 1" "1/2" "$said_rc/$(typed 31)"
+# An agent started through node is its script.
 panes_run "node /home/u/.npm-global/bin/claude" done
 said "$SY" "$MSG"
 check "say: агент через node — текст ушёл" "0/3/3" "$said_rc/$(typed 31)/$(entered 31)"
@@ -1488,14 +1492,14 @@ sy 33050 Stop
 on panes "sleep 1.5"
 said "$SY" "$MSG"
 check "say: zellij медлит под блокировкой — код 4" "4/3" "$said_rc/$(typed 31)"
-# A hook that stopped waiting for the lock writes the record while the text is pasted:
-# no Enter.
-rec="$DISP_STATE_DIR/sessions/claude-$SY.json"
-on paste "jq '.rev += 1' '$rec' >'$rec.new' && mv '$rec.new' '$rec'"
+# A prompt submitted while the text is pasted: its hook gets the lock before the Enter,
+# and there is no Enter.
+on paste "( $(sy_hook 33052 UserPromptSubmit) ) >/dev/null 2>&1 &"
 said "$SY" "$MSG"
-check "say: запись сменилась во время вставки — Enter не нажат, код 5" "5/4/3" \
-  "$said_rc/$(typed 31)/$(entered 31)"
-has "say: говорит, что сессия изменилась и текст ждёт" "сессия изменилась: текст ждёт" "$said_out"
+check "say: новый ход начался во время вставки — Enter не нажат, код 5" "5/4/3/working" \
+  "$said_rc/$(typed 31)/$(entered 31)/$(field "claude-$SY" .status)"
+has "say: говорит, что сессия изменилась и текст ждёт" "сессия изменилась, пока её проверяли; текст ждёт" "$said_out"
+sy 33054 Stop
 # The pane comes into focus while the text is pasted: no Enter. The text waits in the
 # prompt, and the exit code says so.
 on paste "printf 'CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n1          terminal_31     x\n' >'$SZ/clients'"
@@ -1512,14 +1516,78 @@ has "say: говорит, что Enter не подтверждён" "не под
 rm -f "$SZ/write-fails"
 said "$SY" "$MSG"
 check "say: снова можно — текст ушёл" "0/7/5" "$said_rc/$(typed 31)/$(entered 31)"
+# From here on each case counts its own calls.
+again() { : >"$SZ/calls"; said "$SY" "$MSG"; }
+again
+check "say: перед вставкой и перед Enter всё проверено заново, фокус — последним" \
+  "list-panes list-clients paste list-panes list-clients write" \
+  "$(grep -v list-sessions "$SZ/calls" | cut -d' ' -f4 | paste -sd' ')"
+# zellij fails the paste, perhaps after the text has reached the pane: not "impossible",
+# and no Enter.
+touch "$SZ/paste-fails"
+again
+check "say: вставка не подтверждена — код 5, Enter не нажат" "5/1/0" "$said_rc/$(typed 31)/$(entered 31)"
+has "say: говорит, что текст мог остаться в строке ввода" "может ждать в строке ввода" "$said_out"
+rm -f "$SZ/paste-fails"
+# The pane changes while the text is pasted, with the focus and the record as they were:
+# another program in front, its command exited, the agent asks something.
+panes_run "vim /work/claude"; mv "$SZ/panes.json" "$SZ/panes.vim"
+printf '[{"id":31,"is_plugin":false,"exited":false,"is_held":true,"pane_command":"claude"}]' >"$SZ/panes.held"
+panes_run "claude --resume" Blocked; mv "$SZ/panes.json" "$SZ/panes.blocked"
+for change in vim held blocked; do
+  panes_run "claude --resume" Done
+  on paste "cp '$SZ/panes.$change' '$SZ/panes.json'"
+  again
+  check "say: панель сменилась во время вставки ($change) — Enter не нажат, код 5" "5/1/0" \
+    "$said_rc/$(typed 31)/$(entered 31)"
+done
+has "say: говорит, что агент ждёт ответа" "агент сообщает, что он blocked; текст ждёт" "$said_out"
+panes_run "claude --resume" Done
+# A hook of another session that comes meanwhile is let through, and does not stop the
+# Enter.
+SO="0c1d2e3f-0000-4000-8000-00000000d504"
+on paste "( $(sy_hook 33055 UserPromptSubmit "$SO" | sed 's/ZELLIJ_PANE_ID=31/ZELLIJ_PANE_ID=7/') ) >/dev/null 2>&1 &"
+again
+check "say: хук другой сессии во время вставки не мешает" "0/1/1/working" \
+  "$said_rc/$(typed 31)/$(entered 31)/$(field "claude-$SO" .status)"
+if command -v flock >/dev/null; then
+  # A writer that waits for the lock may be about to write without it: nothing is typed
+  # while one waits, though the lock itself is free.
+  flock -s "$DISP_STATE_DIR/waiting.lock" sleep 4 &
+  writer=$!
+  sleep 0.2
+  again
+  check "say: кто-то ждёт блокировку — не печатает, код 4" "4/0/0" "$said_rc/$(typed 31)/$(entered 31)"
+  wait "$writer"
+  on paste "flock -s '$DISP_STATE_DIR/waiting.lock' sleep 4 >/dev/null 2>&1 &"
+  again
+  check "say: кто-то стал ждать блокировку после вставки — Enter не нажат, код 5" "5/1/0" \
+    "$said_rc/$(typed 31)/$(entered 31)"
+  # A prompt whose hook has spent most of its wait behind another holder when disp say
+  # comes, with a zellij slow enough for the rest of that wait to run out.
+  flock "$DISP_STATE_DIR/lock" sleep 2.5 &
+  locker=$!
+  sleep 0.1
+  sh -c "$(sy_hook 33056 UserPromptSubmit)" >/dev/null 2>&1 &
+  hook=$!
+  sleep 0.2
+  on panes "sleep 0.8"
+  again
+  check "say: хук ждал за чужой блокировкой — сначала он, код 4" "4/0/working" \
+    "$said_rc/$(typed 31)/$(field "claude-$SY" .status)"
+  wait "$locker" "$hook"
+  rm -f "$SZ/on-panes"
+  sy 33058 Stop
+fi
+: >"$SZ/calls"
 # A failed turn is the owner's to look at.
 sy 33060 UserPromptSubmit '"prompt":"Ещё"'
 sy 33070 StopFailure '"error":"rate_limit"'
 said "$SY" "$MSG"
-check "say: ход окончился ошибкой — код 1" "error/1/7" "$(field "claude-$SY" .status)/$said_rc/$(typed 31)"
+check "say: ход окончился ошибкой — код 1" "error/1/0" "$(field "claude-$SY" .status)/$said_rc/$(typed 31)"
 sy 33080 SessionEnd '"reason":"exit"'
 said "$SY" "$MSG"
-check "say: сессия закрыта — код 1" "1/7" "$said_rc/$(typed 31)"
+check "say: сессия закрыта — код 1" "1/0" "$said_rc/$(typed 31)"
 # Outside zellij nothing can be typed.
 SV="0c1d2e3f-0000-4000-8000-00000000d502"
 DISP_NOW=33090 ev claude "{\"session_id\":\"$SV\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" "${V[@]}"
@@ -1538,7 +1606,7 @@ if [ -r /proc/uptime ]; then
   wait "$gone" 2>/dev/null
   panes_run "claude --resume" done
   said "$SG" "$MSG"
-  check "say: процесс агента ушёл — код 1" "true/1/7" "$(field "claude-$SG" '.process.pid > 0')/$said_rc/$(typed 31)"
+  check "say: процесс агента ушёл — код 1" "true/1/0" "$(field "claude-$SG" '.process.pid > 0')/$said_rc/$(typed 31)"
 fi
 
 echo

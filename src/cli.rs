@@ -471,14 +471,14 @@ pub const SAY_FOCUSED: u8 = 3;
 /// later.
 pub const SAY_BUSY: u8 = 4;
 
-/// Exit code of `disp say` when the text was pasted but the Enter did not go or is not
-/// confirmed: the text may wait in the prompt, and calling again could add it twice.
+/// Exit code of `disp say` when the text was or may have been pasted, but is not known to
+/// be sent: the text may wait in the prompt, and calling again could add it twice.
 pub const SAY_UNSENT: u8 = 5;
 
 /// `disp say <id> <text>`: type a message into the zellij pane of an agent that has
 /// finished its turn, then press Enter. Only for one session. Exit codes: 0 sent, 1
 /// impossible, 2 usage, [`SAY_FOCUSED`] and [`SAY_BUSY`] for "nothing typed, try again
-/// later", [`SAY_UNSENT`] for "typed, not sent".
+/// later", [`SAY_UNSENT`] for "typed or maybe typed, not known to be sent".
 pub fn say(args: &[String]) -> u8 {
     let usage = || {
         warn(t!(
