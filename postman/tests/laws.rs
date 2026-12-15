@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -138,6 +138,29 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
         }
         let path = self.dir.join(format!("state/sessions/{agent}-{id}.json"));
         fs::write(path, record.to_string()).expect("session");
+    }
+
+    /// Another working copy of the repository, on `branch`.
+    fn copy(&self, name: &str, branch: &str) -> PathBuf {
+        let copy = self.path(name);
+        let git = self.path("repo/.git/worktrees").join(name);
+        fs::create_dir_all(&copy).expect("working copy");
+        fs::create_dir_all(&git).expect("its git directory");
+        fs::write(copy.join(".git"), format!("gitdir: {}\n", git.display())).expect(".git");
+        fs::write(git.join("HEAD"), format!("ref: refs/heads/{branch}\n")).expect("HEAD");
+        copy
+    }
+
+    /// Adds to the journal of disp that the session of Claude Code was in a turn `from`–`to`.
+    fn turn(&self, id: &str, from: i64, to: i64) {
+        let path = self.path("state/events.jsonl");
+        let mut journal = fs::read_to_string(&path).unwrap_or_default();
+        for (ts, before, after) in [(from, "done", "working"), (to, "working", "done")] {
+            let event = json!({"ts": ts, "agent": "claude", "sid": id, "task": "repo",
+                               "where": "", "from": before, "to": after});
+            journal.push_str(&format!("{event}\n"));
+        }
+        fs::write(&path, journal).expect("journal");
     }
 
     /// Puts a letter into the mailbox, written long enough ago to be read.
@@ -294,6 +317,17 @@ impl Drop for Sandbox {
             assert_eq!(forbidden, "", "the postman kept its hands off");
         }
         let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A postman that goes on running. It ends with its test, also one that fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // It may have ended already.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -888,14 +922,9 @@ fn a_review_wakes_the_author_and_never_the_reviewer() {
                            "cwd": sandbox.dir, "task": "other"});
     sandbox.session("claude", "0c1d2e3f-0000-4000-8000-0000000000d4", &elsewhere);
     // Another session of the author's agent, in another working copy on its own branch.
-    let copy = sandbox.path("copy");
-    let git = sandbox.path("repo/.git/worktrees/copy");
-    fs::create_dir_all(&copy).expect("working copy");
-    fs::create_dir_all(&git).expect("its git directory");
-    fs::write(copy.join(".git"), format!("gitdir: {}\n", git.display())).expect(".git");
-    fs::write(git.join("HEAD"), "ref: refs/heads/feat/y\n").expect("HEAD");
+    let copy = sandbox.copy("copy", "feat/y");
     let another = json!({"where": "zellij:main#35", "branch": "feat/y", "cwd": copy});
-    sandbox.session("claude", "0c1d2e3f-0000-4000-8000-0000000000e5", &another);
+    sandbox.session("claude", SECOND, &another);
     sandbox.look();
     assert_eq!(sandbox.typed(), [sandbox.sentence(1, &letter)]);
 
@@ -913,14 +942,87 @@ fn a_review_wakes_the_author_and_never_the_reviewer() {
     );
 }
 
+const SECOND: &str = "0c1d2e3f-0000-4000-8000-0000000000e5";
+
+#[test]
+fn the_session_that_wrote_the_request_is_woken_on_any_branch() {
+    let sandbox = Sandbox::new("writer");
+    let request = sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let written = unix_now() - 60;
+    age_to(&request, written);
+    let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    // It made the pull request and went back to another branch. A session on the branch of the
+    // pull request was at work before and after, not when the request was written.
+    let copy = sandbox.copy("copy", "feat/y");
+    let elsewhere = json!({"where": "zellij:main#35", "branch": "feat/y", "cwd": copy});
+    sandbox.session("claude", SECOND, &elsewhere);
+    sandbox.turn(SECOND, written - 100, written);
+    sandbox.turn(AUTHOR, written - 50, written - 1);
+    sandbox.turn(AUTHOR, written + 1, written + 5);
+    sandbox.look();
+    assert_eq!(
+        sandbox.typed(),
+        [sandbox.sentence(1, &letter).replace(AUTHOR, SECOND)]
+    );
+}
+
+#[test]
+fn of_several_writers_the_one_on_the_branch_is_woken() {
+    let sandbox = Sandbox::new("writers");
+    sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let written = unix_now() - 60;
+    let copy = sandbox.copy("copy", "feat/y");
+    let elsewhere = json!({"where": "zellij:main#35", "branch": "feat/y", "cwd": copy});
+    sandbox.session("claude", SECOND, &elsewhere);
+    for id in [AUTHOR, SECOND] {
+        sandbox.turn(id, written - 100, written + 10);
+    }
+    let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    sandbox.look();
+    assert_eq!(sandbox.typed(), [sandbox.sentence(1, &letter)]);
+    // With neither on the branch the owner chooses.
+    sandbox.session("claude", AUTHOR, &json!({"branch": "feat/y", "cwd": copy}));
+    sandbox.letter("r2-review", "adrian", "changes", "Please fix F2.");
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r2-review", "several")]);
+    // One of them is closed, and it may have been the writer: the other is not woken.
+    sandbox.session(
+        "claude",
+        AUTHOR,
+        &json!({"ended": true, "branch": "feat/y", "cwd": copy}),
+    );
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    assert_eq!(sandbox.typed().len(), 1);
+    let notes = sandbox.notes(1);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("has no author to wake")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn when_the_writer_is_closed_the_branch_decides() {
+    let sandbox = Sandbox::new("writer-closed");
+    sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let written = unix_now() - 60;
+    let closed = json!({"ended": true, "where": "zellij:main#35"});
+    sandbox.session("claude", SECOND, &closed);
+    sandbox.turn(SECOND, written - 100, written + 10);
+    let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    sandbox.look();
+    assert_eq!(sandbox.typed(), [sandbox.sentence(1, &letter)]);
+}
+
 #[test]
 fn of_several_authors_the_owner_chooses() {
     let sandbox = Sandbox::new("several");
     let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
     // The working copy has gone on to another branch: the records tell who worked on this one.
     fs::write(sandbox.path("repo/.git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
-    let second = "0c1d2e3f-0000-4000-8000-0000000000e5";
-    sandbox.session("claude", second, &json!({"where": "zellij:main#35"}));
+    sandbox.session("claude", SECOND, &json!({"where": "zellij:main#35"}));
     sandbox.look();
     sandbox.look();
     assert_eq!(sandbox.queue(), [pair("r1-review", "several")]);
@@ -937,7 +1039,7 @@ fn of_several_authors_the_owner_chooses() {
     sandbox.say_ends_with(0);
     sandbox.look();
     assert!(sandbox.queue().is_empty());
-    let expected = sandbox.sentence(1, &letter).replace(AUTHOR, second);
+    let expected = sandbox.sentence(1, &letter).replace(AUTHOR, SECOND);
     assert_eq!(sandbox.typed(), [expected.clone(), expected]);
 }
 
@@ -1058,13 +1160,12 @@ fn a_postman_killed_while_it_typed_does_not_type_again() {
     let sandbox = Sandbox::new("killed");
     sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
     fs::write(sandbox.path("say.hangs"), "").expect("switch");
-    let mut running = sandbox.postman(&["run"]).spawn().expect("postman");
+    let running = Running(sandbox.postman(&["run"]).spawn().expect("postman"));
     let until = Instant::now() + Duration::from_secs(20);
     while !sandbox.path("say.started").exists() && Instant::now() < until {
         thread::sleep(Duration::from_millis(20));
     }
-    running.kill().expect("kill");
-    running.wait().expect("wait");
+    drop(running);
     fs::remove_file(sandbox.path("say.hangs")).expect("switch");
     sandbox.look();
     sandbox.look();
@@ -1138,7 +1239,7 @@ fn nothing_is_typed_while_an_old_program_of_disp_runs() {
 #[test]
 fn one_postman_runs_and_ends_when_asked() {
     let sandbox = Sandbox::new("running");
-    let mut running = sandbox.postman(&["run"]).spawn().expect("postman");
+    let mut running = Running(sandbox.postman(&["run"]).spawn().expect("postman"));
     let until = Instant::now() + Duration::from_secs(20);
     let status = || {
         let status = sandbox.postman(&["status"]).output().expect("postman");
@@ -1164,7 +1265,7 @@ fn one_postman_runs_and_ends_when_asked() {
         thread::sleep(Duration::from_millis(50));
     }
     assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (1, 1));
-    let pid = running.id().to_string();
+    let pid = running.0.id().to_string();
     assert!(
         Command::new("kill")
             .arg(&pid)
@@ -1172,5 +1273,5 @@ fn one_postman_runs_and_ends_when_asked() {
             .expect("kill")
             .success()
     );
-    assert!(running.wait().expect("wait").success());
+    assert!(running.0.wait().expect("wait").success());
 }

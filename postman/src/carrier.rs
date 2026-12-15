@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use disp::agents;
-use disp::board::{Board, Row};
-use disp::config;
+use disp::board::{self, Board, Row};
+use disp::config::{self, Paths};
 use disp::handover;
 use disp::model::{Session, Status, View};
 use disp::running;
-use disp::store;
+use disp::store::{self, JournalEvent};
 use disp::tr;
 
 use crate::config::Config;
@@ -392,11 +392,7 @@ impl Carrier {
     /// ended a turn the letter was written in, or when none is in such a turn. A session
     /// whose turn began after the letter was written is at work on something else.
     fn turn_is_over(&self, case: &Case) -> bool {
-        let written = case
-            .found
-            .written
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |at| i64::try_from(at.as_secs()).unwrap_or(i64::MAX));
+        let written = unix(case.found.written);
         let writer = case
             .found
             .letter
@@ -736,8 +732,11 @@ impl Carrier {
         Err(wait)
     }
 
-    /// The author's session: open, on the branch of the pull request, and of the agent that
-    /// writes the author's letters, so never the reviewer's. Or why there is nobody to wake.
+    /// The author's session: the open one that wrote the latest request or response of the
+    /// pull request, as the journal of disp tells. A session may make a pull request from one
+    /// branch and go on with another, so the branch decides only when the journal does not:
+    /// it does not reach back that far, the session is closed, or several were at work then.
+    /// Never a session of the reviewer's agent. Or why there is nobody to wake.
     fn author(
         &self,
         case: &Case,
@@ -759,14 +758,14 @@ impl Carrier {
                 }));
         }
         let reviewer = self.config.agent(&letter.from);
-        // Who wrote the latest request or response of this pull request.
-        let author = case
+        // The latest request or response of this pull request, and the agent that signed it.
+        let last = case
             .letters
             .iter()
             .rev()
             .filter(|other| other.name.pr == letter.name.pr && other.name.kind != Kind::Review)
-            .find_map(|other| other.letter.as_ref().ok())
-            .and_then(|other| self.config.agent(&other.from));
+            .find_map(|other| Some((other.written, other.letter.as_ref().ok()?)));
+        let author = last.and_then(|(_, letter)| self.config.agent(&letter.from));
         if author.is_none() && reviewer.is_none() {
             let from = &letter.from;
             return Ok(Err(tr!(
@@ -788,7 +787,7 @@ impl Carrier {
             .iter()
             .map(|row| (row.path.clone(), row.session.clone()))
             .collect();
-        let candidates: Vec<&Row> = case
+        let open: Vec<&Row> = case
             .rows
             .iter()
             .filter(|row| {
@@ -798,19 +797,37 @@ impl Carrier {
                     && reviewer != Some(session.agent.as_str())
                     && author.is_none_or(|author| session.agent == author)
                     && row.view != View::Lost
-                    && case.project.has_on_branch(session, &pull.branch)
+                    && case.project.has(session)
                     && !agents::exited(session)
                     && !handover::moved(session)
                     && (!session.place.starts_with("zellij:") || agents::in_front(session, &all))
             })
             .collect();
+        let writers: Vec<&str> = match (last, author) {
+            (Some((written, _)), Some(author)) => at_work(case, author, unix(written)),
+            _ => Vec::new(),
+        };
+        let writing: Vec<&Row> = open
+            .iter()
+            .copied()
+            .filter(|row| writers.contains(&row.session.session_id.as_str()))
+            .collect();
+        let on_branch = |row: &&Row| case.project.has_on_branch(&row.session, &pull.branch);
+        let both: Vec<&Row> = writing.iter().copied().filter(on_branch).collect();
+        let candidates = if !both.is_empty() {
+            both
+        } else if !writing.is_empty() && writing.len() == writers.len() {
+            writing
+        } else {
+            open.into_iter().filter(on_branch).collect()
+        };
         match candidates.as_slice() {
             [] => {
                 let branch = &pull.branch;
                 Ok(Err(tr!(
-                    "has no author to wake: no open session is on {branch}; choose one with postman send <letter> <session>",
-                    "некого будить: нет открытой сессии на {branch}; выбери её: postman send <письмо> <сессия>",
-                    "нікого будити: немає відкритої сесії на {branch}; вибери її: postman send <лист> <сесія>"
+                    "has no author to wake: the session that wrote the last request is not known or closed, and no open one is on {branch}; choose one with postman send <letter> <session>",
+                    "некого будить: сессия, написавшая последний запрос, неизвестна или закрыта, и нет открытой на {branch}; выбери: postman send <письмо> <сессия>",
+                    "нікого будити: сесія, що написала останній запит, невідома або закрита, і немає відкритої на {branch}; вибери: postman send <лист> <сесія>"
                 )))
             }
             [row] => Ok(Ok((*row).clone())),
@@ -897,6 +914,31 @@ fn may_be_woken(author: &Row) -> Result<(), Wait> {
     }
 }
 
+/// The sessions of `agent` in the project of the letter, closed ones too, that were in a turn
+/// at the moment `at`, by the journal of disp.
+fn at_work<'a>(case: &Case<'a>, agent: &str, at: i64) -> Vec<&'a str> {
+    let journal = board::journal(&Paths::from_env(), usize::MAX);
+    case.rows
+        .iter()
+        .map(|row| &row.session)
+        .filter(|session| session.agent == agent && case.project.has(session))
+        .filter(|session| in_a_turn(&journal, session, at))
+        .map(|session| session.session_id.as_str())
+        .collect()
+}
+
+/// Whether the session was in a turn at the moment `at`. The journal counts whole seconds, so
+/// a turn that ended in the same one was going on.
+fn in_a_turn(journal: &[JournalEvent], session: &Session, at: i64) -> bool {
+    let busy =
+        |status: &str| status == Status::Working.as_str() || status == Status::Waiting.as_str();
+    journal
+        .iter()
+        .filter(|event| event.sid == session.session_id && event.agent == session.agent)
+        .rfind(|event| event.ts <= at)
+        .is_some_and(|event| busy(&event.to) || (event.ts == at && busy(&event.from)))
+}
+
 /// The task folder of a letter.
 fn folder(found: &Found) -> &Path {
     found.path.parent().unwrap_or(Path::new("."))
@@ -916,6 +958,12 @@ fn waiting(case: &Case, wait: &Wait, since: i64) -> Waiting {
         why: wait.why(),
         since,
     }
+}
+
+/// The moment in unix seconds.
+fn unix(at: SystemTime) -> i64 {
+    at.duration_since(UNIX_EPOCH)
+        .map_or(0, |at| i64::try_from(at.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// The moment `at`, in unix seconds.
