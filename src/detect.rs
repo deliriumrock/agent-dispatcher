@@ -431,7 +431,7 @@ pub fn base_name(path: &str) -> String {
 /// The nearest directory up the tree that has `.git`. As with git, the search does not go up
 /// into the directories of `GIT_CEILING_DIRECTORIES`; the starting directory itself is
 /// always checked.
-fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
+pub fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
     let ceilings: Vec<PathBuf> = env::var_os("GIT_CEILING_DIRECTORIES")
         .map(|list| env::split_paths(&list).collect())
         .unwrap_or_default();

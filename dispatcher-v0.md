@@ -408,7 +408,7 @@ All of this is checked twice, right before the paste and right before the Enter 
 
 Not every change of a record makes a new revision: when Claude Code sends a conversation to the background, the sweep closes the old session (`src/handover.rs`) and leaves `rev` as it was, while the pane, with the same program in front, now shows the new one. So both checks ask anew whether the session, as its record is now, may be typed into (`sayable_session`). The record can also be behind: the sweep runs only while something shows the list, and it leaves an accepted session alone. So both checks read the end of the transcript as well (`handover::moved`), first and once more after zellij has answered, as the lock does not hold it, and a conversation that has moved gets nothing: code 1 before the paste, 5 after it.
 
-A hook of 0.8.041 or earlier does not show that it waits, and one that runs while the file is replaced goes on with the old version. So `make install` ends only when the hooks that were running are gone (`drain.sh`, ten seconds at most, then an error). It finds them by their command line, `<program> hook <agent>`, whatever the name and the directory of the program, since a hook may call disp by a link. When `ps` does not list the processes, it ends with an error too: no list is not "no hooks". The panel, the tray icon and the window of the old version go on until they are restarted, and their sweep can close a session without the lock of the state, after waiting three seconds for it. The installation does not wait for them but names them, by their executable in `/proc`, since a link may have any name. Where there is no `/proc`, on macOS, it goes by the name `ps` gives and says that one started by a link with another name is not among them. The order of an upgrade is: install, restart the panel, the tray icon and the window, and only then send messages. The postman must check by itself that no process of 0.8.041 or earlier is left before it sends anything.
+A hook of 0.8.041 or earlier does not show that it waits, and one that runs while the file is replaced goes on with the old version. So `make install` ends only when the hooks that were running are gone (`disp drain`, ten seconds at most, then an error). Since 0.8.043 disp itself looks for them (`src/running.rs`; before that a script did, and it missed a hook of an agent it did not know that was started by a link with another name). A hook is a process whose executable is `disp` and whose first argument is `hook`, whatever it was started as and whatever the agent. On Linux the executable is read from `/proc/<pid>/exe`, also once its file is replaced; elsewhere `ps` gives the path the program was started by, and a link is followed. When the system does not list the processes, the command ends with an error too: no list is not "no hooks". The panel, the tray icon and the window of an earlier version go on until they are restarted, and their sweep can close a session without the lock of the state, after waiting three seconds for it. The installation does not wait for them but names them with their versions, which each tells itself: on Linux the very program that runs is asked (`/proc/<pid>/exe --version`), elsewhere the file, if it has not changed since the process started. One that does not tell counts as old. The order of an upgrade is: install, restart the panel, the tray icon and the window, and only then send messages. The postman checks by itself that no process of 0.8.041 or earlier is left before it types anything.
 
 One message at a time goes into a pane: `disp say` holds `typing.<place>.lock` in the state directory from the first check to the end (`Store::typing_lock`; the place is written as it is, only `/` and `%` by their codes, so two places never share a lock), and a second call for the same pane ends with code 4 and types nothing. Without this, two calls could both paste in the 300 ms when the lock of the state is free, and the agent got one prompt of two messages and an empty Enter. After the Enter the pane is kept until the agent's hook changes the record, for two seconds at most: until then the session still looks done, and the next message would go to an agent already at work.
 
@@ -423,6 +423,23 @@ The exit code tells the caller what to do:
 - 5 typed or maybe typed, not known to be sent: zellij did not confirm the paste or the Enter, or the check before the Enter failed (the focus, the session, the program in the pane, the agent's report); the text may wait in the prompt, and calling again could add it twice.
 
 Section 19 of the acceptance suite checks each case with a stand-in zellij that runs a step of the test at a chosen moment: a prompt submitted while the zellij session is looked up, a hook waiting for the lock while the panes are read, a hook that had waited behind another holder, a zellij slow under the lock; with the paste, a prompt, a focus, another program, a held pane, a request of the agent, a hook of another session; a paste and an Enter that fail; two messages at once for one pane, for two, and for panes of two zellij sessions with names alike, and one right after another. A live check typed through `disp say` into Claude Code 2.1.346, Codex 0.177.4 and agy 1.5.30, each done and out of focus, and each took the line as one prompt; while Claude Code ran a command, `disp say` refused with code 4. A draft left in the agent's prompt is not looked at: the text is added to it and goes out with it, as the owner accepted.
+
+**The postman, build 0.8.043.** A program of its own (`postman/`, a member of the workspace on top of the library; `disp` works without it) that carries the letters of the agent protocol. It does not follow the event journal. Every three seconds it compares the mailboxes, `_docs/tasks/*/` of the projects in which disp knows sessions, with the delivery log, and takes the next step of every letter that is not done (`carrier.rs`). So it does not matter which events it saw, or whether it was running when the letter came, and the journal, which `disp gc` cuts, needs no position. A linked working copy (`git worktree`) belongs to its repository. Projects that only run in a container are named in `postman.toml`.
+
+A letter is a plain file with the exact name of the protocol and a header that agrees with it (`letter.rs`); anything else named like one is brought to the owner once. It is read when it has been left alone for five seconds and the turn it was written in is over. Letters older than the first start are left alone: they have been carried by hand.
+
+The steps, each in the log before the next:
+1. The comment on the pull request, `gh pr comment --body-file`, with a signature line made of the header. First the comments are read, and one from the owner's account that begins with the same kind, round and commit counts as this letter: agents may post by themselves, and GitHub may take a comment without confirming it.
+2. A review is copied to `_docs/___result_review.md`, unless a newer file is there.
+3. A letter that a later one of the same pull request has overtaken ends here. `changes` before the last round wakes the author with `disp say`; everything else is a notification.
+
+The key of a letter is the SHA-256 of its file. The log is kept twice, with the state of the postman and as `deliveries.jsonl` in the task folder, and both are read, so a copy of a letter is known again, and either log may be lost. Around `disp say` a note stands in the state: a postman that was killed while it typed takes the letter as typed and unconfirmed, as it does with exit code 5, and leaves it to the owner. Exit codes 3 and 4 mean another try in five seconds, with one notification for the letter.
+
+The author is the open session of the agent that wrote the latest request or response, on the head branch of the pull request: the branch of its record, or the one its working copy has now. With several the owner chooses (`postman send <letter> <session>`), and the choice holds while the session is busy. An agent is never woken by its own review, and the settings may not name an agent as its own reviewer.
+
+`postman send` is an act of the owner: it also works while the postman is paused, after the last round and for a letter that ended without the author. It does not type into a pane in focus all the same. `--dry-run` only reads, from disp and from GitHub, and keeps its own state, so nothing it would have done counts as done.
+
+The laws are checked by `postman/tests/laws.rs` with stand-ins for `gh`, `git`, `disp`, `zellij` and the list of processes (`DISP_PROC`). Every stand-in fails on a call the postman has no business with, and each test ends by checking that there was none.
 
 **Hooks after an update: `disp install` repairs instead of adding, builds 0.8.028, 0.8.029 and 0.8.030.** A hook holds the canonical path of the program, and `disp install` used to recognise its own hook only by that exact command. Under Nix and Homebrew the path changes with every update, so a second `disp install` added a second set of hooks: while the old program was still there every event was handled twice, Telegram notifications included, and once it was collected every event ran a hook that failed with 127 (PR #24). Now `disp install` reads the command the way a shell would and takes it for its own when it is a plain call `[NAME=value …] <program> hook <agent>`, redirections allowed, whose program is disp. Such a hook gets the current path in place: only the program word changes, so the matcher, the timeout, other keys and the position stay. Disp hooks that repeat one another — the same matcher and the same command apart from the program path, as a run of earlier installs leaves them — are reduced to one. Hooks under different matchers, or with a different `NAME=value` prefix or redirection, are separate on purpose and all stay (in 0.8.028 any second disp hook under a matcher went, so of two hooks writing to different `DISP_STATE_DIR` one was lost). Of the repeats, the most durable one stays: a stable name of this program, then its versioned path, then an earlier install. In 0.8.028 the first one stayed, so a path of an earlier install standing before a stable link was repaired and the link removed; in 0.8.029 the versioned path of the current version standing before the link still won. In both cases the next update left a hook that failed with 127. This is done for every event in the file, not only the ones this version subscribes to. A hook that already reaches this program by a stable name — a link kept by the package manager, the bare name in `PATH`, a path with `~` or `$HOME` — is current and is not touched. A command that only has a disp path among its arguments, several commands in one line, wrappers and commands with substitutions are foreign: they are never changed, and the disp hook is added next to them. The path is quoted when the shell needs it. Two more things in the same place. A settings file that is a symbolic link (stow, a dotfiles repository) stays a link and the text goes to the file behind it; before, the link became a regular file with the mode of its target. When the target cannot be written, as in home-manager's read-only store, nothing changes and the message says where the link leads. And the copy made before a change no longer overwrites the only earlier one: the five most recent copies are kept, `<file>.bak-disp` being the newest and `<file>.1.bak-disp` … `<file>.4.bak-disp` the older ones.
 
@@ -3035,11 +3052,12 @@ if command -v flock >/dev/null; then
   # A hook that runs while disp is being replaced goes on with the old version, which the
   # new one may not see: the installation is over only when that hook is gone. A hook may
   # call disp by a link with any name, in a directory with a blank in its name.
+  SELF="$(readlink -f "$DISP")"
   ROOT="$(dirname "$(readlink -f "$0")")"
-  if command -v make >/dev/null && [ -f "$ROOT/drain.sh" ]; then
-    mkdir -p "$T/Application Support"
-    ln -s "$(readlink -f "$DISP")" "$T/Application Support/disp"
-    ln -s "$(readlink -f "$DISP")" "$T/Application Support/dispatch hooks"
+  mkdir -p "$T/Application Support"
+  ln -s "$SELF" "$T/Application Support/disp"
+  ln -s "$SELF" "$T/Application Support/dispatch hooks"
+  if command -v make >/dev/null && [ -f "$ROOT/Makefile" ]; then
     flock "$DISP_STATE_DIR/lock" sleep 2 &
     locker=$!
     sleep 0.1
@@ -3047,109 +3065,113 @@ if command -v flock >/dev/null; then
     hook=$!
     sleep 0.2
     before="$(field "claude-$SY" .status)"
-    make -s -C "$ROOT" drain >/dev/null 2>&1
+    make -s -C "$ROOT" drain BIN="$SELF" >/dev/null 2>&1
     drained=$?
     check "установка ждёт хук, который уже работал" "done/0/working" \
       "$before/$drained/$(field "claude-$SY" .status)"
     wait "$locker" "$hook"
     sy 33058 Stop
-    # A hook whose agent has not written the event yet does not end by itself. One that came
-    # after the program was replaced runs the new version and is not waited for.
-    mkfifo "$T/event"
-    flock "$DISP_STATE_DIR/lock" sleep 2 &
-    locker=$!
-    sleep 0.1
-    sy 33058 UserPromptSubmit &
-    hook=$!
-    sleep 0.2
-    (sh "$ROOT/drain.sh" 5 >/dev/null 2>&1; echo $? >"$T/drained") &
-    drain=$!
-    sleep 0.5
-    "$DISP" hook somebody Stop <"$T/event" &
-    late=$!
-    exec 8>"$T/event"
-    wait "$locker" "$hook" "$drain"
-    check "установка не ждёт хук, пришедший после замены" "0/working" \
-      "$(cat "$T/drained")/$(field "claude-$SY" .status)"
-    sy 33058 Stop
-    stays() { # stays <description> <pid of a hook that waits for its event>
-      drain_out="$(sh "$ROOT/drain.sh" 1 2>&1)"
-      check "установка не дождалась хука ($1) — ошибка" "1" "$?"
-      # Hooks of other agents on this machine may be in the list too.
-      has "и называет его процесс ($1)" " $2 " "$(printf '%s\n' "$drain_out" | grep 'processes:') "
-    }
-    stays "неизвестный агент, событие в аргументе" "$late"
-    exec 8>&-
-    wait "$late"
-    for link in disp "dispatch hooks"; do
-      "$T/Application Support/$link" hook claude <"$T/event" &
+  fi
+  # A hook whose agent has not written the event yet does not end by itself. One that came
+  # after the program was replaced runs the new version and is not waited for.
+  mkfifo "$T/event"
+  flock "$DISP_STATE_DIR/lock" sleep 2 &
+  locker=$!
+  sleep 0.1
+  sy 33058 UserPromptSubmit &
+  hook=$!
+  sleep 0.2
+  ("$DISP" drain 5 >/dev/null 2>&1; echo $? >"$T/drained") &
+  drain=$!
+  sleep 0.5
+  "$DISP" hook somebody Stop <"$T/event" &
+  late=$!
+  exec 8>"$T/event"
+  wait "$locker" "$hook" "$drain"
+  check "установка не ждёт хук, пришедший после замены" "0/working" \
+    "$(cat "$T/drained")/$(field "claude-$SY" .status)"
+  sy 33058 Stop
+  stays() { # stays <description> <pid of a hook that waits for its event>
+    drain_out="$("$DISP" drain 1 2>&1)"
+    check "установка не дождалась хука ($1) — ошибка" "1" "$?"
+    # Hooks of other agents on this machine may be in the list too.
+    has "и называет его процесс ($1)" " $2 " "$(printf '%s\n' "$drain_out" | grep 'процессы:') "
+  }
+  stays "событие в аргументе" "$late"
+  exec 8>&-
+  wait "$late"
+  # A hook is told by its program and by the word "hook", not by the name it was started by
+  # or by the agent.
+  for link in disp "dispatch hooks"; do
+    for agent in claude somebody; do
+      "$T/Application Support/$link" hook "$agent" <"$T/event" &
       hook=$!
       exec 8>"$T/event"
-      stays "$link" "$hook"
+      stays "$link hook $agent" "$hook"
       exec 8>&-
       wait "$hook"
     done
-    "$DISP" hook claude <"$T/event" &
-    hook=$!
-    exec 8>"$T/event"
-    # ps that is missing or does not list the processes is not "no hooks".
-    PS="$T/ps"
-    mkdir -p "$PS"
-    for broken in "exit 1" "exit 0" "echo '1 0 init'"; do
-      printf '#!/bin/sh\n%s\n' "$broken" >"$PS/ps"
-      chmod +x "$PS/ps"
-      drain_out="$(PATH="$PS:$PATH" sh "$ROOT/drain.sh" 1 2>&1)"
-      check "установка не может узнать о хуках (ps: $broken) — ошибка" "1" "$?"
-      has "и говорит об этом (ps: $broken)" "cannot tell" "$drain_out"
+  done
+  # Where there is no /proc, ps tells the processes. One that is missing or does not list
+  # them is not "no hooks".
+  PS="$T/ps"
+  mkdir -p "$PS"
+  for broken in "exit 1" "exit 0" "echo '1 0 init'"; do
+    printf '#!/bin/sh\n%s\n' "$broken" >"$PS/ps"
+    chmod +x "$PS/ps"
+    drain_out="$(DISP_PROC="$T/no-proc" PATH="$PS:$PATH" "$DISP" drain 1 2>&1)"
+    check "установка не может узнать о хуках (ps: $broken) — ошибка" "1" "$?"
+    has "и говорит об этом (ps: $broken)" "не узнать" "$drain_out"
+  done
+  check "disp drain: непонятное время — код 2" "2" "$("$DISP" drain soon >/dev/null 2>&1; echo $?)"
+  # A panel, a tray icon or a window is not waited for, but named with its version: by its
+  # executable, since a link it was started by may have any name, also once that is replaced.
+  # The old version here is this one with another number in it.
+  if [ -L /proc/self/exe ] && script --version 2>/dev/null | grep -q util-linux; then
+    mkdir -p "$T/old"
+    version="$("$DISP" --version | cut -d' ' -f2)"
+    LC_ALL=C sed "s/$version/0.8.041/g" "$SELF" >"$T/old/disp"
+    chmod +x "$T/old/disp"
+    check "у прежней версии свой номер" "disp 0.8.041" "$("$T/old/disp" --version)"
+    ln -s "$T/old/disp" "$T/Application Support/dispatch panel"
+    DISP_STATE_DIR="$T/old/state" script -qfc \
+      "echo \$\$ >'$T/old/pid'; exec '$T/Application Support/dispatch panel' watch" /dev/null \
+      >/dev/null 2>&1 </dev/null &
+    terminal=$!
+    for _ in $(seq 50); do
+      panel="$(cat "$T/old/pid" 2>/dev/null)"
+      [ "$(readlink "/proc/${panel:-none}/exe")" = "$T/old/disp" ] && break
+      sleep 0.1
     done
-    exec 8>&-
-    wait "$hook"
-    # A panel, a tray icon or a window is not waited for, but named: by its executable,
-    # since a link it was started by may have any name, also once that is replaced.
-    if [ -L /proc/self/exe ] && script --version 2>/dev/null | grep -q util-linux; then
-      mkdir -p "$T/old"
-      cp "$DISP" "$T/old/disp"
-      ln -s "$T/old/disp" "$T/Application Support/dispatch panel"
-      DISP_STATE_DIR="$T/old/state" script -qfc \
-        "echo \$\$ >'$T/old/pid'; exec '$T/Application Support/dispatch panel' watch" /dev/null \
-        >/dev/null 2>&1 </dev/null &
-      terminal=$!
-      for _ in $(seq 50); do
-        panel="$(cat "$T/old/pid" 2>/dev/null)"
-        [ "$(readlink "/proc/${panel:-none}/exe")" = "$T/old/disp" ] && break
-        sleep 0.1
-      done
-      cp "$DISP" "$T/old/disp.new"
-      mv -f "$T/old/disp.new" "$T/old/disp"
-      drain_out="$(sh "$ROOT/drain.sh" 5 2>&1)"
-      check "панель старой версии, запущенная по ссылке с другим именем, установку не держит" "0" "$?"
-      has "но названа, чтобы её перезапустили" "disp ($panel)" "$drain_out"
-      hasnt "и оговорки про другие имена нет" "another name" "$drain_out"
-      kill "$panel"
-      wait "$terminal" 2>/dev/null
-    fi
-    # Where the system does not tell the executable, the name from ps has to do, with its
-    # path on macOS, and the rest is left to the user. The stand-in gives such a name to
-    # one of two processes here.
-    sleep 30 &
-    window=$!
-    sleep 30 &
-    other=$!
-    cat >"$PS/ps" <<EOF
+    cp "$SELF" "$T/old/disp.new"
+    mv -f "$T/old/disp.new" "$T/old/disp"
+    drain_out="$("$DISP" drain 5 2>&1)"
+    check "панель старой версии, запущенная по ссылке с другим именем, установку не держит" "0" "$?"
+    has "но названа с её версией, чтобы её перезапустили" "disp 0.8.041 ($panel)" "$drain_out"
+    has "и до этого не велено пользоваться disp say" "до этого не пользуйся disp say" "$drain_out"
+    kill "$panel"
+    wait "$terminal" 2>/dev/null
+    hasnt "закрытая панель больше не названа" "($panel)" "$("$DISP" drain 5 2>&1)"
+  fi
+  # By ps a program goes by the path it was started by. The stand-in gives one to one of two
+  # processes here.
+  sleep 30 &
+  window=$!
+  sleep 30 &
+  other=$!
+  cat >"$PS/ps" <<EOF
 #!/bin/sh
 case "\$*" in
-  *comm=*) "$(command -v ps)" "\$@" | sed -e "s|^\( *$window  *[0-9][0-9]* \).*|\1/Users/u/My Apps/disp-gui|" -e "s|^\( *$other  *[0-9][0-9]* \).*|\1display|" ;;
+  *comm=*) "$(command -v ps)" "\$@" | sed -e "s|^\( *$window  *[0-9:-]* \).*|\1/Users/u/My Apps/disp-gui|" -e "s|^\( *$other  *[0-9:-]* \).*|\1display|" ;;
   *) exec "$(command -v ps)" "\$@" ;;
 esac
 EOF
-    drain_out="$(PATH="$PS:$PATH" sh "$ROOT/drain.sh" 5 "$T/no-proc" 2>&1)"
-    check "окно старой версии установку не держит" "0" "$?"
-    has "но названо, чтобы его перезапустили" "disp-gui ($window)" "$drain_out"
-    hasnt "а посторонняя программа не названа" "($other)" "$drain_out"
-    has "и сказано, что имя могло быть другим" "another name" "$drain_out"
-    kill "$window" "$other"
-    wait "$window" "$other" 2>/dev/null
-  fi
+  drain_out="$(DISP_PROC="$T/no-proc" PATH="$PS:$PATH" "$DISP" drain 5 2>&1)"
+  check "окно старой версии установку не держит" "0" "$?"
+  has "но названо, чтобы его перезапустили" "disp-gui ? ($window)" "$drain_out"
+  hasnt "а посторонняя программа не названа" "($other)" "$drain_out"
+  kill "$window" "$other"
+  wait "$window" "$other" 2>/dev/null
   # A hook that can neither take the lock nor show that it writes without it writes
   # nothing: nobody would know that the record is about to change.
   flock "$DISP_STATE_DIR/lock" sleep 5 &

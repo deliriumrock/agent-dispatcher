@@ -333,7 +333,7 @@ fn open_lock(path: &Path) -> Option<File> {
 }
 
 /// Takes the lock file `path` at once. `Ok(None)`: another process holds it.
-fn try_lock_file(path: &Path) -> Result<Option<File>> {
+pub fn try_lock_file(path: &Path) -> Result<Option<File>> {
     let file = open_lock_file(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
