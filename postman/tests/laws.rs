@@ -151,12 +151,12 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
         copy
     }
 
-    /// Adds to the journal of disp that the session of Claude Code was in a turn `from`–`to`.
-    fn turn(&self, id: &str, from: i64, to: i64) {
+    /// Adds to the journal of disp that the session was in a turn `from`–`to`.
+    fn turn(&self, agent: &str, id: &str, from: i64, to: i64) {
         let path = self.path("state/events.jsonl");
         let mut journal = fs::read_to_string(&path).unwrap_or_default();
         for (ts, before, after) in [(from, "done", "working"), (to, "working", "done")] {
-            let event = json!({"ts": ts, "agent": "claude", "sid": id, "task": "repo",
+            let event = json!({"ts": ts, "agent": agent, "sid": id, "task": "repo",
                                "where": "", "from": before, "to": after});
             journal.push_str(&format!("{event}\n"));
         }
@@ -956,9 +956,12 @@ fn the_session_that_wrote_the_request_is_woken_on_any_branch() {
     let copy = sandbox.copy("copy", "feat/y");
     let elsewhere = json!({"where": "zellij:main#35", "branch": "feat/y", "cwd": copy});
     sandbox.session("claude", SECOND, &elsewhere);
-    sandbox.turn(SECOND, written - 100, written);
-    sandbox.turn(AUTHOR, written - 50, written - 1);
-    sandbox.turn(AUTHOR, written + 1, written + 5);
+    sandbox.turn("claude", SECOND, written - 100, written);
+    sandbox.turn("claude", AUTHOR, written - 50, written - 1);
+    sandbox.turn("claude", AUTHOR, written + 1, written + 5);
+    // The reviewer was at work on something else then, and did not write it.
+    sandbox.session("codex", REVIEWER, &json!({"where": "zellij:main#32"}));
+    sandbox.turn("codex", REVIEWER, written - 100, written + 10);
     sandbox.look();
     assert_eq!(
         sandbox.typed(),
@@ -975,7 +978,7 @@ fn of_several_writers_the_one_on_the_branch_is_woken() {
     let elsewhere = json!({"where": "zellij:main#35", "branch": "feat/y", "cwd": copy});
     sandbox.session("claude", SECOND, &elsewhere);
     for id in [AUTHOR, SECOND] {
-        sandbox.turn(id, written - 100, written + 10);
+        sandbox.turn("claude", id, written - 100, written + 10);
     }
     let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
     sandbox.look();
@@ -1010,7 +1013,7 @@ fn when_the_writer_is_closed_the_branch_decides() {
     let written = unix_now() - 60;
     let closed = json!({"ended": true, "where": "zellij:main#35"});
     sandbox.session("claude", SECOND, &closed);
-    sandbox.turn(SECOND, written - 100, written + 10);
+    sandbox.turn("claude", SECOND, written - 100, written + 10);
     let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
     sandbox.look();
     assert_eq!(sandbox.typed(), [sandbox.sentence(1, &letter)]);
