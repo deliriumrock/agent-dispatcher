@@ -110,9 +110,21 @@ impl Paths {
         self.state_dir.join("lock")
     }
 
-    /// The lock file a writer holds shared while it waits for [`Paths::lock`].
-    pub fn waiting_lock(&self) -> PathBuf {
-        self.state_dir.join("waiting.lock")
+    /// The lock of the zellij pane at `place` (`zellij:dev#4`), held while a message is
+    /// typed into it. Places that differ only in characters unfit for a file name share
+    /// one lock.
+    pub fn typing_lock(&self, place: &str) -> PathBuf {
+        let name: String = place
+            .chars()
+            .map(|ch| {
+                if ch.is_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.state_dir.join(format!("typing.{name}.lock"))
     }
 
     /// The lock of the running tray icon.

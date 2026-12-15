@@ -1344,7 +1344,8 @@ echo "== 19. disp say: сообщение агенту, закончившему
 # The postman wakes an agent by typing a fixed sentence into its pane. The stand-in
 # zellij lists the sessions, the panes and the clients from files, records what it is
 # asked, and runs a one-shot script of the test at a chosen step (on-sessions,
-# on-panes, on-paste) to play what happens meanwhile.
+# on-panes, on-paste, on-write) to play what happens meanwhile. What a pane takes in
+# goes to its file input-<pane>: an Enter ends the line.
 SZ="$T/sayzj"
 mkdir -p "$SZ"
 cat >"$SZ/zellij" <<EOF
@@ -1359,8 +1360,14 @@ fi
 case "\$4" in
   list-panes) once on-panes; cat "$SZ/panes.json" ;;
   list-clients) [ -f "$SZ/clients" ] && cat "$SZ/clients" || exit 1 ;;
-  paste) once on-paste; [ -f "$SZ/paste-fails" ] && exit 1 ;;
-  write) [ -f "$SZ/write-fails" ] && exit 1 ;;
+  paste)
+    printf '%s' "\$8" >>"$SZ/input-\${6#terminal_}"
+    once on-paste
+    [ -f "$SZ/paste-fails" ] && exit 1 ;;
+  write)
+    [ -f "$SZ/write-fails" ] && exit 1
+    echo >>"$SZ/input-\${6#terminal_}"
+    once on-write ;;
 esac
 exit 0
 EOF
@@ -1550,16 +1557,54 @@ on paste "( $(sy_hook 33055 UserPromptSubmit "$SO" | sed 's/ZELLIJ_PANE_ID=31/ZE
 again
 check "say: хук другой сессии во время вставки не мешает" "0/1/1/working" \
   "$said_rc/$(typed 31)/$(entered 31)/$(field "claude-$SO" .status)"
+# Two messages at once for one pane: the second is refused while the first is typed, so
+# that they do not become one prompt, and goes through later. A message for another pane
+# is not held up.
+SP="0c1d2e3f-0000-4000-8000-00000000d505"
+DISP_NOW=33055 ev claude "{\"session_id\":\"$SP\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
+  ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=32
+printf '[{"id":31,"is_plugin":false,"pane_command":"claude"},{"id":32,"is_plugin":false,"pane_command":"claude"}]' \
+  >"$SZ/panes.json"
+say_aside() { # say_aside <session> <text> <name>: the line that says it at the same time, its exit code in rc-<name>
+  printf "( '%s' say %s '%s' >/dev/null 2>&1; echo \$? >'%s/rc-%s.new'; mv '%s/rc-%s.new' '%s/rc-%s' ) >/dev/null 2>&1 &" \
+    "$DISP" "$1" "$2" "$SZ" "$3" "$SZ" "$3" "$SZ" "$3"
+}
+rc_of() { # rc_of <name>: the exit code of that call once it is over
+  for _ in $(seq 100); do [ -f "$SZ/rc-$1" ] && break; sleep 0.1; done
+  cat "$SZ/rc-$1"
+}
+rm -f "$SZ"/input-*
+on paste "$(say_aside "$SY" "Review B." same)
+$(say_aside "$SP" "Review C." other)"
+said "$SY" "Review A."
+check "say: два сообщения в одну панель сразу — второму код 4, в другую панель — 0" "0/4/0" \
+  "$said_rc/$(rc_of same)/$(rc_of other)"
+check "say: в панель ушло только первое, отдельной строкой" "Review A." "$(cat "$SZ/input-31")"
+check "say: и в другую панель — своё" "Review C." "$(cat "$SZ/input-32")"
+said "$SY" "Review B."
+check "say: второе ушло следом своей строкой" "0/Review A.|Review B." "$said_rc/$(paste -sd'|' "$SZ/input-31")"
+# The agent takes a moment to tell that its turn began. A message right after the first
+# must not find the session still done.
+on write "( sleep 0.5; $(sy_hook 33055 UserPromptSubmit) ) >/dev/null 2>&1 &"
+said "$SY" "Review D."
+check "say: вернулся, когда агент начал ход" "0/working" "$said_rc/$(field "claude-$SY" .status)"
+said "$SY" "Review E."
+check "say: сообщение сразу следом — код 4" "4/Review D." "$said_rc/$(tail -n 1 "$SZ/input-31")"
+sy 33055 Stop
+panes_run "claude --resume" Done
 if command -v flock >/dev/null; then
   # A writer that waits for the lock may be about to write without it: nothing is typed
   # while one waits, though the lock itself is free.
-  flock -s "$DISP_STATE_DIR/waiting.lock" sleep 4 &
+  flock "$DISP_STATE_DIR/waiting.1.2.3" sleep 4 &
   writer=$!
   sleep 0.2
   again
   check "say: кто-то ждёт блокировку — не печатает, код 4" "4/0/0" "$said_rc/$(typed 31)/$(entered 31)"
   wait "$writer"
-  on paste "flock -s '$DISP_STATE_DIR/waiting.lock' sleep 4 >/dev/null 2>&1 &"
+  again
+  check "say: ждавшего больше нет — текст ушёл, его файл убран" "0/1/1/0" \
+    "$said_rc/$(typed 31)/$(entered 31)/$(ls "$DISP_STATE_DIR" | grep -c '^waiting')"
+  on paste "flock '$DISP_STATE_DIR/waiting.1.2.4' sleep 4 >/dev/null 2>&1 &"
   again
   check "say: кто-то стал ждать блокировку после вставки — Enter не нажат, код 5" "5/1/0" \
     "$said_rc/$(typed 31)/$(entered 31)"

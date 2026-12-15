@@ -338,6 +338,13 @@ const SAY_READ_BUDGET: Duration = Duration::from_millis(1000);
 /// meanwhile waits three seconds and then writes without the lock.
 const SAY_LOCK_BUDGET: Duration = Duration::from_millis(2000);
 
+/// How long after the Enter [`say`] waits for the agent to begin its turn, before it lets
+/// the next message into the pane.
+const SAY_TAKEN_WAIT: Duration = Duration::from_secs(2);
+
+/// How often [`say`] looks whether the turn began.
+const SAY_TAKEN_STEP: Duration = Duration::from_millis(20);
+
 /// Why [`say`] did not deliver its text. Each kind has its own exit code in `disp say`,
 /// so that a caller tells "try again later" from "impossible" and from "typed, but not
 /// sent".
@@ -347,7 +354,8 @@ pub enum Refusal {
     /// its turn failed, it is not in zellij, its pane shows another program or session.
     Cannot(String),
     /// Nothing was typed, not now: the agent works or waits for you, the session changed
-    /// while it was looked at, the list is busy, or zellij did not answer.
+    /// while it was looked at, another message is being typed into the pane, the list is
+    /// busy, or zellij did not answer.
     Busy(String),
     /// Nothing was typed: the pane is in the focus of a zellij client, where a person
     /// may be typing.
@@ -394,6 +402,10 @@ pub fn sayable(text: &str) -> bool {
 /// The slow look-up of the zellij session is done before the lock, and the lock is free
 /// between the two: other sessions' hooks are not held up.
 ///
+/// One message at a time goes into a pane (`Store::typing_lock`): while one is being typed,
+/// another is refused. After the Enter the pane is kept until the agent's hook tells that
+/// the turn began, for `SAY_TAKEN_WAIT` at most: till then the session still looks done.
+///
 /// zellij cannot hold the pane as it was: a client that focuses it, or a program that
 /// changes in it, after zellij answered and before it takes the input is not seen. That
 /// is the time of one or two calls of `zellij`, tens of milliseconds each.
@@ -415,6 +427,13 @@ pub(crate) fn say_in(store: &Store, path: &Path, text: &str) -> Result<String, R
     let (zellij, pane) = zellij_pane(&seen)?;
     let place = seen.place.as_str();
     let target = format!("terminal_{pane}");
+    let Some(_typing) = store.typing_lock(place) else {
+        return Err(Refusal::Busy(tr!(
+            "another message is being typed into pane {place}",
+            "в панель {place} сейчас печатается другое сообщение",
+            "у панель {place} зараз друкується інше повідомлення"
+        )));
+    };
 
     let (quiet, until) = clear_to_type(store, path, &seen, zellij, pane)?;
     // `--`: a text that begins with a hyphen is the text, not an option of zellij, which
@@ -453,6 +472,12 @@ pub(crate) fn say_in(store: &Store, path: &Path, text: &str) -> Result<String, R
             "zellij не підтвердив Enter"
         ))
     })?;
+    let by = Instant::now() + SAY_TAKEN_WAIT;
+    while Instant::now() < by
+        && store::read_session(path).is_some_and(|session| session.rev == seen.rev)
+    {
+        std::thread::sleep(SAY_TAKEN_STEP);
+    }
     Ok(tr!(
         "sent: {place}",
         "отправлено: {place}",

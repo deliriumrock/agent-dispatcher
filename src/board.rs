@@ -4,7 +4,7 @@
 //! so the rules of filtering, sorting and acceptance are written once.
 
 use std::cmp::Ordering;
-use std::fs::{self, File};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::{self, Paths, Settings};
@@ -13,7 +13,7 @@ use crate::error::Result;
 use crate::model::{Session, Status, SubAgent, View};
 use crate::panes;
 use crate::procs::{self, Activity};
-use crate::store::{self, JournalEvent, Store};
+use crate::store::{self, Held, JournalEvent, Store};
 use crate::text::{age, dur, home_relative, local_time, unmarked};
 use crate::{t, tr};
 
@@ -583,7 +583,7 @@ impl Board {
     /// The session from the file `path`, read again under the store lock: between the display
     /// and the person's action the hook may have changed the file. The lock is held while the
     /// first element of the result lives. `None` if the file is gone.
-    pub fn fresh(&self, path: &Path) -> Option<(Option<File>, Row)> {
+    pub fn fresh(&self, path: &Path) -> Option<(Option<Held>, Row)> {
         let lock = self.store.lock();
         let session = store::read_session(path)?;
         let mut row = self.row(path.to_path_buf(), session);

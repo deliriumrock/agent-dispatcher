@@ -407,7 +407,7 @@ impl State {
     }
 
     /// The selected row, read again from disk under the store lock.
-    fn fresh(&mut self) -> Option<(Board, Option<std::fs::File>, Row)> {
+    fn fresh(&mut self) -> Option<(Board, Option<store::Held>, Row)> {
         let path = self.selected_row()?.path.clone();
         let board = Board::load();
         match board.fresh(&path) {

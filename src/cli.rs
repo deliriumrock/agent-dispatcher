@@ -467,8 +467,8 @@ pub fn yes(args: &[String]) -> u8 {
 pub const SAY_FOCUSED: u8 = 3;
 
 /// Exit code of `disp say` when the agent is not done yet, the session changed while it
-/// was looked at, the list is busy or zellij did not answer: nothing was typed, try again
-/// later.
+/// was looked at, another message is being typed into the pane, the list is busy or
+/// zellij did not answer: nothing was typed, try again later.
 pub const SAY_BUSY: u8 = 4;
 
 /// Exit code of `disp say` when the text was or may have been pasted, but is not known to
