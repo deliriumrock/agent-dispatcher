@@ -110,6 +110,14 @@ impl Paths {
         self.state_dir.join("lock")
     }
 
+    /// The lock of the zellij pane at `place` (`zellij:dev#4`), held while a message is
+    /// typed into it. Every place has a lock of its own: only a slash, which no file name
+    /// takes, and the percent sign that stands for it are written by their codes.
+    pub fn typing_lock(&self, place: &str) -> PathBuf {
+        let name = place.replace('%', "%25").replace('/', "%2F");
+        self.state_dir.join(format!("typing.{name}.lock"))
+    }
+
     /// The lock of the running tray icon.
     pub fn tray_lock(&self) -> PathBuf {
         self.state_dir.join("tray.lock")

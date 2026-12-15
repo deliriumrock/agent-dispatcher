@@ -47,7 +47,9 @@ fn sweep_at(store: &Store, now: i64) {
 /// compared with the one the sweep saw, and the end of the transcript is read again. Returns
 /// whether the session was closed.
 fn close(store: &Store, file: &Path, seen: &Session, now: i64) -> bool {
-    let _lock = store.lock();
+    let Ok(_lock) = store.lock() else {
+        return false;
+    };
     let Some(fresh) = store::read_session(file) else {
         return false;
     };
@@ -58,10 +60,27 @@ fn close(store: &Store, file: &Path, seen: &Session, now: i64) -> bool {
     unchanged && still && store::write_session(file, &hand_over(fresh, now)).is_ok()
 }
 
-/// The transcript of an open Claude Code session on this machine, if the hook reported it.
+/// Whether the conversation of the session goes on in another one, by the end of its
+/// transcript as it is at this moment.
+///
+/// The record may not say so yet, as it is closed only by the next sweep, or not at all:
+/// the sweep leaves a session alone that a person has accepted.
+pub(crate) fn moved(session: &Session) -> bool {
+    transcript(session)
+        .is_some_and(|transcript| detect::claude_continued_in(Path::new(transcript)).is_some())
+}
+
+/// The transcript of a Claude Code session in the list, which the sweep looks through.
 fn watched(session: &Session) -> Option<&str> {
-    if session.agent != "claude" || session.ended || session.accepted || session.container.is_some()
-    {
+    if session.ended || session.accepted {
+        return None;
+    }
+    transcript(session)
+}
+
+/// The transcript of a Claude Code session on this machine, if the hook reported it.
+fn transcript(session: &Session) -> Option<&str> {
+    if session.agent != "claude" || session.container.is_some() {
         return None;
     }
     session
@@ -187,6 +206,39 @@ mod tests {
         assert_eq!(old.end_reason.as_deref(), Some("continued"));
         assert_eq!((old.accepted_at, old.updated), (Some(200), 200));
         assert!(!read(&store, "new").ended);
+    }
+
+    #[test]
+    fn a_moved_conversation_is_told_by_the_transcript_whatever_the_record_says() {
+        let scratch = Scratch::new("moved");
+        let store = scratch.store();
+        let open = scratch.session(&store, "old", &[USER]);
+        assert!(!moved(&open));
+        scratch.append("old", MARKER);
+        assert!(moved(&open));
+        // The sweep never closes a session that was accepted before the handover.
+        let accepted = Session {
+            accepted: true,
+            ..open.clone()
+        };
+        assert!(store::write_session(&store.session_file("claude", "old"), &accepted).is_ok());
+        sweep_at(&store, 100);
+        assert!(!read(&store, "old").ended);
+        assert!(moved(&accepted));
+        // The path of a transcript in a container means nothing on this machine, and
+        // another agent leaves no such mark.
+        let inside = Session {
+            container: Some(Default::default()),
+            ..open.clone()
+        };
+        let other = Session {
+            agent: "codex".to_string(),
+            ..open.clone()
+        };
+        assert!(!moved(&inside) && !moved(&other));
+        // The conversation came back.
+        scratch.append("old", USER);
+        assert!(!moved(&open));
     }
 
     #[test]

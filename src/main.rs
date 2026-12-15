@@ -24,6 +24,7 @@ fn main() -> ExitCode {
         "show" => cli::show(rest),
         "ok" | "accept" => cli::ok(rest),
         "yes" => cli::yes(rest),
+        "say" => cli::say(rest),
         "name" => cli::name(rest),
         "log" => cli::log(rest),
         "gc" => cli::gc(rest),

@@ -8,7 +8,6 @@ mod app;
 mod gfx;
 mod view;
 
-use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 use std::process;
 use std::sync::Arc;
@@ -30,7 +29,7 @@ use crate::config::{self, Paths, Settings};
 use crate::error::Result;
 use crate::panes;
 use crate::observe;
-use crate::store::{self, Signature, Store};
+use crate::store::{self, Held, Signature, Store};
 use crate::text::warn;
 use crate::timeline::History;
 use crate::{t, tr};
@@ -309,12 +308,16 @@ fn execute(command: Command, app: &mut App, paths: &Paths) {
 
 /// The selected row, read again from disk under the store lock. The lock is held while the
 /// second element of the result is alive.
-fn fresh(app: &mut App) -> Option<(Board, Option<File>, Row)> {
+fn fresh(app: &mut App) -> Option<(Board, Held, Row)> {
     let path = app.selected_row()?.path.clone();
     let board = Board::load();
     match board.fresh(&path) {
-        Some((lock, row)) => Some((board, lock, row)),
-        None => {
+        Ok(Some((lock, row))) => Some((board, lock, row)),
+        Err(err) => {
+            app.notify(not_saved(&err), true);
+            None
+        }
+        Ok(None) => {
             app.notify(
                 t!(
                     "this session is no longer in the list",

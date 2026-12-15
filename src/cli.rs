@@ -21,7 +21,7 @@ use crate::detect::{self, which};
 use crate::model::{Session, Status};
 use crate::observe;
 use crate::panes;
-use crate::store::{self, Store};
+use crate::store::{self, Held, Store};
 use crate::text::{age, clip, emit, local_time, pad, warn};
 use crate::{t, tr};
 
@@ -357,7 +357,9 @@ pub fn ok(args: &[String]) -> u8 {
     // `--ended` finds it even when no panel has swept since.
     agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
-    let _lock = board.store.lock();
+    let Some(_lock) = right_to_write(&board.store) else {
+        return 1;
+    };
     let (mut accepted, mut skipped) = (0, 0);
     for query in args.iter().filter(|arg| !is_force(arg)) {
         for mut row in matching(&board, query) {
@@ -462,6 +464,89 @@ pub fn yes(args: &[String]) -> u8 {
     }
 }
 
+/// Exit code of `disp say` when the pane is in the focus of a zellij client: try again
+/// once the focus has left it.
+pub const SAY_FOCUSED: u8 = 3;
+
+/// Exit code of `disp say` when the agent is not done yet, the session changed while it
+/// was looked at, another message is being typed into the pane, the list is busy or
+/// zellij did not answer: nothing was typed, try again later.
+pub const SAY_BUSY: u8 = 4;
+
+/// Exit code of `disp say` when the text was or may have been pasted, but is not known to
+/// be sent: the text may wait in the prompt, and calling again could add it twice.
+pub const SAY_UNSENT: u8 = 5;
+
+/// `disp say <id> <text>`: type a message into the zellij pane of an agent that has
+/// finished its turn, then press Enter. Only for one session. Exit codes: 0 sent, 1
+/// impossible, 2 usage, [`SAY_FOCUSED`] and [`SAY_BUSY`] for "nothing typed, try again
+/// later", [`SAY_UNSENT`] for "typed or maybe typed, not known to be sent".
+pub fn say(args: &[String]) -> u8 {
+    let usage = || {
+        warn(t!(
+            "usage: disp say <id|task> <text>",
+            "использование: disp say <id|задача> <текст>",
+            "використання: disp say <id|завдання> <текст>"
+        ));
+        2
+    };
+    let [query, words @ ..] = args else {
+        return usage();
+    };
+    if query.starts_with('-') || words.is_empty() {
+        return usage();
+    }
+    let text = words.join(" ");
+    if !panes::sayable(&text) {
+        let max = panes::SAY_MAX;
+        warn(&tr!(
+            "the text must be one line without control characters, at most {max} characters",
+            "текст должен быть одной строкой без управляющих символов, не длиннее {max} знаков",
+            "текст має бути одним рядком без керівних символів, не довшим за {max} знаків"
+        ));
+        return 2;
+    }
+    // A session whose agy has exited is closed first: its pane is not its own any more.
+    agents::close_exited(&Store::new(Paths::from_env()));
+    let board = Board::load();
+    let found = matching(&board, query);
+    let row = match found.as_slice() {
+        [] => {
+            warn(&not_found(query));
+            return 1;
+        }
+        [row] => row,
+        _ => {
+            let ids = found
+                .iter()
+                .map(|row| row.sid.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            warn(&tr!(
+                "Several sessions match «{query}» ({ids}); give the id",
+                "Под «{query}» несколько сессий ({ids}); укажи id",
+                "Під «{query}» кілька сесій ({ids}); вкажи id"
+            ));
+            return 1;
+        }
+    };
+    match panes::say(&row.path, &text) {
+        Ok(done) => {
+            emit(&format!("{done}\n"));
+            0
+        }
+        Err(refusal) => {
+            warn(refusal.text());
+            match refusal {
+                panes::Refusal::Cannot(_) => 1,
+                panes::Refusal::Focused(_) => SAY_FOCUSED,
+                panes::Refusal::Busy(_) => SAY_BUSY,
+                panes::Refusal::Unsent(_) => SAY_UNSENT,
+            }
+        }
+    }
+}
+
 /// `disp name <id> <text>`: give a row a clear title.
 pub fn name(args: &[String]) -> u8 {
     let usage = || {
@@ -482,7 +567,9 @@ pub fn name(args: &[String]) -> u8 {
     // A session whose agy has exited is closed first: its pane is not its own any more.
     agents::close_exited(&Store::new(Paths::from_env()));
     let board = Board::load();
-    let _lock = board.store.lock();
+    let Some(_lock) = right_to_write(&board.store) else {
+        return 1;
+    };
     let mut renamed = 0;
     for mut row in matching(&board, query) {
         if board::rename(&mut row, &title).is_ok() {
@@ -558,8 +645,9 @@ pub fn label() -> u8 {
     }
     // The found titles are written under the lock and into a fresh copy: while zellij was
     // being queried, the hook may have changed the session.
-    if !found.is_empty() {
-        let _lock = board.store.lock();
+    if !found.is_empty()
+        && let Ok(_lock) = board.store.lock()
+    {
         for (row, title) in found {
             if let Some(mut session) = store::read_session(&row.path)
                 && session.title.is_empty()
@@ -926,6 +1014,20 @@ pub fn log(args: &[String]) -> u8 {
     0
 }
 
+/// The right to change the records ([`Store::lock`]). Without it says why nothing was saved.
+fn right_to_write(store: &Store) -> Option<Held> {
+    store
+        .lock()
+        .map_err(|err| {
+            warn(&tr!(
+                "not saved: {err}",
+                "не записано: {err}",
+                "не записано: {err}"
+            ));
+        })
+        .ok()
+}
+
 /// `disp gc [days]`: delete accepted and empty records older than N days, and shorten the
 /// journal.
 pub fn gc(args: &[String]) -> u8 {
@@ -935,7 +1037,9 @@ pub fn gc(args: &[String]) -> u8 {
         .and_then(|arg| arg.parse::<i64>().ok())
         .unwrap_or(7);
     let board = Board::load();
-    let _lock = board.store.lock();
+    let Some(_lock) = right_to_write(&board.store) else {
+        return 1;
+    };
     let mut removed = 0;
     for row in board.rows() {
         let s = &row.session;
@@ -1093,6 +1197,9 @@ pub fn usage() -> String {
   disp ok --ended    remove all closed sessions; --done: all finished ones
   disp ok -f <id>    remove an active session (if it is actually dead)
   disp yes <id>      answer a waiting agent “yes”: Enter in its zellij pane
+  disp say <id> <text>     type a message to an agent that has finished its turn,
+                     into its zellij pane, and press Enter; not into a pane in
+                     focus (exit code 3) nor to a busy agent (4); 5: typed, not sent
   disp name <id> <text>    give the row a clear name
   disp log [N]       status journal: what happened while you were away
   disp gc [days]     delete removed and empty records older than N days (7)
@@ -1130,6 +1237,9 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
   disp ok --ended    убрать все закрытые сессии; --done: все законченные
   disp ok -f <id>    убрать активную сессию (если она на самом деле мертва)
   disp yes <id>      ответить ждущему агенту «да»: Enter в его панели zellij
+  disp say <id> <текст>    напечатать сообщение агенту, закончившему ход, в его
+                     панели zellij и нажать Enter; не в панель в фокусе
+                     (код выхода 3) и не занятому агенту (4); 5: напечатано, не отправлено
   disp name <id> <текст>   дать строке понятное название
   disp log [N]       журнал смен статуса: что происходило, пока тебя не было
   disp gc [дней]     удалить убранные и пустые записи старше N дней (7)
@@ -1167,6 +1277,9 @@ Language: DISP_LANG=en|ru|uk, otherwise the system language.
   disp ok --ended    прибрати всі закриті сесії; --done: усі завершені
   disp ok -f <id>    прибрати активну сесію (якщо вона насправді мертва)
   disp yes <id>      відповісти агентові, що чекає, «так»: Enter у його панелі zellij
+  disp say <id> <текст>    надрукувати повідомлення агентові, що закінчив хід, у його
+                     панелі zellij і натиснути Enter; не в панель у фокусі
+                     (код виходу 3) і не зайнятому агентові (4); 5: надруковано, не надіслано
   disp name <id> <текст>   дати рядку зрозумілу назву
   disp log [N]       журнал змін статусу: що відбувалося, поки тебе не було
   disp gc [днів]     видалити прибрані й порожні записи, старші за N днів (7)

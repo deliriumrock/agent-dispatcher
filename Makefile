@@ -13,7 +13,7 @@ PREFIX ?= $(HOME)/.local
 BIN := $(PREFIX)/bin/disp
 BUILT := target/release/disp
 
-.PHONY: build test install gui install-gui tray install-tray bump
+.PHONY: build test install drain gui install-gui tray install-tray bump
 
 build:
 	cargo build --release
@@ -27,7 +27,13 @@ test: build
 install: build
 	install -m 755 $(BUILT) $(BIN).new
 	mv -f $(BIN).new $(BIN)
+	@$(MAKE) --no-print-directory drain
 	@$(BIN) --version
+
+# Waits for the hooks that run now, which go on with the old version, and names the panels,
+# tray icons and windows that do the same until they are restarted (see drain.sh).
+drain:
+	@sh drain.sh
 
 # The graphical shell is a separate package with heavy dependencies: it takes about two
 # minutes to build.

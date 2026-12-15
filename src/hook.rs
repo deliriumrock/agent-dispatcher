@@ -917,7 +917,7 @@ fn handle(store: &Store, agent_arg: &str, event_arg: &str, raw: &[u8]) -> Result
         waiting_agents,
     };
 
-    let lock = store.lock();
+    let lock = store.lock()?;
     let old = store::read_session(&file);
     let mut outcome = step(old.as_ref(), payload, action, &ctx);
     if let Some(agy) = &agy_event {
