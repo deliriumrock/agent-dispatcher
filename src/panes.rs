@@ -351,7 +351,8 @@ const SAY_TAKEN_STEP: Duration = Duration::from_millis(20);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// Nothing was typed, and nothing will be for this session as it is: it is closed,
-    /// its turn failed, it is not in zellij, its pane shows another program or session.
+    /// its conversation goes on in another session, its turn failed, it is not in zellij,
+    /// its pane shows another program or session.
     Cannot(String),
     /// Nothing was typed, not now: the agent works or waits for you, the session changed
     /// while it was looked at, another message is being typed into the pane, the list is
@@ -390,7 +391,8 @@ pub fn sayable(text: &str) -> bool {
 /// Types `text` into the zellij pane of the session in file `path`, then presses Enter:
 /// a message to an agent that has finished its turn.
 ///
-/// The text goes only to a session that is done and open, alone in front of its pane
+/// The text goes only to a session that is done and open, whose conversation has not moved
+/// to another one (`crate::handover`), alone in front of its pane
 /// (`crate::agents::in_front`), whose pane still runs the agent itself as its foreground
 /// program (`pane_command`, never a shell or an editor), whose agent does not report
 /// that it works or waits, and whose pane no zellij client has in focus. The text is
@@ -498,7 +500,7 @@ pub(crate) fn say_in(store: &Store, path: &Path, text: &str) -> Result<String, R
 /// typed into for the session in file `path`, which must still be as `seen`. Returns the
 /// lock to hold while typing, and the moment by which the typing must be over.
 ///
-/// The focus, which a person changes at any moment, is read last.
+/// The focus, which a person changes at any moment, is asked of zellij last.
 fn clear_to_type(
     store: &Store,
     path: &Path,
@@ -524,6 +526,9 @@ fn clear_to_type(
             "сесія змінилася, поки її перевіряли"
         )));
     }
+    // Not every change makes a new revision: a handover closes the session without one
+    // (`crate::handover`). So what the session is now decides, not what it was.
+    sayable_session(&now)?;
     if !crate::agents::in_front(&now, &store.all()) {
         return Err(Refusal::Cannot(tr!(
             "pane {place} does not show this session now",
@@ -550,6 +555,11 @@ fn clear_to_type(
             "панель {place} в фокусе: там могут печатать",
             "панель {place} у фокусі: там можуть друкувати"
         )));
+    }
+    // The lock holds the record, not the transcript: the conversation may have moved while
+    // zellij answered.
+    if crate::handover::moved(&now) {
+        return Err(goes_on_elsewhere());
     }
     if Instant::now() >= reads {
         return Err(unanswered());
@@ -608,8 +618,21 @@ fn not_listed() -> Refusal {
     ))
 }
 
-/// Whether [`say`] may type for `session` as its record stands: done and open.
+/// The refusal for a session whose conversation has moved to another one.
+fn goes_on_elsewhere() -> Refusal {
+    Refusal::Cannot(tr!(
+        "the conversation goes on in another session",
+        "разговор продолжается в другой сессии",
+        "розмова триває в іншій сесії"
+    ))
+}
+
+/// Whether [`say`] may type for `session` as its record stands, done and open, with its
+/// conversation still in it: after a handover the pane shows another session.
 fn sayable_session(session: &Session) -> Result<(), Refusal> {
+    if crate::handover::moved(session) {
+        return Err(goes_on_elsewhere());
+    }
     if session.ended || crate::agents::exited(session) {
         return Err(Refusal::Cannot(tr!(
             "the session is closed: its pane is gone",

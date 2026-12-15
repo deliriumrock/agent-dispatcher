@@ -30,22 +30,10 @@ install: build
 	@$(MAKE) --no-print-directory drain
 	@$(BIN) --version
 
-# Waits for the hooks that run now. One that was already running when the file was
-# replaced goes on with the old version and may write a session record in a way the new
-# one does not see coming, so `disp say` could type to an agent that has just begun a
-# turn. A hook lives for a few seconds at most.
+# Waits for the hooks that run now, which go on with the old version, and names the panels,
+# tray icons and windows that do the same until they are restarted (see drain.sh).
 drain:
-	@command -v pgrep >/dev/null || { sleep 5; exit 0; }; \
-	left=$$(pgrep -u "$$(id -u)" -f '^([^ ]*/)?disp hook ' | tr '\n' ' '); \
-	for _ in $$(seq 100); do \
-	  now=$$left; left=; \
-	  for pid in $$now; do kill -0 "$$pid" 2>/dev/null && left="$$left $$pid"; done; \
-	  [ -z "$$left" ] && exit 0; \
-	  sleep 0.1; \
-	done; \
-	echo "hooks of the previous version still run, processes:$$left" >&2; \
-	echo "do not use disp say until they are gone" >&2; \
-	exit 1
+	@sh drain.sh
 
 # The graphical shell is a separate package with heavy dependencies: it takes about two
 # minutes to build.
