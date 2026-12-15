@@ -19,9 +19,10 @@ pub fn on_session(action: &Action, path: &Path) -> Result<String, String> {
         return panes::approve(path, question);
     }
     let board = Board::load();
-    let Some((lock, mut row)) = board.fresh(path) else {
-        return Err(gone());
-    };
+    let (lock, mut row) = board
+        .fresh(path)
+        .map_err(|err| not_saved(&err))?
+        .ok_or_else(gone)?;
     match action {
         Action::Focus(_) => {
             drop(lock);
@@ -47,7 +48,7 @@ fn remove(board: &Board, row: &mut Row) -> Result<String, String> {
             "сесія знову працює — прибрати її можна в панелі (disp watch)"
         ))
         }
-        Err(err) => Err(tr!("not saved: {err}", "не записано: {err}", "не записано: {err}")),
+        Err(err) => Err(not_saved(&err)),
     }
 }
 
@@ -78,6 +79,11 @@ pub fn open_panel() -> Result<String, String> {
     // The icon lives long: a closed window has to be reaped, or a zombie process is left.
     std::thread::spawn(move || child.wait());
     Ok(tr!("panel opened", "открыта панель", "панель відкрито"))
+}
+
+/// "Not saved: …" in the interface language.
+fn not_saved(err: &dyn std::fmt::Display) -> String {
+    tr!("not saved: {err}", "не записано: {err}", "не записано: {err}")
 }
 
 /// "This session is no longer in the list" in the interface language.

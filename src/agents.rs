@@ -176,7 +176,10 @@ fn sweep_at(store: &Store, settings: &Settings, now: i64, codex_home: &Path) {
         if agents == session.agents {
             continue;
         }
-        let _lock = store.lock();
+        // No right to write: try again on the next sweep.
+        let Ok(_lock) = store.lock() else {
+            return;
+        };
         // Reread under the lock: a hook may have just updated the session.
         if let Some(mut fresh) = store::read_session(&file).filter(tracked) {
             fresh.agents = agents;

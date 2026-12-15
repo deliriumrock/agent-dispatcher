@@ -407,12 +407,16 @@ impl State {
     }
 
     /// The selected row, read again from disk under the store lock.
-    fn fresh(&mut self) -> Option<(Board, Option<std::fs::File>, Row)> {
+    fn fresh(&mut self) -> Option<(Board, store::Held, Row)> {
         let path = self.selected_row()?.path.clone();
         let board = Board::load();
         match board.fresh(&path) {
-            Some((lock, row)) => Some((board, lock, row)),
-            None => {
+            Ok(Some((lock, row))) => Some((board, lock, row)),
+            Err(err) => {
+                self.notify(tr!("not saved: {err}", "не записано: {err}", "не записано: {err}"), true);
+                None
+            }
+            Ok(None) => {
                 self.notify(
                     t!(
                         "this session is no longer in the list",

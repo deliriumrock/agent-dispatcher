@@ -214,6 +214,7 @@ disp ok <id>         remove from the list: result seen; works by task name too: 
 disp ok --ended      remove all closed sessions at once
 disp ok -f <id>      remove an active session if it is actually dead
 disp yes <id>        answer a waiting agent "yes": Enter in its zellij pane (same as `a` in the panel)
+disp say <id> <text> type a message to an agent that has finished its turn, into its zellij pane, and press Enter (exit code 3: the pane is in focus, 4: not now, 5: typed, not sent)
 disp name <id> ...   give the row a clear title
 disp log [N]         log: what changed status while you were away
 disp ls -a           show removed ones too; disp ls --json — data for your own tools
@@ -400,6 +401,28 @@ The re-review found one more fault, fixed: a child agent that asked for permissi
 The next re-review found that this held for one order of events only. The end of a turn read from a report went through the same step as Codex's interrupt, and that step closes every open request. When the child asked before the sweep first read the report, or when a late hook of the stopped tool cleared `turn_over` after the child asked, the sweep still ended the turn and removed the child's request. Escape stops only the turn of Claude Code itself, and its background agents go on. Now the requests of child agents stay open whatever the order (`keep_child_asks` in `src/agents.rs`), and only the session's own request is declined. The session then waits with its own turn over, as after a `Stop` with a request open, and is done once the child goes on. agy is unchanged: Escape stops its subagents with the turn.
 
 The review after that found that the same step also set the count of running child agents (`Session::subagents`) to zero. The background agents that go on vanished from the SUB column, and the check of a later request by the commands of the session (`answerable_by_command`), which holds off while an agent of the session may run the same command, took a command of such an agent for the answer and closed the request. For Claude Code the count now stays as it was when Escape stopped the turn.
+
+**`disp say`: a message to an agent that has finished its turn, build 0.8.042.** The first part of the postman, which carries the letters of the agent protocol between the agents so that the owner no longer has to: it wakes the author of a pull request when a review comes, by typing a fixed sentence that names the letter into the author's pane. `disp say <id> <text>` does it for exactly one session (`panes::say`). The text goes only to a session that is done, open, and alone in front of its pane (`agents::in_front`, so not after its recorded process has gone). The pane must still run the agent itself: by `pane_command` in `zellij action list-panes -j`, the foreground program, without its directory, is the agent's name, or node runs the agent as its script. Before the script only `--no-warnings` and `--max-old-space-size=…` may stand: after any other option (`--require <module>`, `--eval=<code>`) it is not certain which word is the script, and the pane is refused. So neither a shell the agent left behind, which would run the text as a command, nor an editor with a file named after the agent gets it. A pane whose command has exited and that zellij holds is refused too: Enter there would start the command anew, and `terminal_command`, what the pane was started with, says nothing of what runs there now. The agent must not report by OSC 7501 that it works or is blocked, and no zellij client may have the pane in focus (`zellij action list-clients`): a person may be typing there. The text is one line without control characters, at most 1000 characters, and is pasted with `zellij action paste -p <pane> -- <text>` (bracketed paste, and `--` so that a text that begins with a hyphen is not taken for an option of zellij, which would print its help and type nothing); Enter follows 300 ms later, as `write 13`.
+
+All of this is checked twice, right before the paste and right before the Enter (`panes::clear_to_type`): the record, which must still be the one read at the start (`Session::rev`) and still that of a session done and open, the end of the transcript, the other sessions of the pane, then `list-panes`, and last `list-clients`, since a person changes the focus at any moment. Each time it happens under the lock of the state, and the lock is held until the key is typed. A hook waits three seconds for that lock and then writes without it, and it may have spent most of them behind another holder. So a writer that has to wait holds a shared lock on the directory `sessions/` for as long as it waits or writes without the lock of the state (`Store::announce`), and `disp say` types only under a lock of the state taken when nobody held that one (`Store::quiet_lock`). Nothing is created for it and nothing has to be cleaned up. The three seconds of a writer count from the moment it can be seen, and one that has neither the lock nor the sign must not write: `Store::lock` gives it an error, the hook puts that into `hook.log`, and a command says that nothing was saved. Those that wait go first, and one that comes later has its three seconds before it, while the check must be over in one second and the typing in two. The slow look-up of the zellij session (`list-sessions`) comes before the lock, and the lock is free for the 300 ms between the paste and the Enter, so a hook of another session is not held up and does not stop the Enter.
+
+Not every change of a record makes a new revision: when Claude Code sends a conversation to the background, the sweep closes the old session (`src/handover.rs`) and leaves `rev` as it was, while the pane, with the same program in front, now shows the new one. So both checks ask anew whether the session, as its record is now, may be typed into (`sayable_session`). The record can also be behind: the sweep runs only while something shows the list, and it leaves an accepted session alone. So both checks read the end of the transcript as well (`handover::moved`), first and once more after zellij has answered, as the lock does not hold it, and a conversation that has moved gets nothing: code 1 before the paste, 5 after it.
+
+A hook of 0.8.041 or earlier does not show that it waits, and one that runs while the file is replaced goes on with the old version. So `make install` ends only when the hooks that were running are gone (`drain.sh`, ten seconds at most, then an error). It finds them by their command line, `<program> hook <agent>`, whatever the name and the directory of the program, since a hook may call disp by a link. When `ps` does not list the processes, it ends with an error too: no list is not "no hooks". The panel, the tray icon and the window of the old version go on until they are restarted, and their sweep can close a session without the lock of the state, after waiting three seconds for it. The installation does not wait for them but names them, by their executable in `/proc`, since a link may have any name. Where there is no `/proc`, on macOS, it goes by the name `ps` gives and says that one started by a link with another name is not among them. The order of an upgrade is: install, restart the panel, the tray icon and the window, and only then send messages. The postman must check by itself that no process of 0.8.041 or earlier is left before it sends anything.
+
+One message at a time goes into a pane: `disp say` holds `typing.<place>.lock` in the state directory from the first check to the end (`Store::typing_lock`; the place is written as it is, only `/` and `%` by their codes, so two places never share a lock), and a second call for the same pane ends with code 4 and types nothing. Without this, two calls could both paste in the 300 ms when the lock of the state is free, and the agent got one prompt of two messages and an empty Enter. After the Enter the pane is kept until the agent's hook changes the record, for two seconds at most: until then the session still looks done, and the next message would go to an agent already at work.
+
+What zellij shows cannot be held. A client that focuses the pane, or a program that changes in it, after zellij answered and before it takes the input is not seen. This holds for the paste and for the Enter alike, and lasts as long as the two calls of `zellij` around it, 20 to 40 ms each on the owner's machine, longer under load.
+
+The exit code tells the caller what to do:
+- 0 sent;
+- 1 impossible: the session is closed, its turn failed, it is not in zellij, zellij lists its sessions without this one, or the pane shows another program or another session;
+- 2 a wrong call or text;
+- 3 the pane is in focus; nothing was typed, so try again once the focus has left;
+- 4 not now: the agent is not done or reports that it works, the session changed while it was looked at, another message is being typed into the pane, the list is busy, or zellij did not answer; nothing was typed;
+- 5 typed or maybe typed, not known to be sent: zellij did not confirm the paste or the Enter, or the check before the Enter failed (the focus, the session, the program in the pane, the agent's report); the text may wait in the prompt, and calling again could add it twice.
+
+Section 19 of the acceptance suite checks each case with a stand-in zellij that runs a step of the test at a chosen moment: a prompt submitted while the zellij session is looked up, a hook waiting for the lock while the panes are read, a hook that had waited behind another holder, a zellij slow under the lock; with the paste, a prompt, a focus, another program, a held pane, a request of the agent, a hook of another session; a paste and an Enter that fail; two messages at once for one pane, for two, and for panes of two zellij sessions with names alike, and one right after another. A live check typed through `disp say` into Claude Code 2.1.346, Codex 0.177.4 and agy 1.5.30, each done and out of focus, and each took the line as one prompt; while Claude Code ran a command, `disp say` refused with code 4. A draft left in the agent's prompt is not looked at: the text is added to it and goes out with it, as the owner accepted.
 
 **Hooks after an update: `disp install` repairs instead of adding, builds 0.8.028, 0.8.029 and 0.8.030.** A hook holds the canonical path of the program, and `disp install` used to recognise its own hook only by that exact command. Under Nix and Homebrew the path changes with every update, so a second `disp install` added a second set of hooks: while the old program was still there every event was handled twice, Telegram notifications included, and once it was collected every event ran a hook that failed with 127 (PR #24). Now `disp install` reads the command the way a shell would and takes it for its own when it is a plain call `[NAME=value …] <program> hook <agent>`, redirections allowed, whose program is disp. Such a hook gets the current path in place: only the program word changes, so the matcher, the timeout, other keys and the position stay. Disp hooks that repeat one another — the same matcher and the same command apart from the program path, as a run of earlier installs leaves them — are reduced to one. Hooks under different matchers, or with a different `NAME=value` prefix or redirection, are separate on purpose and all stay (in 0.8.028 any second disp hook under a matcher went, so of two hooks writing to different `DISP_STATE_DIR` one was lost). Of the repeats, the most durable one stays: a stable name of this program, then its versioned path, then an earlier install. In 0.8.028 the first one stayed, so a path of an earlier install standing before a stable link was repaired and the link removed; in 0.8.029 the versioned path of the current version standing before the link still won. In both cases the next update left a hook that failed with 127. This is done for every event in the file, not only the ones this version subscribes to. A hook that already reaches this program by a stable name — a link kept by the package manager, the bare name in `PATH`, a path with `~` or `$HOME` — is current and is not touched. A command that only has a disp path among its arguments, several commands in one line, wrappers and commands with substitutions are foreign: they are never changed, and the disp hook is added next to them. The path is quoted when the shell needs it. Two more things in the same place. A settings file that is a symbolic link (stow, a dotfiles repository) stays a link and the text goes to the file behind it; before, the link became a regular file with the mode of its target. When the target cannot be written, as in home-manager's read-only store, nothing changes and the message says where the link leads. And the copy made before a change no longer overwrites the only earlier one: the five most recent copies are kept, `<file>.bak-disp` being the newest and `<file>.1.bak-disp` … `<file>.4.bak-disp` the older ones.
 
@@ -1363,6 +1386,7 @@ set -u
 DISP="${1:-$(dirname "$(readlink -f "$0")")/disp}"
 T="$(mktemp -d)"
 export DISP_STATE_DIR="$T/state" DISP_CONFIG="$T/env" DISP_DESKTOP=0 DISP_COLOR=0 COLUMNS=140
+export DISP_TRAY=0   # a panel opens the tray icon on the real desktop, and it outlives the panel
 export DISP_PANE_TITLE=0   # the tests do not query the real zellij; section 12 puts in its own
 export DISP_CONTAINERS=0   # agents in containers on this machine do not get into the test list
 export DISP_LANG=ru   # the expectations are written in Russian; section 5 checks other languages
@@ -2698,6 +2722,531 @@ out="$(DISP_AGY_HOOKS="$AF" "$DISP" install agy 2>&1)"
 check "install agy: чужой хук с именем disp не тронут, код 1" "1/./check.sh" \
   "$(DISP_AGY_HOOKS="$AF" "$DISP" install agy >/dev/null 2>&1; echo $?)/$(jq -r '.disp.PreToolUse[0].hooks[0].command' "$AF")"
 has "install agy: объясняет, что делать" "уже есть хук с именем «disp»" "$out"
+
+echo "== 19. disp say: сообщение агенту, закончившему ход"
+# The postman wakes an agent by typing a fixed sentence into its pane. The stand-in
+# zellij lists the sessions, the panes and the clients from files, records what it is
+# asked, and runs a one-shot script of the test at a chosen step (on-sessions,
+# on-panes, on-paste, on-write) to play what happens meanwhile. What a pane takes in
+# goes to its file input-<pane>: an Enter ends the line.
+SZ="$T/sayzj"
+mkdir -p "$SZ"
+cat >"$SZ/zellij" <<EOF
+#!/bin/sh
+echo "\$*" >>"$SZ/calls"
+once() { [ -x "$SZ/\$1" ] && { mv "$SZ/\$1" "$SZ/\$1.ran"; "$SZ/\$1.ran"; }; }
+if [ "\$1" = list-sessions ]; then
+  once on-sessions
+  [ -f "$SZ/sessions" ] && exec cat "$SZ/sessions"
+  exit 1
+fi
+case "\$4" in
+  list-panes) once on-panes; cat "$SZ/panes.json" ;;
+  list-clients) [ -f "$SZ/clients" ] && cat "$SZ/clients" || exit 1 ;;
+  paste)
+    printf '%s' "\$8" >>"$SZ/input-\${6#terminal_}"
+    once on-paste
+    [ -f "$SZ/paste-fails" ] && exit 1 ;;
+  write)
+    [ -f "$SZ/write-fails" ] && exit 1
+    echo >>"$SZ/input-\${6#terminal_}"
+    once on-write ;;
+esac
+exit 0
+EOF
+chmod +x "$SZ/zellij"
+echo main >"$SZ/sessions"
+panes_run() { # panes_run <command in pane 31> [<state the program reports>]
+  local status='[]'
+  [ -n "${2:-}" ] && status="[{\"id\":null,\"state\":\"$2\",\"app\":\"claude-code\",\"updated_ms\":33000000}]"
+  printf '[{"id":31,"is_plugin":false,"exited":false,"pane_command":"%s","program_status":%s},{"id":7,"is_plugin":false,"pane_command":"zsh"}]' \
+    "$1" "$status" >"$SZ/panes.json"
+}
+focus_on() { printf 'CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n1          terminal_%s     x\n' "$1" >"$SZ/clients"; }
+said() { said_out="$(env PATH="$SZ:$PATH" "$DISP" say "$@" 2>&1)"; said_rc=$?; }
+typed() { cat "$SZ/calls" 2>/dev/null | grep -c "paste -p terminal_$1"; }
+entered() { cat "$SZ/calls" 2>/dev/null | grep -c "write -p terminal_$1 13"; }
+on() { # on <step> <shell command>: run the command once, when zellij is asked for <step>
+  printf '#!/bin/sh\n%s\n' "$2" >"$SZ/on-$1"
+  chmod +x "$SZ/on-$1"
+}
+SY="0c1d2e3f-0000-4000-8000-00000000d501"
+SYZ=(ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=31)
+sy() { DISP_NOW="$1" ev claude "{\"session_id\":\"$SY\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"$2\"${3:+,$3}}" "${SYZ[@]}"; }
+# The hook as a script for the stand-in zellij, with the environment of the test.
+sy_hook() { # sy_hook <DISP_NOW> <event> [<session>]: the line that runs that hook, of session SY unless told otherwise
+  printf "printf '%%s' '{\"session_id\":\"%s\",\"cwd\":\"%s\",\"hook_event_name\":\"%s\"}' | env DISP_STATE_DIR='%s' DISP_CONFIG='%s' DISP_DESKTOP=0 DISP_NOTIFY_CMD='%s' DISP_NOW=%s %s '%s' hook claude" \
+    "${3:-$SY}" "$T/nbx-142" "$2" "$DISP_STATE_DIR" "$DISP_CONFIG" "$DISP_NOTIFY_CMD" "$1" "${SYZ[*]}" "$DISP"
+}
+MSG="Review r2 of PR #46 is in /w/_docs/tasks/x/pr-46-r2-review.md. Answer it."
+panes_run "claude --resume"
+focus_on 7
+sy 33000 UserPromptSubmit '"prompt":"Сделай ревью"'
+said "$SY" "$MSG"
+check "say: агент работает — не печатает, код 4" "4/0" "$said_rc/$(typed 31)"
+has "say: говорит, что агент не закончил ход" "не закончил ход" "$said_out"
+sy 33010 Stop
+said "$SY" "$MSG"
+check "say: ход окончен, панель не в фокусе — текст и Enter, код 0" "0/1/1" \
+  "$said_rc/$(typed 31)/$(entered 31)"
+check "say: сначала текст, потом Enter" "paste/write" \
+  "$(grep -o -E '(paste|write) -p terminal_31' "$SZ/calls" | cut -d' ' -f1 | paste -sd/)"
+has "say: текст вставлен целиком одним аргументом после --" "paste -p terminal_31 -- $MSG" "$(cat "$SZ/calls")"
+check "say: статус сессии не меняется" "done" "$(field "claude-$SY" .status)"
+# A text that begins with a hyphen is the text, not an option of zellij.
+said "$SY" "--help"
+check "say: текст с дефиса — текст, а не ключ zellij" "0/1" \
+  "$said_rc/$(grep -c -- 'paste -p terminal_31 -- --help' "$SZ/calls")"
+focus_on 31
+said "$SY" "$MSG"
+check "say: панель в фокусе клиента — не печатает, код 3" "3/2" "$said_rc/$(typed 31)"
+has "say: говорит про фокус" "в фокусе" "$said_out"
+rm -f "$SZ/clients"
+said "$SY" "$MSG"
+check "say: zellij не перечислил клиентов — не печатает, код 4" "4/2" "$said_rc/$(typed 31)"
+focus_on 7
+panes_run "claude --resume" working
+said "$SY" "$MSG"
+check "say: агент сам сообщает, что работает, — код 4" "4/2" "$said_rc/$(typed 31)"
+panes_run "/usr/bin/zsh"
+said "$SY" "$MSG"
+check "say: в панели уже шелл, а не агент, — код 1" "1/2" "$said_rc/$(typed 31)"
+has "say: называет, что в панели" "«/usr/bin/zsh»" "$said_out"
+# An editor with a file named after the agent is not the agent.
+panes_run "vim /work/claude"
+said "$SY" "$MSG"
+check "say: редактор с файлом по имени агента — код 1" "1/2" "$said_rc/$(typed 31)"
+# The command of the pane has exited, and zellij holds the pane: Enter would start the
+# command anew. What the pane was started with tells nothing of what runs there now.
+printf '[{"id":31,"is_plugin":false,"exited":true,"pane_command":null,"terminal_command":"claude"}]' >"$SZ/panes.json"
+said "$SY" "$MSG"
+check "say: команда панели завершилась, панель удержана — код 1" "1/2" "$said_rc/$(typed 31)"
+has "say: говорит, что программа завершилась" "завершилась" "$said_out"
+# A zellij that does not tell what runs in front of the pane: its launch command is no
+# sign either.
+printf '[{"id":31,"is_plugin":false,"exited":false,"pane_command":null,"terminal_command":"claude"}]' >"$SZ/panes.json"
+said "$SY" "$MSG"
+check "say: zellij не говорит, что в панели, — код 1" "1/2" "$said_rc/$(typed 31)"
+# A module that node loads first is not the program node runs.
+panes_run "node --require /work/claude /work/viewer.js"
+said "$SY" "$MSG"
+check "say: node с модулем по имени агента — код 1" "1/2" "$said_rc/$(typed 31)"
+# An agent started through node is its script.
+panes_run "node /home/u/.npm-global/bin/claude" done
+said "$SY" "$MSG"
+check "say: агент через node — текст ушёл" "0/3/3" "$said_rc/$(typed 31)/$(entered 31)"
+said "$SY" "$(printf 'one\ntwo')"
+check "say: перевод строки в тексте — код 2" "2/3" "$said_rc/$(typed 31)"
+said "$SY" "$(printf 'up \033[A')"
+check "say: управляющий символ в тексте — код 2" "2/3" "$said_rc/$(typed 31)"
+said "$SY"
+check "say: без текста — код 2" "2" "$said_rc"
+# zellij that does not answer is "not now"; a list of its sessions without this one is
+# "impossible".
+rm -f "$SZ/sessions"
+said "$SY" "$MSG"
+check "say: zellij не перечислил сессии — код 4" "4/3" "$said_rc/$(typed 31)"
+echo other >"$SZ/sessions"
+said "$SY" "$MSG"
+check "say: сессии zellij нет в списке — код 1" "1/3" "$said_rc/$(typed 31)"
+echo main >"$SZ/sessions"
+if command -v flock >/dev/null; then
+  # disp say waits three seconds for the lock.
+  flock "$DISP_STATE_DIR/lock" sleep 4 &
+  locker=$!
+  sleep 0.2
+  said "$SY" "$MSG"
+  check "say: список занят — не печатает, код 4" "4/3" "$said_rc/$(typed 31)"
+  has "say: говорит, что список занят" "список занят" "$said_out"
+  wait "$locker"
+fi
+# A prompt submitted while zellij is looked up, before the lock: the record changed,
+# and nothing is typed.
+on sessions "$(sy_hook 33020 UserPromptSubmit)"
+said "$SY" "$MSG"
+check "say: новый ход начался, пока искалась сессия zellij, — код 4" "4/3/working" \
+  "$said_rc/$(typed 31)/$(field "claude-$SY" .status)"
+has "say: говорит, что сессия изменилась" "сессия изменилась" "$said_out"
+sy 33030 Stop
+# A prompt submitted while the panes are read under the lock: its hook waits for the
+# lock, the reading runs out of its second, and nothing is typed. The hook writes once
+# it stops waiting.
+on panes "$(sy_hook 33040 UserPromptSubmit)"
+said "$SY" "$MSG"
+check "say: хук ждёт блокировку, пока читаются панели, — код 4" "4/3" "$said_rc/$(typed 31)"
+for _ in $(seq 50); do [ "$(field "claude-$SY" .status)" = working ] && break; sleep 0.1; done
+check "say: и ход после этого начат" "working" "$(field "claude-$SY" .status)"
+sy 33050 Stop
+# A zellij that is slow under the lock is not waited for: a hook would stop waiting
+# for the lock and write without it.
+on panes "sleep 1.5"
+said "$SY" "$MSG"
+check "say: zellij медлит под блокировкой — код 4" "4/3" "$said_rc/$(typed 31)"
+# A prompt submitted while the text is pasted: its hook gets the lock before the Enter,
+# and there is no Enter.
+on paste "( $(sy_hook 33052 UserPromptSubmit) ) >/dev/null 2>&1 &"
+said "$SY" "$MSG"
+check "say: новый ход начался во время вставки — Enter не нажат, код 5" "5/4/3/working" \
+  "$said_rc/$(typed 31)/$(entered 31)/$(field "claude-$SY" .status)"
+has "say: говорит, что сессия изменилась и текст ждёт" "сессия изменилась, пока её проверяли; текст ждёт" "$said_out"
+sy 33054 Stop
+# The pane comes into focus while the text is pasted: no Enter. The text waits in the
+# prompt, and the exit code says so.
+on paste "printf 'CLIENT_ID  ZELLIJ_PANE_ID RUNNING_COMMAND\n1          terminal_31     x\n' >'$SZ/clients'"
+said "$SY" "$MSG"
+check "say: панель в фокусе после вставки — Enter не нажат, код 5" "5/5/3" \
+  "$said_rc/$(typed 31)/$(entered 31)"
+has "say: говорит, что текст ждёт в строке ввода" "текст ждёт в строке ввода" "$said_out"
+focus_on 7
+# zellij fails the Enter after the text: not "impossible", but "typed, not sent".
+touch "$SZ/write-fails"
+said "$SY" "$MSG"
+check "say: Enter не подтверждён — код 5" "5/6" "$said_rc/$(typed 31)"
+has "say: говорит, что Enter не подтверждён" "не подтвердил Enter" "$said_out"
+rm -f "$SZ/write-fails"
+said "$SY" "$MSG"
+check "say: снова можно — текст ушёл" "0/7/5" "$said_rc/$(typed 31)/$(entered 31)"
+# From here on each case counts its own calls.
+again() { : >"$SZ/calls"; said "$SY" "$MSG"; }
+again
+check "say: перед вставкой и перед Enter всё проверено заново, фокус — последним" \
+  "list-panes list-clients paste list-panes list-clients write" \
+  "$(grep -v list-sessions "$SZ/calls" | cut -d' ' -f4 | paste -sd' ')"
+# zellij fails the paste, perhaps after the text has reached the pane: not "impossible",
+# and no Enter.
+touch "$SZ/paste-fails"
+again
+check "say: вставка не подтверждена — код 5, Enter не нажат" "5/1/0" "$said_rc/$(typed 31)/$(entered 31)"
+has "say: говорит, что текст мог остаться в строке ввода" "может ждать в строке ввода" "$said_out"
+rm -f "$SZ/paste-fails"
+# The pane changes while the text is pasted, with the focus and the record as they were:
+# another program in front, its command exited, the agent asks something.
+panes_run "vim /work/claude"; mv "$SZ/panes.json" "$SZ/panes.vim"
+printf '[{"id":31,"is_plugin":false,"exited":false,"is_held":true,"pane_command":"claude"}]' >"$SZ/panes.held"
+panes_run "claude --resume" Blocked; mv "$SZ/panes.json" "$SZ/panes.blocked"
+for change in vim held blocked; do
+  panes_run "claude --resume" Done
+  on paste "cp '$SZ/panes.$change' '$SZ/panes.json'"
+  again
+  check "say: панель сменилась во время вставки ($change) — Enter не нажат, код 5" "5/1/0" \
+    "$said_rc/$(typed 31)/$(entered 31)"
+done
+has "say: говорит, что агент ждёт ответа" "агент сообщает, что он blocked; текст ждёт" "$said_out"
+panes_run "claude --resume" Done
+# A hook of another session that comes meanwhile is let through, and does not stop the
+# Enter.
+SO="0c1d2e3f-0000-4000-8000-00000000d504"
+on paste "( $(sy_hook 33055 UserPromptSubmit "$SO" | sed 's/ZELLIJ_PANE_ID=31/ZELLIJ_PANE_ID=7/') ) >/dev/null 2>&1 &"
+again
+check "say: хук другой сессии во время вставки не мешает" "0/1/1/working" \
+  "$said_rc/$(typed 31)/$(entered 31)/$(field "claude-$SO" .status)"
+# Before any hook there is no state directory: a command says what it did not find, at
+# once, and does not take that for a lock.
+first_out="$(DISP_STATE_DIR="$T/no-state-yet" "$DISP" ok nothing 2>&1)"
+check "первая команда до всех хуков: такой сессии нет" "1/Ничего не найдено под: nothing" "$?/$first_out"
+# Two messages at once for one pane: the second is refused while the first is typed, so
+# that they do not become one prompt, and goes through later. A message for another pane
+# is not held up.
+SP="0c1d2e3f-0000-4000-8000-00000000d505"
+DISP_NOW=33055 ev claude "{\"session_id\":\"$SP\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
+  ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=32
+printf '[{"id":31,"is_plugin":false,"pane_command":"claude"},{"id":32,"is_plugin":false,"pane_command":"claude"}]' \
+  >"$SZ/panes.json"
+say_aside() { # say_aside <session> <text> <name>: the line that says it at the same time, its exit code in rc-<name>
+  printf "( '%s' say %s '%s' >/dev/null 2>&1; echo \$? >'%s/rc-%s.new'; mv '%s/rc-%s.new' '%s/rc-%s' ) >/dev/null 2>&1 &" \
+    "$DISP" "$1" "$2" "$SZ" "$3" "$SZ" "$3" "$SZ" "$3"
+}
+rc_of() { # rc_of <name>: the exit code of that call once it is over
+  for _ in $(seq 100); do [ -f "$SZ/rc-$1" ] && break; sleep 0.1; done
+  cat "$SZ/rc-$1"
+}
+rm -f "$SZ"/input-*
+on paste "$(say_aside "$SY" "Review B." same)
+$(say_aside "$SP" "Review C." other)"
+said "$SY" "Review A."
+check "say: два сообщения в одну панель сразу — второму код 4, в другую панель — 0" "0/4/0" \
+  "$said_rc/$(rc_of same)/$(rc_of other)"
+check "say: в панель ушло только первое, отдельной строкой" "Review A." "$(cat "$SZ/input-31")"
+check "say: и в другую панель — своё" "Review C." "$(cat "$SZ/input-32")"
+said "$SY" "Review B."
+check "say: второе ушло следом своей строкой" "0/Review A.|Review B." "$said_rc/$(paste -sd'|' "$SZ/input-31")"
+# Panes with the same number in two zellij sessions whose names are alike are different
+# panes: neither is held up by the other.
+SA="0c1d2e3f-0000-4000-8000-00000000d506"
+SB="0c1d2e3f-0000-4000-8000-00000000d507"
+for alike in "$SA r4+build" "$SB r4_build"; do
+  DISP_NOW=33055 ev claude "{\"session_id\":\"${alike% *}\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
+    ZELLIJ=0 ZELLIJ_SESSION_NAME="${alike#* }" ZELLIJ_PANE_ID=31
+done
+printf 'main\nr4+build\nr4_build\n' >"$SZ/sessions"
+on paste "$(say_aside "$SB" "Review B." alike)"
+: >"$SZ/calls"
+said "$SA" "Review A."
+check "say: панели с одним номером в сессиях r4+build и r4_build друг другу не мешают" "0/0/1/1" \
+  "$said_rc/$(rc_of alike)/$(grep -cF -- "r4+build action paste" "$SZ/calls")/$(grep -cF -- "r4_build action paste" "$SZ/calls")"
+echo main >"$SZ/sessions"
+rm -f "$SZ"/input-*
+# The agent takes a moment to tell that its turn began. A message right after the first
+# must not find the session still done.
+on write "( sleep 0.5; $(sy_hook 33055 UserPromptSubmit) ) >/dev/null 2>&1 &"
+said "$SY" "Review D."
+check "say: вернулся, когда агент начал ход" "0/working" "$said_rc/$(field "claude-$SY" .status)"
+said "$SY" "Review E."
+check "say: сообщение сразу следом — код 4" "4/Review D." "$said_rc/$(tail -n 1 "$SZ/input-31")"
+sy 33055 Stop
+panes_run "claude --resume" Done
+if command -v flock >/dev/null; then
+  # A writer that waits for the lock may be about to write without it: nothing is typed
+  # while one waits, though the lock itself is free.
+  # It shows that by a shared lock on the directory of the records. Files of other
+  # people in the state directory are none of disp's business, whatever their names.
+  echo "mine" >"$DISP_STATE_DIR/waiting.notes"
+  echo "mine" >"$DISP_STATE_DIR/waiting.1.2.3"
+  flock -s "$DISP_STATE_DIR/sessions" sleep 4 &
+  writer=$!
+  sleep 0.2
+  again
+  check "say: кто-то ждёт блокировку — не печатает, код 4" "4/0/0" "$said_rc/$(typed 31)/$(entered 31)"
+  wait "$writer"
+  again
+  check "say: ждавшего больше нет — текст ушёл" "0/1/1" "$said_rc/$(typed 31)/$(entered 31)"
+  check "say: посторонние файлы в каталоге состояния целы" "mine/mine" \
+    "$(cat "$DISP_STATE_DIR/waiting.notes")/$(cat "$DISP_STATE_DIR/waiting.1.2.3")"
+  rm -f "$DISP_STATE_DIR"/waiting.*
+  on paste "flock -s '$DISP_STATE_DIR/sessions' sleep 4 >/dev/null 2>&1 &"
+  again
+  check "say: кто-то стал ждать блокировку после вставки — Enter не нажат, код 5" "5/1/0" \
+    "$said_rc/$(typed 31)/$(entered 31)"
+  # A prompt whose hook has spent most of its wait behind another holder when disp say
+  # comes, with a zellij slow enough for the rest of that wait to run out.
+  flock "$DISP_STATE_DIR/lock" sleep 2.5 &
+  locker=$!
+  sleep 0.1
+  sh -c "$(sy_hook 33056 UserPromptSubmit)" >/dev/null 2>&1 &
+  hook=$!
+  sleep 0.2
+  on panes "sleep 0.8"
+  again
+  check "say: хук ждал за чужой блокировкой — сначала он, код 4" "4/0/working" \
+    "$said_rc/$(typed 31)/$(field "claude-$SY" .status)"
+  wait "$locker" "$hook"
+  rm -f "$SZ/on-panes"
+  sy 33058 Stop
+  # A hook that runs while disp is being replaced goes on with the old version, which the
+  # new one may not see: the installation is over only when that hook is gone. A hook may
+  # call disp by a link with any name, in a directory with a blank in its name.
+  ROOT="$(dirname "$(readlink -f "$0")")"
+  if command -v make >/dev/null && [ -f "$ROOT/drain.sh" ]; then
+    mkdir -p "$T/Application Support"
+    ln -s "$(readlink -f "$DISP")" "$T/Application Support/disp"
+    ln -s "$(readlink -f "$DISP")" "$T/Application Support/dispatch hooks"
+    flock "$DISP_STATE_DIR/lock" sleep 2 &
+    locker=$!
+    sleep 0.1
+    sh -c "$(sy_hook 33058 UserPromptSubmit)" >/dev/null 2>&1 &
+    hook=$!
+    sleep 0.2
+    before="$(field "claude-$SY" .status)"
+    make -s -C "$ROOT" drain >/dev/null 2>&1
+    drained=$?
+    check "установка ждёт хук, который уже работал" "done/0/working" \
+      "$before/$drained/$(field "claude-$SY" .status)"
+    wait "$locker" "$hook"
+    sy 33058 Stop
+    # A hook whose agent has not written the event yet does not end by itself. One that came
+    # after the program was replaced runs the new version and is not waited for.
+    mkfifo "$T/event"
+    flock "$DISP_STATE_DIR/lock" sleep 2 &
+    locker=$!
+    sleep 0.1
+    sy 33058 UserPromptSubmit &
+    hook=$!
+    sleep 0.2
+    (sh "$ROOT/drain.sh" 5 >/dev/null 2>&1; echo $? >"$T/drained") &
+    drain=$!
+    sleep 0.5
+    "$DISP" hook somebody Stop <"$T/event" &
+    late=$!
+    exec 8>"$T/event"
+    wait "$locker" "$hook" "$drain"
+    check "установка не ждёт хук, пришедший после замены" "0/working" \
+      "$(cat "$T/drained")/$(field "claude-$SY" .status)"
+    sy 33058 Stop
+    stays() { # stays <description> <pid of a hook that waits for its event>
+      drain_out="$(sh "$ROOT/drain.sh" 1 2>&1)"
+      check "установка не дождалась хука ($1) — ошибка" "1" "$?"
+      # Hooks of other agents on this machine may be in the list too.
+      has "и называет его процесс ($1)" " $2 " "$(printf '%s\n' "$drain_out" | grep 'processes:') "
+    }
+    stays "неизвестный агент, событие в аргументе" "$late"
+    exec 8>&-
+    wait "$late"
+    for link in disp "dispatch hooks"; do
+      "$T/Application Support/$link" hook claude <"$T/event" &
+      hook=$!
+      exec 8>"$T/event"
+      stays "$link" "$hook"
+      exec 8>&-
+      wait "$hook"
+    done
+    "$DISP" hook claude <"$T/event" &
+    hook=$!
+    exec 8>"$T/event"
+    # ps that is missing or does not list the processes is not "no hooks".
+    PS="$T/ps"
+    mkdir -p "$PS"
+    for broken in "exit 1" "exit 0" "echo '1 0 init'"; do
+      printf '#!/bin/sh\n%s\n' "$broken" >"$PS/ps"
+      chmod +x "$PS/ps"
+      drain_out="$(PATH="$PS:$PATH" sh "$ROOT/drain.sh" 1 2>&1)"
+      check "установка не может узнать о хуках (ps: $broken) — ошибка" "1" "$?"
+      has "и говорит об этом (ps: $broken)" "cannot tell" "$drain_out"
+    done
+    exec 8>&-
+    wait "$hook"
+    # A panel, a tray icon or a window is not waited for, but named: by its executable,
+    # since a link it was started by may have any name, also once that is replaced.
+    if [ -L /proc/self/exe ] && script --version 2>/dev/null | grep -q util-linux; then
+      mkdir -p "$T/old"
+      cp "$DISP" "$T/old/disp"
+      ln -s "$T/old/disp" "$T/Application Support/dispatch panel"
+      DISP_STATE_DIR="$T/old/state" script -qfc \
+        "echo \$\$ >'$T/old/pid'; exec '$T/Application Support/dispatch panel' watch" /dev/null \
+        >/dev/null 2>&1 </dev/null &
+      terminal=$!
+      for _ in $(seq 50); do
+        panel="$(cat "$T/old/pid" 2>/dev/null)"
+        [ "$(readlink "/proc/${panel:-none}/exe")" = "$T/old/disp" ] && break
+        sleep 0.1
+      done
+      cp "$DISP" "$T/old/disp.new"
+      mv -f "$T/old/disp.new" "$T/old/disp"
+      drain_out="$(sh "$ROOT/drain.sh" 5 2>&1)"
+      check "панель старой версии, запущенная по ссылке с другим именем, установку не держит" "0" "$?"
+      has "но названа, чтобы её перезапустили" "disp ($panel)" "$drain_out"
+      hasnt "и оговорки про другие имена нет" "another name" "$drain_out"
+      kill "$panel"
+      wait "$terminal" 2>/dev/null
+    fi
+    # Where the system does not tell the executable, the name from ps has to do, with its
+    # path on macOS, and the rest is left to the user. The stand-in gives such a name to
+    # one of two processes here.
+    sleep 30 &
+    window=$!
+    sleep 30 &
+    other=$!
+    cat >"$PS/ps" <<EOF
+#!/bin/sh
+case "\$*" in
+  *comm=*) "$(command -v ps)" "\$@" | sed -e "s|^\( *$window  *[0-9][0-9]* \).*|\1/Users/u/My Apps/disp-gui|" -e "s|^\( *$other  *[0-9][0-9]* \).*|\1display|" ;;
+  *) exec "$(command -v ps)" "\$@" ;;
+esac
+EOF
+    drain_out="$(PATH="$PS:$PATH" sh "$ROOT/drain.sh" 5 "$T/no-proc" 2>&1)"
+    check "окно старой версии установку не держит" "0" "$?"
+    has "но названо, чтобы его перезапустили" "disp-gui ($window)" "$drain_out"
+    hasnt "а посторонняя программа не названа" "($other)" "$drain_out"
+    has "и сказано, что имя могло быть другим" "another name" "$drain_out"
+    kill "$window" "$other"
+    wait "$window" "$other" 2>/dev/null
+  fi
+  # A hook that can neither take the lock nor show that it writes without it writes
+  # nothing: nobody would know that the record is about to change.
+  flock "$DISP_STATE_DIR/lock" sleep 5 &
+  locker=$!
+  flock "$DISP_STATE_DIR/sessions" sleep 5 &
+  looker=$!
+  sleep 0.2
+  sy 33059 UserPromptSubmit
+  check "хук без блокировки, которого не видно, запись не меняет" "done" "$(field "claude-$SY" .status)"
+  has "и говорит об этом в hook.log" "состояние заблокировано" "$(tail -n 1 "$DISP_STATE_DIR/hook.log")"
+  wait "$locker" "$looker"
+fi
+: >"$SZ/calls"
+# A conversation sent to the background goes on in another session, which the pane then
+# shows. The sweep closes the old one without a new revision of its record.
+SH="0c1d2e3f-0000-4000-8000-00000000d508"
+HT="$T/handed.jsonl"
+MOVED='{"type":"continued-in","sessionId":"old","continuedInSessionId":"new"}'
+sh_hook() { # sh_hook <event>: that event of session SH, alone in pane 33
+  DISP_NOW=33059 ev claude "{\"session_id\":\"$SH\",\"cwd\":\"$T/nbx-142\",\"transcript_path\":\"$HT\",\"hook_event_name\":\"$1\"}" \
+    ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=33
+}
+handed() { # handed <description> <step> <shell command> <expected: exit code/texts/Enters/closed/revision>
+  local closed rev now
+  closed="$(echo "$4" | cut -d/ -f4)"
+  rm -f "$DISP_STATE_DIR/sessions/claude-$SH.json" "$SZ"/on-*
+  echo '{"type":"user","message":"Сделай ревью"}' >"$HT"
+  sh_hook UserPromptSubmit
+  sh_hook Stop
+  rev="$(field "claude-$SH" .rev)"
+  on "$2" "$3"
+  : >"$SZ/calls"
+  said "$SH" "$MSG"
+  for _ in $(seq 20); do [ "$(field "claude-$SH" .ended)" = "$closed" ] && break; sleep 0.1; done
+  now="$(field "claude-$SH" .rev)"
+  check "$1" "$4" "$said_rc/$(typed 33)/$(entered 33)/$(field "claude-$SH" .ended)/$([ "$now" = "$rev" ] && echo same || echo new)"
+}
+printf '[{"id":33,"is_plugin":false,"pane_command":"claude"}]' >"$SZ/panes.json"
+move="echo '$MOVED' >>'$HT'"
+sweep_now="'$DISP' ls >/dev/null 2>&1"
+handed "say: разговор ушёл в другую сессию до вставки, запись закрыта — код 1" sessions \
+  "$move; $sweep_now" "1/0/0/true/same"
+has "say: говорит, что разговор в другой сессии" "разговор продолжается в другой сессии" "$said_out"
+handed "say: разговор ушёл после вставки, запись закрыта — Enter не нажат, код 5" paste \
+  "( $move; $sweep_now ) >/dev/null 2>&1 &" "5/1/0/true/same"
+# Nobody has looked through the transcripts yet, or nobody will: the session was accepted.
+handed "say: разговор ушёл до вставки, запись ещё открыта — код 1" sessions \
+  "$move" "1/0/0/false/same"
+handed "say: разговор ушёл после вставки, запись ещё открыта — Enter не нажат, код 5" paste \
+  "$move" "5/1/0/false/same"
+# It moves while zellij is asked under the lock, which does not hold the transcript.
+printf '#!/bin/sh\n%s\n' "$move" >"$SZ/move"
+chmod +x "$SZ/move"
+handed "say: разговор ушёл, пока читались панели, — код 1" panes "$move" "1/0/0/false/same"
+handed "say: разговор ушёл, пока панели читались перед Enter, — Enter не нажат, код 5" paste \
+  "cp '$SZ/move' '$SZ/on-panes'" "5/1/0/false/same"
+# The record alone tells it.
+record="$DISP_STATE_DIR/sessions/claude-$SH.json"
+close_record="jq '.ended = true | .end_reason = \"continued\"' '$record' >'$SZ/closed.json'; mv '$SZ/closed.json' '$record'"
+handed "say: сессия закрыта до вставки без новой редакции записи — код 1" sessions \
+  "$close_record" "1/0/0/true/same"
+handed "say: сессия закрыта после вставки без новой редакции записи — Enter не нажат, код 5" paste \
+  "$close_record" "5/1/0/true/same"
+# The conversation came back: what follows the mark belongs to this session.
+handed "say: разговор вернулся в эту сессию — текст ушёл" sessions \
+  "$move; echo '{\"type\":\"user\",\"message\":\"Дальше\"}' >>'$HT'" "0/1/1/false/same"
+rm -f "$record"
+panes_run "claude --resume" Done
+: >"$SZ/calls"
+# A failed turn is the owner's to look at.
+sy 33060 UserPromptSubmit '"prompt":"Ещё"'
+sy 33070 StopFailure '"error":"rate_limit"'
+said "$SY" "$MSG"
+check "say: ход окончился ошибкой — код 1" "error/1/0" "$(field "claude-$SY" .status)/$said_rc/$(typed 31)"
+sy 33080 SessionEnd '"reason":"exit"'
+said "$SY" "$MSG"
+check "say: сессия закрыта — код 1" "1/0" "$said_rc/$(typed 31)"
+# Outside zellij nothing can be typed.
+SV="0c1d2e3f-0000-4000-8000-00000000d502"
+DISP_NOW=33090 ev claude "{\"session_id\":\"$SV\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" "${V[@]}"
+said "$SV" "$MSG"
+check "say: сессия в VS Code — код 1" "done/1" "$(field "claude-$SV" .status)/$said_rc"
+has "say: говорит, что сессия не в zellij" "не в zellij" "$said_out"
+# The agent left without its end: its recorded process is gone, and its pane now has a
+# shell that would run the text as a command.
+if [ -r /proc/uptime ]; then
+  SG="0c1d2e3f-0000-4000-8000-00000000d503"
+  sleep 60 &
+  gone=$!
+  DISP_NOW=33100 ev claude "{\"session_id\":\"$SG\",\"cwd\":\"$T/nbx-142\",\"hook_event_name\":\"Stop\"}" \
+    ZELLIJ=0 ZELLIJ_SESSION_NAME=main ZELLIJ_PANE_ID=31 CLAUDE_CODE_SESSION_ID="$SG" CLAUDE_PID="$gone"
+  kill "$gone"
+  wait "$gone" 2>/dev/null
+  panes_run "claude --resume" done
+  said "$SG" "$MSG"
+  check "say: процесс агента ушёл — код 1" "true/1/0" "$(field "claude-$SG" '.process.pid > 0')/$said_rc/$(typed 31)"
+fi
 
 echo
 echo "итого: ok=$pass fail=$fail"

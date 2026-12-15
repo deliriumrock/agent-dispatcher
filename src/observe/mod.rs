@@ -1490,7 +1490,7 @@ fn update(store: &Store, settings: &Settings, seen: &Seen, now: i64) -> Result<b
         transcript: String::new(),
         waiting_agents: 0,
     };
-    let lock = store.lock();
+    let lock = store.lock()?;
     // Another process may have written the change already: the icon and the panel look on
     // their own.
     let old = store::read_session(&file);
@@ -1533,7 +1533,7 @@ fn touch(
     if seen.state != State::Busy || !before.is_some_and(stale) {
         return Ok(false);
     }
-    let _lock = store.lock();
+    let _lock = store.lock()?;
     let Some(mut session) = store::read_session(file).filter(stale) else {
         return Ok(false);
     };
@@ -1545,7 +1545,7 @@ fn touch(
 /// Closes a session from a container that is no longer seen: the process of the agent
 /// exited or the container was stopped.
 fn end(store: &Store, settings: &Settings, file: &Path, now: i64) -> Result<bool> {
-    let lock = store.lock();
+    let lock = store.lock()?;
     let Some(old) = store::read_session(file).filter(|old| !old.ended && old.container.is_some())
     else {
         return Ok(false);
