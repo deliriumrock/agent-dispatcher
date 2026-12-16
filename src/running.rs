@@ -9,10 +9,12 @@
 //! A program is known by its executable, not by the name it was started by: a hook or a
 //! panel may be started by a link with any name. Linux tells the executable in `/proc`, also
 //! of a program that has been replaced since. Elsewhere `ps` tells the path the program was
-//! started by, and the link is followed.
+//! started by, and the link is followed. That path may lead to another file by now, so it
+//! tells the version only when `lsof` confirms that the process runs this very file.
 
 use std::fmt;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -70,23 +72,45 @@ pub struct Program {
     pub name: String,
     /// Whether it is a hook, `disp hook <agent>`: it ends by itself within seconds.
     pub hook: bool,
-    /// What to run to learn the version of this very process. `None` when the file it was
-    /// started from has changed since, and the system does not keep the old one.
-    exe: Option<PathBuf>,
+    /// Where what the process runs can be found.
+    image: Image,
+}
+
+/// Where to find what a process runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Image {
+    /// The system keeps it under this path, also once the file is replaced.
+    Kept(PathBuf),
+    /// The program was started by this path, which may hold another file by now.
+    StartedAs {
+        path: PathBuf,
+        /// When the process started, if that is known.
+        started: Option<SystemTime>,
+    },
 }
 
 impl Program {
     /// The version the process runs, as its own executable tells it. `None` when that
     /// cannot be told.
     pub fn build(&self) -> Option<Build> {
+        let exe = match &self.image {
+            Image::Kept(exe) => exe.clone(),
+            Image::StartedAs { path, started } => {
+                let exe = fs::canonicalize(path).ok().filter(|_| path.is_absolute())?;
+                (unchanged_since(&exe, (*started)?) && runs_file(self.pid, &exe)).then_some(exe)?
+            }
+        };
         // The window has no `--version` that only prints: its help tells the version too.
         let question = if self.name == "disp-gui" {
             "--help"
         } else {
             "--version"
         };
-        let mut command = Command::new(self.exe.as_ref()?);
-        let answer = run_until(command.arg(question), Instant::now() + ANSWER_WAIT).ok()?;
+        let answer = run_until(
+            Command::new(exe).arg(question),
+            Instant::now() + ANSWER_WAIT,
+        )
+        .ok()?;
         Build::parse(answer.lines().next()?)
     }
 }
@@ -167,7 +191,7 @@ fn from_proc(proc: &Path) -> Result<Vec<Program>> {
             pid,
             name,
             hook,
-            exe: Some(link),
+            image: Image::Kept(link),
         });
     }
     Ok(found)
@@ -225,8 +249,13 @@ fn read_ps(listing: &str, commands: &str, now: SystemTime) -> Vec<Program> {
             let (elapsed, started_as) = field(&rest)?;
             // A link with another name leads to the program.
             let path = PathBuf::from(&started_as);
-            let exe = fs::canonicalize(&path).ok().filter(|_| path.is_absolute());
-            let name = program_name(exe.as_deref().unwrap_or(&path))?;
+            let name = fs::canonicalize(&path)
+                .ok()
+                .filter(|_| path.is_absolute())
+                .and_then(|exe| program_name(&exe))
+                .or_else(|| program_name(&path))?;
+            let started =
+                seconds(&elapsed).and_then(|secs| now.checked_sub(Duration::from_secs(secs)));
             let command = commands
                 .lines()
                 .filter_map(field)
@@ -236,7 +265,7 @@ fn read_ps(listing: &str, commands: &str, now: SystemTime) -> Vec<Program> {
                 pid: pid.parse().ok()?,
                 name,
                 hook: is_hook(&command),
-                exe: exe.filter(|exe| unchanged_for(exe, &elapsed, now)),
+                image: Image::StartedAs { path, started },
             })
         })
         .collect()
@@ -250,12 +279,47 @@ fn is_hook(command: &str) -> bool {
     words.get(1) == Some(&"hook") || words.get(2) == Some(&"hook")
 }
 
-/// Whether the file has not been written since the process started, `elapsed` before `now`:
-/// then the process runs what the file holds.
-fn unchanged_for(exe: &Path, elapsed: &str, now: SystemTime) -> bool {
-    let started = seconds(elapsed).and_then(|secs| now.checked_sub(Duration::from_secs(secs)));
-    let written = fs::metadata(exe).and_then(|meta| meta.modified()).ok();
-    matches!((started, written), (Some(started), Some(written)) if written < started)
+/// Whether the file has not been written since the moment `started`.
+fn unchanged_since(exe: &Path, started: SystemTime) -> bool {
+    fs::metadata(exe)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|written| written < started)
+}
+
+/// Whether the process runs this very file, as `lsof` tells by its device and its number. The
+/// path it was started by is not enough: a link may have been turned to another file since,
+/// and a file may have been put in the place of the old one, each older than the process.
+/// `false` when `lsof` does not tell.
+fn runs_file(pid: u32, exe: &Path) -> bool {
+    // On macOS it lies outside the `PATH` of a service.
+    let lsof = detect::which("lsof").unwrap_or_else(|| PathBuf::from("/usr/sbin/lsof"));
+    let pid = pid.to_string();
+    let listing = run_until(
+        Command::new(lsof).args(["-a", "-p", &pid, "-d", "txt", "-F", "fDi"]),
+        Instant::now() + ANSWER_WAIT,
+    );
+    match (listing, fs::metadata(exe)) {
+        (Ok(listing), Ok(file)) => lists_file(&listing, file.dev(), file.ino()),
+        _ => false,
+    }
+}
+
+/// Whether a listing of `lsof -F fDi` has the file with the device and the number: a line
+/// `f…` begins a file, `D0x…` is its device and `i…` its number.
+fn lists_file(listing: &str, device: u64, number: u64) -> bool {
+    let mut on_device = false;
+    listing.lines().any(|line| match line.split_at_checked(1) {
+        Some(("f", _)) => {
+            on_device = false;
+            false
+        }
+        Some(("D", text)) => {
+            on_device = u64::from_str_radix(text.trim_start_matches("0x"), 16) == Ok(device);
+            false
+        }
+        Some(("i", text)) => on_device && text.parse() == Ok(number),
+        _ => false,
+    })
 }
 
 /// The time since the start of a process as `ps` tells it, `[[days-]hours:]minutes:seconds`.
@@ -379,40 +443,53 @@ mod tests {
         let link = dir.join("My Apps/dispatch panel");
         assert!(symlink(&exe, &link).is_ok());
         let link = link.display();
+        let gone = dir.join("gone/disp");
+        let gone = gone.display();
         let later = SystemTime::now() + Duration::from_secs(100);
         let listing = format!(
             "  30    00:50 {link}\n  31 01-00:00:00 {link}\n  32 00:01 /Users/u/My Apps/disp-gui\n\
-             33 00:01 vim\n  34 00:01 disp\n"
+             33 00:01 vim\n  34 00:01 disp\n  35 00:01 {gone}\n"
         );
         let commands = format!(
             "  30 {link} hook somebody Stop\n  31 {link} watch\n  32 /Users/u/My Apps/disp-gui\n\
-             33 vim disp hook claude\n  34 disp hook claude\n"
+             33 vim disp hook claude\n  34 disp hook claude\n  35 {gone} watch\n"
         );
         let found = read_ps(&listing, &commands, later);
-        let _ = fs::canonicalize(&exe);
         let seen: Vec<_> = found
             .iter()
-            .map(|program| {
-                (
-                    program.pid,
-                    program.name.as_str(),
-                    program.hook,
-                    program.build(),
-                )
-            })
+            .map(|program| (program.pid, program.name.as_str(), program.hook))
             .collect();
         assert_eq!(
             seen,
             [
-                // Started after the file was written: it runs what the file holds.
-                (30, "disp", true, Some(Build(0, 8, 43))),
-                // Started before: which version it runs cannot be told.
-                (31, "disp", false, None),
-                (32, "disp-gui", false, None),
-                (34, "disp", true, None),
+                (30, "disp", true),
+                (31, "disp", false),
+                (32, "disp-gui", false),
+                (34, "disp", true),
+                (35, "disp", false),
             ]
         );
+        // No process runs the file here, and none of them tells its version.
+        assert!(found.iter().all(|program| program.build().is_none()));
+        // Which of them began after the file was written.
+        let after = |program: &Program| match &program.image {
+            Image::StartedAs { started, .. } => {
+                started.is_some_and(|started| unchanged_since(&exe, started))
+            }
+            Image::Kept(_) => false,
+        };
+        assert!(after(&found[0]) && !after(&found[1]));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_is_known_by_its_device_and_number() {
+        let listing = "p30\nftxt\nD0x10302\ni738503\nftxt\nD0x26\ni12\nftxt\ni99\n";
+        assert!(lists_file(listing, 0x10302, 738_503));
+        assert!(lists_file(listing, 0x26, 12));
+        assert!(!lists_file(listing, 0x10302, 12));
+        assert!(!lists_file(listing, 0x26, 99), "its device is not told");
+        assert!(!lists_file("", 0, 0));
     }
 
     #[test]

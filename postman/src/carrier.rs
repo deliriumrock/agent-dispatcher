@@ -9,6 +9,7 @@
 //! `_docs/___result_review.md`; then a review that asks for changes wakes the author, and
 //! everything else goes to the owner. Each step is in the log before the next one is taken.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -34,8 +35,9 @@ use crate::state::{State, Waiting};
 /// How long a file must have been left alone before it is read as a letter.
 const SETTLED: Duration = Duration::from_secs(5);
 
-/// How soon a letter that waits for an agent is tried again.
-const AGAIN: Duration = Duration::from_secs(5);
+/// How soon a letter that waits for an agent is tried again: at first, and once it has waited
+/// for long. Each attempt asks GitHub, and a pane may stay in focus for a night.
+const AGAIN: (i64, i64) = (5, 30);
 
 /// How soon a letter is tried again when GitHub did not answer.
 const GITHUB_AGAIN: Duration = Duration::from_secs(60);
@@ -43,7 +45,8 @@ const GITHUB_AGAIN: Duration = Duration::from_secs(60);
 /// How long GitHub may be silent before the owner is told.
 const GITHUB_SILENT: i64 = 600;
 
-/// How long what GitHub told of a pull request is good for.
+/// How long what GitHub told of a pull request is good for. Right before something that cannot
+/// be taken back GitHub is asked anew.
 const PULL_FRESH: Duration = Duration::from_secs(60);
 
 /// Why a letter waits. Each of these passes by itself or by what the owner does.
@@ -61,12 +64,16 @@ enum Wait {
     Focused(String),
     /// The author is at work, or waits for the owner.
     Busy(String),
+    /// The author's pane shows something else, or may do so.
+    Covered(String),
     /// The author's session has failed or hangs.
     Failed(String),
     /// There are several sessions the letter may be for.
     Several(String),
     /// Programs of disp run that may change a session unseen.
     Old(String),
+    /// The owner could not be notified.
+    Unheard,
 }
 
 impl Wait {
@@ -79,9 +86,11 @@ impl Wait {
             Wait::Log(_) => "log",
             Wait::Focused(_) => "focus",
             Wait::Busy(_) => "busy",
+            Wait::Covered(_) => "covered",
             Wait::Failed(_) => "failed",
             Wait::Several(_) => "several",
             Wait::Old(_) => "old",
+            Wait::Unheard => "owner",
         }
     }
 
@@ -118,6 +127,16 @@ impl Wait {
                 "автор занят: {why}",
                 "автор зайнятий: {why}"
             ),
+            Wait::Covered(place) => tr!(
+                "the author's pane {place} shows another session, or the author is not in front there",
+                "в панели автора {place} видна другая сессия, или автор там не на переднем плане",
+                "у панелі автора {place} видно іншу сесію, або автор там не на передньому плані"
+            ),
+            Wait::Unheard => tr!(
+                "you could not be notified: check the notification settings of disp",
+                "не удалось послать тебе уведомление: проверь настройки уведомлений disp",
+                "не вдалося надіслати тобі сповіщення: перевір налаштування сповіщень disp"
+            ),
             Wait::Failed(why) => tr!(
                 "the author's session needs you: {why}",
                 "сессии автора нужен ты: {why}",
@@ -139,9 +158,10 @@ impl Wait {
     /// What the owner is told about, once for a letter. `None`: nothing to tell yet.
     fn told_as(&self, since: i64, now: i64) -> Option<&'static str> {
         match self {
-            Wait::Writing | Wait::Paused => None,
+            Wait::Writing | Wait::Paused | Wait::Unheard => None,
             Wait::GitHub | Wait::Log(_) => (now - since >= GITHUB_SILENT).then_some("silent"),
             Wait::Focused(_) | Wait::Busy(_) => Some("waits"),
+            Wait::Covered(_) => Some("covered"),
             Wait::Failed(_) => Some("failed"),
             Wait::Several(_) => Some("several"),
             // Told once for all letters.
@@ -149,10 +169,14 @@ impl Wait {
         }
     }
 
-    fn again(&self) -> Duration {
+    /// How soon to try again a letter that has waited for `waited` seconds.
+    fn again(&self, waited: i64) -> Duration {
         match self {
-            Wait::GitHub | Wait::Log(_) => GITHUB_AGAIN,
-            _ => AGAIN,
+            Wait::GitHub | Wait::Log(_) | Wait::Unheard => GITHUB_AGAIN,
+            _ => {
+                let seconds = (waited / 4).clamp(AGAIN.0, AGAIN.1);
+                Duration::from_secs(seconds.unsigned_abs())
+            }
         }
     }
 }
@@ -181,6 +205,8 @@ pub struct Carrier {
     ledger: Ledger,
     pulls: HashMap<(PathBuf, u64), (Instant, Pull)>,
     retry: HashMap<String, Instant>,
+    /// The event journal of disp, read once for a look.
+    journal: OnceCell<Vec<JournalEvent>>,
 }
 
 impl Carrier {
@@ -194,6 +220,7 @@ impl Carrier {
             ledger,
             pulls: HashMap::new(),
             retry: HashMap::new(),
+            journal: OnceCell::new(),
         })
     }
 
@@ -202,6 +229,7 @@ impl Carrier {
     pub fn look(&mut self) -> Result<(), String> {
         let _turn = self.state.turn()?;
         self.ledger = self.state.ledger().map_err(|err| err.to_string())?;
+        self.journal = OnceCell::new();
         let since = self
             .state
             .since(config::now())
@@ -270,7 +298,8 @@ impl Carrier {
                     return None;
                 }
                 Err(wait) => {
-                    self.retry.insert(sha256, Instant::now() + wait.again());
+                    let again = Instant::now() + wait.again(now - first);
+                    self.retry.insert(sha256, again);
                     wait
                 }
             }
@@ -343,6 +372,7 @@ impl Carrier {
     ) -> Result<(), String> {
         let _turn = self.state.turn()?;
         self.ledger = self.state.ledger().map_err(|err| err.to_string())?;
+        self.journal = OnceCell::new();
         let rows = Board::load().rows();
         for project in project::known(&rows, &self.config) {
             let letters = letter::mailbox(&project.boxes);
@@ -388,9 +418,9 @@ impl Carrier {
     }
 
     /// Whether the writer of the letter is done with it: a letter is the last thing an agent
-    /// writes in a turn, and that turn must be over. It is, once a session of that agent has
-    /// ended a turn the letter was written in, or when none is in such a turn. A session
-    /// whose turn began after the letter was written is at work on something else.
+    /// writes in a turn, and that turn must be over. Every session of that agent that was in a
+    /// turn when the letter was written may be the writer, so all of them must have ended it.
+    /// A session whose turn began later is at work on something else.
     fn turn_is_over(&self, case: &Case) -> bool {
         let written = unix(case.found.written);
         let writer = case
@@ -399,24 +429,22 @@ impl Carrier {
             .as_ref()
             .ok()
             .and_then(|letter| self.config.agent(&letter.from));
-        let mut at_work = false;
-        for row in case.rows {
+        !case.rows.iter().any(|row| {
             let session = &row.session;
-            let other = writer.is_some_and(|writer| session.agent != writer);
-            let later = session.turn_started.is_some_and(|began| began > written);
-            if other || later || !case.project.has(session) {
-                continue;
-            }
-            match session.status {
-                _ if session.ended || row.view == View::Lost => {}
-                Status::Working | Status::Waiting => at_work = true,
-                _ if writer.is_some() && session.done_at.is_some_and(|at| at >= written) => {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        !at_work
+            matches!(session.status, Status::Working | Status::Waiting)
+                && !session.ended
+                && row.view != View::Lost
+                && writer.is_none_or(|writer| session.agent == writer)
+                && case.project.has(session)
+                && (session.turn_started.is_none_or(|began| began <= written)
+                    || works_since(self.journal(), session, written))
+        })
+    }
+
+    /// The event journal of disp.
+    fn journal(&self) -> &[JournalEvent] {
+        self.journal
+            .get_or_init(|| board::journal(&Paths::from_env(), usize::MAX))
     }
 
     /// Takes all the steps of the letter that can be taken.
@@ -443,11 +471,16 @@ impl Carrier {
             return self.hand_over(case, "changed", &text);
         }
         let pull = self.post(case, letter)?;
-        // An earlier letter has been answered, by hand perhaps: it goes nowhere else.
+        // An earlier letter has been answered, by hand perhaps, or written anew: it goes
+        // nowhere else.
         let overtaken = case.letters.iter().any(|other| {
             other.name.pr == found.name.pr
                 && other.letter.is_ok()
-                && other.name.order(&found.name).is_gt()
+                && other
+                    .name
+                    .order(&found.name)
+                    .then(other.written.cmp(&found.written))
+                    .is_gt()
         });
         if overtaken && !asked {
             return self.log(case, Step::Closed, "overtaken");
@@ -456,6 +489,15 @@ impl Carrier {
             self.copy(case)?;
         }
         self.route(case, letter, &pull)
+    }
+
+    /// What GitHub tells of the pull request now.
+    fn ask(&mut self, case: &Case) -> Result<Pull, Wait> {
+        let (top, pr) = (&case.project.top, case.found.name.pr);
+        let pull = self.outside.pull(top, pr).ok_or(Wait::GitHub)?;
+        self.pulls
+            .insert((top.clone(), pr), (Instant::now(), pull.clone()));
+        Ok(pull)
     }
 
     /// Puts the letter on the pull request, unless it is there: the agent may have posted it
@@ -471,25 +513,22 @@ impl Carrier {
             .map(|(_, pull)| pull.clone());
         let pull = match known {
             Some(pull) => pull,
-            None => {
-                let pull = self
-                    .outside
-                    .pull(&case.project.top, pr)
-                    .ok_or(Wait::GitHub)?;
-                self.pulls.insert(key, (Instant::now(), pull.clone()));
-                pull
-            }
+            None => self.ask(case)?,
         };
         if case.progress.posted {
             return Ok(pull);
         }
-        if pull.comments().any(|comment| letter.is_comment(comment)) {
+        let sha256 = &case.found.sha256;
+        if pull
+            .comments()
+            .any(|comment| letter.is_comment(comment, sha256))
+        {
             self.log(case, Step::Posted, "found")?;
             return Ok(pull);
         }
         self.go_on(case)?;
         let text = self.state.scratch("comment.md");
-        store::write_atomic(&text, letter.comment().as_bytes(), 0o600)
+        store::write_atomic(&text, letter.comment(sha256).as_bytes(), 0o600)
             .map_err(|err| Wait::Log(err.to_string()))?;
         let name = &case.project.name;
         self.outside.tell(&format!(
@@ -542,22 +581,7 @@ impl Carrier {
         let from = &letter.from;
         let last_round = letter.name.round >= self.config.rounds;
         if !pull.is_open() {
-            // Nothing is left to do, unless a review still asks for something.
-            let Some(verdict) = letter.verdict.filter(|verdict| *verdict != Verdict::Ready) else {
-                case.told = tr!(
-                    "the pull request is closed already",
-                    "PR уже закрыт",
-                    "PR уже закрито"
-                );
-                return self.log(case, Step::Closed, "pull request closed");
-            };
-            let said = verdict.name();
-            let text = tr!(
-                "verdict {said}, and the pull request is closed already",
-                "вердикт {said}, а PR уже закрыт",
-                "вердикт {said}, а PR уже закрито"
-            );
-            return self.hand_over(case, "pull request closed", &text);
+            return self.close(case, letter);
         }
         let Some(verdict) = letter.verdict else {
             if letter.name.kind == Kind::Response && last_round {
@@ -591,6 +615,20 @@ impl Carrier {
             let said = verdict.name();
             match verdict {
                 Verdict::Ready => {
+                    // Only what was reviewed may be merged on this word.
+                    let now = self.ask(case)?;
+                    if !now.is_open() {
+                        return self.close(case, letter);
+                    }
+                    if now.head != letter.commit {
+                        let (read, head) = (short(&letter.commit), short(&now.head));
+                        let text = tr!(
+                            "verdict {said} is about {read}, and the pull request is at {head} now: that has not been reviewed",
+                            "вердикт {said} относится к {read}, а в PR уже {head}: его ещё не проверяли",
+                            "вердикт {said} стосується {read}, а в PR уже {head}: його ще не перевіряли"
+                        );
+                        return self.hand_over(case, "ready for another commit", &text);
+                    }
                     let text = tr!(
                         "verdict {said}: you may merge",
                         "вердикт {said}: можно сливать",
@@ -621,6 +659,26 @@ impl Carrier {
         self.wake(case, letter, pull)
     }
 
+    /// Ends a letter of a pull request that is not open any more. Nothing is left to do, unless
+    /// a review still asks for something.
+    fn close(&mut self, case: &mut Case, letter: &Letter) -> Result<(), Wait> {
+        let Some(verdict) = letter.verdict.filter(|verdict| *verdict != Verdict::Ready) else {
+            case.told = tr!(
+                "the pull request is closed already",
+                "PR уже закрыт",
+                "PR уже закрито"
+            );
+            return self.log(case, Step::Closed, "pull request closed");
+        };
+        let said = verdict.name();
+        let text = tr!(
+            "verdict {said}, and the pull request is closed already",
+            "вердикт {said}, а PR уже закрыт",
+            "вердикт {said}, а PR уже закрито"
+        );
+        self.hand_over(case, "pull request closed", &text)
+    }
+
     /// Types the sentence about the review to the author.
     fn wake(&mut self, case: &mut Case, letter: &Letter, pull: &Pull) -> Result<(), Wait> {
         let sha256 = case.found.sha256.clone();
@@ -649,6 +707,13 @@ impl Carrier {
             return self.hand_over(case, "no pane", &text);
         }
         may_be_woken(&author)?;
+        if !agents::in_front(&author.session, &sessions(case)) {
+            return Err(Wait::Covered(place));
+        }
+        // The letter may have waited for hours, and the pull request been merged meanwhile.
+        if !self.ask(case)?.is_open() {
+            return self.close(case, letter);
+        }
         self.go_on(case)?;
         let session = author.session.session_id.clone();
         let sentence = sentence(&letter.name, &case.found.path);
@@ -672,6 +737,8 @@ impl Carrier {
                 .and_then(|()| self.log(case, Step::Closed, "woken")),
             Said::Unsent(why) => self.unconfirmed(case, &why),
             Said::Impossible(why) => {
+                // Nothing was typed, whether the owner hears of it now or later.
+                self.state.end_typing(&sha256);
                 let text = tr!(
                     "could not be typed to its author: {why}",
                     "не удалось напечатать автору: {why}",
@@ -725,18 +792,22 @@ impl Carrier {
         if !case.by_hand
             && !stay.is_empty()
             && self.state.told_old() != stay
-            && self.state.set_told_old(&stay).is_ok()
+            && self.outside.notify(&Wait::Old(stay.clone()).why(), "")
         {
-            self.outside.notify(&Wait::Old(stay).why(), "");
+            let _ = self.state.set_told_old(&stay);
         }
         Err(wait)
     }
 
-    /// The author's session: the open one that wrote the latest request or response of the
-    /// pull request, as the journal of disp tells. A session may make a pull request from one
-    /// branch and go on with another, so the branch decides only when the journal does not:
-    /// it does not reach back that far, the session is closed, or several were at work then.
-    /// Never a session of the reviewer's agent. Or why there is nobody to wake.
+    /// The author's session: the one that wrote the latest request or response of the pull
+    /// request, as the journal of disp tells, or the one its conversation goes on in. Who it is
+    /// is settled first, whether it can be typed to or not: a letter never goes to another
+    /// session because the author's is busy or covered.
+    ///
+    /// A session may make a pull request from one branch and go on with another, so the branch
+    /// decides only when the writer is not known or is closed: the journal does not reach back
+    /// that far, or several were at work then. Never a session of the reviewer's agent. Or why
+    /// there is nobody to wake.
     fn author(
         &self,
         case: &Case,
@@ -782,44 +853,46 @@ impl Carrier {
                 "написано {agent}, а це його власна робота: рев'ю має робити інший агент"
             )));
         }
-        let all: Vec<(PathBuf, Session)> = case
-            .rows
-            .iter()
-            .map(|row| (row.path.clone(), row.session.clone()))
-            .collect();
-        let open: Vec<&Row> = case
+        let ours: Vec<&Row> = case
             .rows
             .iter()
             .filter(|row| {
-                let session = &row.session;
-                !session.ended
-                    && session.status != Status::Idle
-                    && reviewer != Some(session.agent.as_str())
-                    && author.is_none_or(|author| session.agent == author)
-                    && row.view != View::Lost
-                    && case.project.has(session)
-                    && !agents::exited(session)
-                    && !handover::moved(session)
-                    && (!session.place.starts_with("zellij:") || agents::in_front(session, &all))
+                let agent = row.session.agent.as_str();
+                reviewer != Some(agent)
+                    && author.is_none_or(|author| author == agent)
+                    && case.project.has(&row.session)
             })
             .collect();
-        let writers: Vec<&str> = match (last, author) {
-            (Some((written, _)), Some(author)) => at_work(case, author, unix(written)),
+        let mut writers: Vec<&Row> = match (last, author) {
+            (Some((written, _)), Some(_)) => ours
+                .iter()
+                .filter(|row| in_a_turn(self.journal(), &row.session, unix(written)))
+                .map(|row| goes_on_in(row, case.rows))
+                .collect(),
             _ => Vec::new(),
         };
-        let writing: Vec<&Row> = open
-            .iter()
-            .copied()
-            .filter(|row| writers.contains(&row.session.session_id.as_str()))
-            .collect();
+        writers.sort_by(|a, b| a.path.cmp(&b.path));
+        writers.dedup_by(|a, b| a.path == b.path);
         let on_branch = |row: &&Row| case.project.has_on_branch(&row.session, &pull.branch);
-        let both: Vec<&Row> = writing.iter().copied().filter(on_branch).collect();
-        let candidates = if !both.is_empty() {
-            both
-        } else if !writing.is_empty() && writing.len() == writers.len() {
-            writing
-        } else {
+        let open: Vec<&Row> = writers.iter().copied().filter(is_open).collect();
+        let candidates: Vec<&Row> = if open.iter().any(on_branch) {
             open.into_iter().filter(on_branch).collect()
+        } else if !open.is_empty() && open.len() == writers.len() {
+            open
+        } else {
+            let mut others: Vec<&Row> = ours
+                .into_iter()
+                .filter(is_open)
+                // One that has not had a turn yet has written nothing.
+                .filter(|row| row.session.status != Status::Idle || row.session.done_at.is_some())
+                .filter(on_branch)
+                .collect();
+            if !open.is_empty() {
+                // The writer is one that is open or one that is closed: only the owner can tell.
+                others.extend(open);
+                return Err(several(&others));
+            }
+            others
         };
         match candidates.as_slice() {
             [] => {
@@ -831,13 +904,7 @@ impl Carrier {
                 )))
             }
             [row] => Ok(Ok((*row).clone())),
-            several => Err(Wait::Several(
-                several
-                    .iter()
-                    .map(|row| format!("{} {} ({})", row.session.agent, row.sid, row.session.place))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )),
+            _ => Err(several(&candidates)),
         }
     }
 
@@ -855,21 +922,28 @@ impl Carrier {
             return Ok(());
         }
         self.go_on(case)?;
-        self.log(case, Step::Told, about)?;
         if !case.by_hand {
+            if !case.progress.telling.contains(about) {
+                self.log(case, Step::Telling, about)?;
+            }
             let Name { pr, round, kind } = case.found.name;
             let (project, what) = (&case.project.name, kind.title());
-            self.outside.notify(
+            let sent = self.outside.notify(
                 &format!("{project} PR #{pr} · {what} r{round} {text}"),
                 &case.found.path.to_string_lossy(),
             );
+            if !sent {
+                return Err(Wait::Unheard);
+            }
         }
-        Ok(())
+        self.log(case, Step::Told, about)
     }
 
     /// Adds a step to the delivery log. A dry run leaves the task folders alone.
     fn log(&mut self, case: &mut Case, step: Step, detail: &str) -> Result<(), Wait> {
         let entry = Entry {
+            // The log numbers it.
+            n: 0,
             ts: config::now(),
             letter: case.found.path.to_string_lossy().into_owned(),
             sha256: case.found.sha256.clone(),
@@ -914,29 +988,84 @@ fn may_be_woken(author: &Row) -> Result<(), Wait> {
     }
 }
 
-/// The sessions of `agent` in the project of the letter, closed ones too, that were in a turn
-/// at the moment `at`, by the journal of disp.
-fn at_work<'a>(case: &Case<'a>, agent: &str, at: i64) -> Vec<&'a str> {
-    let journal = board::journal(&Paths::from_env(), usize::MAX);
+/// All sessions with their files, as `disp::agents` takes them.
+fn sessions(case: &Case) -> Vec<(PathBuf, Session)> {
     case.rows
         .iter()
-        .map(|row| &row.session)
-        .filter(|session| session.agent == agent && case.project.has(session))
-        .filter(|session| in_a_turn(&journal, session, at))
-        .map(|session| session.session_id.as_str())
+        .map(|row| (row.path.clone(), row.session.clone()))
         .collect()
+}
+
+/// The letter waits until the owner chooses one of the sessions.
+fn several(rows: &[&Row]) -> Wait {
+    Wait::Several(
+        rows.iter()
+            .map(|row| format!("{} {} ({})", row.session.agent, row.sid, row.session.place))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// Whether the session is open and its conversation has not gone on in another one.
+fn is_open(row: &&Row) -> bool {
+    !row.session.ended && !agents::exited(&row.session) && !handover::moved(&row.session)
+}
+
+/// The session in which the conversation of `row` goes on now: Claude Code moves one that is
+/// sent to the background. `row` itself when it has not moved, and when disp does not know
+/// the next one.
+fn goes_on_in<'a>(row: &'a Row, rows: &'a [Row]) -> &'a Row {
+    let mut now = row;
+    // Two sessions that name each other would never end.
+    for _ in 0..rows.len() {
+        let next = handover::successor(&now.session).and_then(|id| {
+            rows.iter()
+                .find(|row| row.session.agent == now.session.agent && row.session.session_id == id)
+        });
+        match next {
+            Some(next) => now = next,
+            None => break,
+        }
+    }
+    now
+}
+
+/// Whether a status in the journal is one of a turn that goes on.
+fn busy(status: &str) -> bool {
+    status == Status::Working.as_str() || status == Status::Waiting.as_str()
+}
+
+/// The entries of the journal about the session.
+fn entries_of<'a>(
+    journal: &'a [JournalEvent],
+    session: &'a Session,
+) -> impl DoubleEndedIterator<Item = &'a JournalEvent> {
+    journal
+        .iter()
+        .filter(|event| event.sid == session.session_id && event.agent == session.agent)
 }
 
 /// Whether the session was in a turn at the moment `at`. The journal counts whole seconds, so
 /// a turn that ended in the same one was going on.
 fn in_a_turn(journal: &[JournalEvent], session: &Session, at: i64) -> bool {
-    let busy =
-        |status: &str| status == Status::Working.as_str() || status == Status::Waiting.as_str();
-    journal
-        .iter()
-        .filter(|event| event.sid == session.session_id && event.agent == session.agent)
+    entries_of(journal, session)
         .rfind(|event| event.ts <= at)
         .is_some_and(|event| busy(&event.to) || (event.ts == at && busy(&event.from)))
+}
+
+/// Whether the session, at work now, has been so since the moment `at` without a break. What a
+/// person adds while an agent works begins a turn in the record of the session, but the agent
+/// has not finished what it was doing.
+fn works_since(journal: &[JournalEvent], session: &Session, at: i64) -> bool {
+    in_a_turn(journal, session, at)
+        && entries_of(journal, session)
+            .filter(|event| event.ts >= at)
+            .all(|event| busy(&event.to))
+}
+
+/// The first digits of a commit, as a person reads it.
+fn short(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
 }
 
 /// The task folder of a letter.
@@ -969,4 +1098,22 @@ fn unix(at: SystemTime) -> i64 {
 /// The moment `at`, in unix seconds.
 fn moment(at: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(u64::try_from(at).unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_letter_that_waits_for_long_is_tried_less_often() {
+        let again = |wait: Wait, waited| wait.again(waited).as_secs();
+        let focused = || Wait::Focused(String::new());
+        assert_eq!(again(focused(), 0), 5);
+        assert_eq!(again(focused(), 60), 15);
+        assert_eq!(again(focused(), 36_000), 30);
+        // The clock was set back.
+        assert_eq!(again(focused(), -100), 5);
+        assert_eq!(again(Wait::GitHub, 0), 60);
+        assert_eq!(again(Wait::Unheard, 0), 60);
+    }
 }

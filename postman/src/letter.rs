@@ -6,6 +6,7 @@
 //! letter goes nowhere but to the pull request.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -205,26 +206,47 @@ impl Letter {
         )
     }
 
-    /// The comment for the pull request: the signature line and the text without its header.
-    pub fn comment(&self) -> String {
-        format!("{}\n\n{}\n", self.signature(), self.body)
+    /// The comment for the pull request: the signature line, the text without its header, and
+    /// a mark with the digest `sha256` of the file, which GitHub does not show.
+    pub fn comment(&self, sha256: &str) -> String {
+        format!(
+            "{}\n\n{}\n\n{}\n",
+            self.signature(),
+            self.body,
+            mark(sha256)
+        )
     }
 
-    /// Whether a comment on the pull request is this letter, posted by the postman or by the
-    /// agent itself: it begins with the same kind, round and commit. The name may be written
-    /// in another way there.
-    pub fn is_comment(&self, comment: &str) -> bool {
-        let first = comment.trim_start().lines().next().unwrap_or_default();
+    /// Whether a comment on the pull request is this letter, whose file has the digest
+    /// `sha256`. One the postman has posted tells by its mark. One without a mark, posted by
+    /// the agent itself, must begin with the same kind, round and commit, and have the same
+    /// text but for blanks: there may be two letters of one kind, round and commit.
+    pub fn is_comment(&self, comment: &str, sha256: &str) -> bool {
+        let comment = comment.trim();
+        let last = comment.lines().next_back().unwrap_or_default();
+        if last.starts_with(MARK) {
+            return last == mark(sha256);
+        }
+        let (first, text) = comment.split_once('\n').unwrap_or((comment, ""));
         first.starts_with(&format!(
             "**{} r{} ·",
             self.name.kind.title(),
             self.name.round
         )) && first.contains(&format!("`{}`", self.short_commit()))
+            && text.split_whitespace().eq(self.body.split_whitespace())
     }
 
     fn short_commit(&self) -> &str {
         self.commit.get(..7).unwrap_or(&self.commit)
     }
+}
+
+/// How the mark at the end of a comment begins.
+const MARK: &str = "<!-- postman letter sha256:";
+
+/// The mark for the letter with the digest `sha256`.
+fn mark(sha256: &str) -> String {
+    format!("{MARK}{sha256} -->")
 }
 
 /// A file in a mailbox that is named as a letter.
@@ -240,14 +262,16 @@ pub struct Found {
     pub name: Name,
     /// The digest of the file, the key of the letter in the delivery log.
     pub sha256: String,
-    /// When the file was last written.
+    /// When the letter was written: when its file was last written, or the earliest of its
+    /// copies.
     pub written: SystemTime,
     /// The letter, or what is wrong with it.
     pub letter: Result<Letter, String>,
 }
 
 /// The letters in the working copies `tops` of one project, in the order they came: by pull
-/// request, round and kind. Only plain files right in a task folder count.
+/// request, round, kind and the time they were written. Only plain files right in a task folder
+/// count.
 pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Vec<Found> {
     let mut found: Vec<Found> = tops
         .into_iter()
@@ -264,11 +288,24 @@ pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Vec<Found> {
                 .collect::<Vec<_>>()
         })
         .collect();
+    // A copy made later, in another folder or working copy, is not a later letter.
+    let mut first: HashMap<String, SystemTime> = HashMap::new();
+    for Found {
+        sha256, written, ..
+    } in &found
+    {
+        let earliest = first.entry(sha256.clone()).or_insert(*written);
+        *earliest = (*earliest).min(*written);
+    }
+    for item in &mut found {
+        item.written = first[&item.sha256];
+    }
     found.sort_by(|a, b| {
         a.name
             .pr
             .cmp(&b.name.pr)
             .then(a.name.order(&b.name))
+            .then(a.written.cmp(&b.written))
             .then_with(|| a.path.cmp(&b.path))
     });
     found
@@ -459,16 +496,28 @@ mod tests {
             letter.signature(),
             "**Review r2 · adrian · 2026-12-14 · `0123456` · verdict: changes**"
         );
-        assert!(!letter.comment().contains("letter: review"));
-        assert!(letter.is_comment(&letter.comment()));
-        // As an agent signs it itself.
-        assert!(letter.is_comment(
-            "**Review r2 · Adrian (Codex) · 2026-12-14 · `0123456` · verdict: changes**\n\nx"
-        ));
-        assert!(!letter.is_comment("**Review r1 · adrian · 2026-12-14 · `0123456`**"));
-        assert!(!letter.is_comment("**Response r2 · fathom · 2026-12-14 · `0123456`**"));
-        assert!(!letter.is_comment("**Review r2 · adrian · 2026-12-14 · `89abcde`**"));
-        assert!(!letter.is_comment("See **Review r2 · adrian · `0123456`**"));
+        let posted = letter.comment("a1");
+        assert!(!posted.contains("letter: review"));
+        // The postman's own comment is told by its mark alone.
+        assert!(letter.is_comment(&posted, "a1") && !letter.is_comment(&posted, "b2"));
+        // As an agent signs it itself, with other blanks.
+        let by_hand =
+            |line: &str, text: &str| letter.is_comment(&format!("{line}\r\n\r\n{text}"), "a1");
+        let line = "**Review r2 · Adrian (Codex) · 2026-12-14 · `0123456` · verdict: changes**";
+        assert!(by_hand(line, "Changes  requested.\r\n"));
+        assert!(
+            !by_hand(line, "Changes requested. And more."),
+            "another letter"
+        );
+        assert!(!by_hand(line, ""));
+        for other in [
+            "**Review r1 · adrian · 2026-12-14 · `0123456`**",
+            "**Response r2 · fathom · 2026-12-14 · `0123456`**",
+            "**Review r2 · adrian · 2026-12-14 · `89abcde`**",
+            "See **Review r2 · adrian · `0123456`**",
+        ] {
+            assert!(!by_hand(other, "Changes requested."), "{other}");
+        }
     }
 
     #[test]

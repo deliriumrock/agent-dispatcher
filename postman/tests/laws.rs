@@ -1,4 +1,4 @@
-//! The laws of the postman (its frame, a–j), checked from the outside: the real program with
+//! The laws of the postman (its frame), checked from the outside: the real program with
 //! stand-ins for `gh`, `git`, `disp`, `zellij` and the list of processes.
 //!
 //! The stand-in `gh` keeps the comments of one pull request in a file. Every stand-in writes
@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -76,6 +76,7 @@ case "$1 $2 $3" in
     [ "$4" = --body-file ] || exit 9
     jq -c --rawfile b "$5" '. + [{{body: $b, viewerDidAuthor: true}}]' comments >comments.new &&
       mv comments.new comments
+    [ -e pull.after ] && mv pull.after pull.json
     [ -e gh-unsure ] && exit 1
     exit 0 ;;
   *) echo "gh $*" >>forbidden; exit 9 ;;
@@ -120,8 +121,15 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
     }
 
     fn pull(&self, state: &str) {
-        let pull = json!({"state": state, "headRefName": "feat/x"});
-        fs::write(self.path("pull.json"), pull.to_string()).expect("pull request");
+        self.pull_at(state, SHA);
+    }
+
+    /// The pull request in the state `state`, its head at `head`. It is replaced as a whole: a
+    /// running postman may be reading it.
+    fn pull_at(&self, state: &str, head: &str) {
+        let pull = json!({"state": state, "headRefName": "feat/x", "headRefOid": head});
+        fs::write(self.path("pull.new"), pull.to_string()).expect("pull request");
+        fs::rename(self.path("pull.new"), self.path("pull.json")).expect("pull request");
     }
 
     /// Records a session of disp: done, in the pane 31, its turn long over. `more` changes
@@ -151,11 +159,15 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
         copy
     }
 
-    /// Adds to the journal of disp that the session was in a turn `from`–`to`.
+    /// Adds to the journal of disp that the session was in a turn `from`–`to`; one that ends in
+    /// the future goes on.
     fn turn(&self, agent: &str, id: &str, from: i64, to: i64) {
         let path = self.path("state/events.jsonl");
         let mut journal = fs::read_to_string(&path).unwrap_or_default();
         for (ts, before, after) in [(from, "done", "working"), (to, "working", "done")] {
+            if ts > unix_now() {
+                continue;
+            }
             let event = json!({"ts": ts, "agent": agent, "sid": id, "task": "repo",
                                "where": "", "from": before, "to": after});
             journal.push_str(&format!("{event}\n"));
@@ -175,7 +187,15 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
             "---\nletter: {kind}\npr: 7\nround: {round}\nfrom: {from}\ncommit: {SHA}\n\
              {verdict}date: 2026-12-15\n---\n\n{body}\n"
         );
-        self.file(&format!("pr-7-2026-12-15-{name}.md"), &text)
+        // It comes into the mailbox as a whole and aged: a running postman may be looking.
+        let aside = self.path("letter");
+        fs::write(&aside, text).expect("letter");
+        age_to(&aside, unix_now() - 60);
+        let path = self
+            .path("repo/_docs/tasks/2026-12-14-task")
+            .join(format!("pr-7-2026-12-15-{name}.md"));
+        fs::rename(&aside, &path).expect("letter");
+        path
     }
 
     fn file(&self, name: &str, text: &str) -> PathBuf {
@@ -360,9 +380,13 @@ fn a_review_is_posted_copied_and_typed_once() {
     for _ in 0..3 {
         assert_eq!(sandbox.look(), "");
     }
-    assert_eq!(
-        sandbox.comments(),
-        ["**Review r1 · adrian · 2026-12-15 · `0123456` · verdict: changes**\n\nPlease fix F1.\n"]
+    let comments = sandbox.comments();
+    assert_eq!(comments.len(), 1);
+    assert!(
+        comments[0].starts_with(
+            "**Review r1 · adrian · 2026-12-15 · `0123456` · verdict: changes**\n\nPlease fix F1.\n\n<!-- postman letter sha256:"
+        ),
+        "{comments:?}"
     );
     assert_eq!(sandbox.typed(), [sandbox.sentence(1, &letter)]);
     assert_eq!(
@@ -371,8 +395,9 @@ fn a_review_is_posted_copied_and_typed_once() {
     );
     assert!(sandbox.queue().is_empty());
     assert_eq!(sandbox.notes(0), Vec::<String>::new());
-    // Nothing is asked of GitHub about a letter that is done.
-    assert_eq!(sandbox.read("gh.log").lines().count(), 2);
+    // Asked, posted, and asked again right before the typing; nothing about a letter that is
+    // done.
+    assert_eq!(sandbox.read("gh.log").lines().count(), 3);
 }
 
 #[test]
@@ -406,6 +431,17 @@ fn a_letter_is_known_again_in_another_place_and_without_one_of_the_logs() {
     sandbox.look();
     assert_eq!(sandbox.queue(), [pair("r2-review", "focus")]);
     assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (2, 2));
+    // A copy made later, in a folder that comes later, is not a later letter either.
+    let third = sandbox.letter("r3-review", "adrian", "changes", "Please fix F3.");
+    let late = sandbox.path("repo/_docs/tasks/2026-12-20-late");
+    fs::create_dir_all(&late).expect("another folder");
+    let copy = late.join(third.file_name().expect("name"));
+    fs::copy(&third, &copy).expect("a copy");
+    age_to(&copy, unix_now() - 30);
+    sandbox.say_ends_with(0);
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    assert_eq!(sandbox.typed().last(), Some(&sandbox.sentence(3, &third)));
 }
 
 #[test]
@@ -414,7 +450,7 @@ fn a_comment_that_is_there_is_not_posted_again() {
     // The agent has posted the letter itself; a stranger has posted something like it.
     sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
     let comment = |name: &str, own: bool| {
-        json!({"body": format!("**Review r1 · {name} · 2026-12-15 · `0123456` · verdict: changes**\n\nF1"),
+        json!({"body": format!("**Review r1 · {name} · 2026-12-15 · `0123456` · verdict: changes**\n\nPlease fix F1."),
                "viewerDidAuthor": own})
     };
     let comments = json!([comment("Adrian (Codex)", true)]);
@@ -434,6 +470,36 @@ fn a_comment_that_is_there_is_not_posted_again() {
     sandbox.look();
     assert_eq!(sandbox.comments().len(), 2);
     assert_eq!(sandbox.steps()[0], "posted:sent");
+}
+
+#[test]
+fn two_letters_of_one_kind_round_and_commit_are_both_posted() {
+    let sandbox = Sandbox::new("twins");
+    let first = sandbox.letter("r1-request", "fathom", "", "Please review.");
+    // Written anew the next day, with another text.
+    let text = fs::read_to_string(&first).expect("letter");
+    let text = text
+        .replace("date: 2026-12-15", "date: 2026-12-16")
+        .replace("Please review.", "Please review this instead.");
+    let second = sandbox.file("pr-7-2026-12-16-r1-request.md", &text);
+    age_to(&second, unix_now() - 30);
+    // Somebody has copied the first one since: it is no later for that.
+    let late = sandbox.path("repo/_docs/tasks/2026-12-20-late");
+    fs::create_dir_all(&late).expect("another folder");
+    let copy = late.join(first.file_name().expect("name"));
+    fs::copy(&first, &copy).expect("a copy");
+    age_to(&copy, unix_now() - 10);
+    sandbox.look();
+    sandbox.look();
+    let comments = sandbox.comments();
+    assert_eq!(comments.len(), 2, "{comments:?}");
+    assert!(comments[0].contains("Please review.") && comments[1].contains("this instead."));
+    // The later one is the one to answer.
+    let notes = sandbox.notes(1);
+    assert!(
+        notes.len() == 1 && notes[0].ends_with("pr-7-2026-12-16-r1-request.md"),
+        "{notes:?}"
+    );
 }
 
 #[test]
@@ -525,6 +591,34 @@ fn a_letter_is_read_once_its_writer_has_finished_the_turn() {
 }
 
 #[test]
+fn the_end_of_another_turn_does_not_release_a_letter() {
+    let sandbox = Sandbox::new("two-reviewers");
+    let now = unix_now();
+    let written = now - 60;
+    sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    // One session of the reviewer's agent has ended its turn since, the other one has not.
+    let ended = json!({"where": "zellij:main#33", "turn_started": written - 100,
+                       "done_at": written + 5, "updated": written + 5});
+    sandbox.session("codex", SECOND, &ended);
+    let at_work = json!({"status": "working", "where": "zellij:main#32", "done_at": null,
+                         "turn_started": written - 200, "updated": now});
+    sandbox.session("codex", REVIEWER, &at_work);
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "writing")]);
+    // A person adds something while it works: a new turn by the record, but it has not stopped.
+    sandbox.turn("codex", REVIEWER, written - 200, now + 1000);
+    let added = json!({"status": "working", "where": "zellij:main#32", "done_at": null,
+                       "turn_started": written + 10, "updated": now});
+    sandbox.session("codex", REVIEWER, &added);
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "writing")]);
+    assert!(sandbox.comments().is_empty() && sandbox.typed().is_empty());
+    sandbox.session("codex", REVIEWER, &json!({"where": "zellij:main#32"}));
+    sandbox.look();
+    assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (1, 1));
+}
+
+#[test]
 fn a_file_still_being_written_is_not_read() {
     let sandbox = Sandbox::new("settled");
     let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fi");
@@ -573,6 +667,38 @@ fn ready_and_stop_go_to_the_owner() {
         )));
         assert!(notes[0].ends_with(&letter.to_string_lossy().into_owned()));
     }
+}
+
+#[test]
+fn only_the_reviewed_commit_may_be_merged() {
+    let sandbox = Sandbox::new("other-head");
+    sandbox.pull_at("OPEN", &"a".repeat(40));
+    sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    sandbox.look();
+    sandbox.look();
+    assert_eq!(sandbox.comments().len(), 1);
+    let notes = sandbox.notes(1);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(!notes[0].contains("you may merge"), "{notes:?}");
+    assert!(notes[0].contains("is about 0123456") && notes[0].contains("is at aaaaaaa now"));
+}
+
+#[test]
+fn nobody_is_asked_to_merge_what_has_been_merged_meanwhile() {
+    let sandbox = Sandbox::new("ready-merged");
+    // The pull request is merged while the postman posts the review.
+    sandbox.pull("MERGED");
+    fs::rename(sandbox.path("pull.json"), sandbox.path("pull.after")).expect("pull request");
+    sandbox.pull("OPEN");
+    sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    sandbox.look();
+    assert_eq!(
+        sandbox.steps().last().map(String::as_str),
+        Some("closed:pull request closed")
+    );
+    assert_eq!(sandbox.comments().len(), 1);
+    // Nothing is left to tell either.
+    assert!(!sandbox.path("notify.log").exists());
 }
 
 // c, h) Never into a busy or focused pane, and later is not never.
@@ -767,6 +893,7 @@ fn every_step_is_in_the_log() {
     sandbox.look();
     let steps = [
         "posted:sent",
+        "telling:review",
         "told:review",
         "closed:review",
         "posted:sent",
@@ -837,6 +964,79 @@ fn a_pause_in_the_middle_of_a_look_stops_the_next_step() {
     assert_eq!(sandbox.typed().len(), 1);
     let notes = sandbox.notes(1);
     assert!(notes.len() == 1 && notes[0].contains("unsent"), "{notes:?}");
+}
+
+#[test]
+fn a_notification_that_did_not_go_out_is_sent_again() {
+    let sandbox = Sandbox::new("unheard");
+    let notify = sandbox.path("bin/notify");
+    let aside = sandbox.path("bin/notify.aside");
+    fs::rename(&notify, &aside).expect("the command is gone");
+    sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    for _ in 0..2 {
+        sandbox.look();
+        assert_eq!(sandbox.queue(), [pair("r1-review", "owner")]);
+    }
+    assert!(!sandbox.steps().iter().any(|step| step.starts_with("told")));
+    fs::rename(&aside, &notify).expect("the command is back");
+    sandbox.look();
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    let notes = sandbox.notes(1);
+    assert!(
+        notes.len() == 1 && notes[0].contains("you may merge"),
+        "{notes:?}"
+    );
+    assert_eq!(sandbox.comments().len(), 1);
+}
+
+#[test]
+fn what_was_not_typed_is_not_told_as_typed_later() {
+    let sandbox = Sandbox::new("unheard-impossible");
+    let notify = sandbox.path("bin/notify");
+    let aside = sandbox.path("bin/notify.aside");
+    fs::rename(&notify, &aside).expect("the command is gone");
+    sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    sandbox.say_ends_with(1);
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "owner")]);
+    fs::rename(&aside, &notify).expect("the command is back");
+    sandbox.look();
+    let notes = sandbox.notes(1);
+    assert!(
+        notes.len() == 1 && notes[0].contains("could not be typed"),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn a_task_log_that_is_behind_does_not_undo_a_drop() {
+    let sandbox = Sandbox::new("behind");
+    let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    let path = letter.to_string_lossy().into_owned();
+    sandbox.say_ends_with(3);
+    assert!(
+        !sandbox
+            .postman(&["send", &path])
+            .status()
+            .expect("postman")
+            .success()
+    );
+    let log = letter.with_file_name("deliveries.jsonl");
+    let before = fs::read(&log).expect("the log");
+    assert!(
+        sandbox
+            .postman(&["drop", &path])
+            .status()
+            .expect("postman")
+            .success()
+    );
+    // The postman ended between the two logs.
+    fs::write(&log, before).expect("the log");
+    sandbox.say_ends_with(0);
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    assert_eq!(sandbox.typed().len(), 1, "only the attempt before the drop");
 }
 
 #[test]
@@ -970,6 +1170,85 @@ fn the_session_that_wrote_the_request_is_woken_on_any_branch() {
 }
 
 #[test]
+fn a_letter_does_not_go_to_another_session_when_the_writer_is_covered() {
+    let sandbox = Sandbox::new("covered");
+    sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let written = unix_now() - 60;
+    sandbox.session("claude", SECOND, &json!({"where": "zellij:main#35"}));
+    sandbox.turn("claude", SECOND, written - 100, written + 10);
+    // Another session is open in the pane of the writer, and one on the branch is free.
+    let third = "0c1d2e3f-0000-4000-8000-0000000000f6";
+    sandbox.session("codex", third, &json!({"where": "zellij:main#35"}));
+    let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    sandbox.look();
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "covered")]);
+    assert!(sandbox.typed().is_empty());
+    let notes = sandbox.notes(1);
+    assert!(
+        notes.len() == 1 && notes[0].contains("main#35 shows another session"),
+        "{notes:?}"
+    );
+    sandbox.session(
+        "codex",
+        third,
+        &json!({"where": "zellij:main#35", "ended": true}),
+    );
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    let expected = sandbox.sentence(1, &letter).replace(AUTHOR, SECOND);
+    assert_eq!(sandbox.typed(), [expected]);
+}
+
+#[test]
+fn a_letter_waits_for_a_writer_that_works_or_is_lost() {
+    let sandbox = Sandbox::new("writer-busy");
+    sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let now = unix_now();
+    sandbox.turn("claude", SECOND, now - 160, now - 50);
+    sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    // The session on the branch is free all the time.
+    for (more, reason) in [
+        (
+            json!({"status": "working", "turn_started": now - 10, "updated": now}),
+            "busy",
+        ),
+        (json!({"status": "idle"}), "busy"),
+        (json!({"status": "error"}), "failed"),
+    ] {
+        let mut more = more;
+        more["where"] = json!("zellij:main#35");
+        sandbox.session("claude", SECOND, &more);
+        sandbox.look();
+        assert_eq!(sandbox.queue(), [pair("r1-review", reason)], "{more}");
+    }
+    assert!(sandbox.typed().is_empty());
+}
+
+#[test]
+fn the_letter_follows_a_conversation_that_has_moved() {
+    let sandbox = Sandbox::new("moved");
+    sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let written = unix_now() - 60;
+    let transcript = sandbox.path("old.jsonl");
+    let moved = json!({"type": "continued-in", "continuedInSessionId": SECOND});
+    fs::write(&transcript, format!("{moved}\n")).expect("transcript");
+    sandbox.session(
+        "claude",
+        AUTHOR,
+        &json!({"transcript": transcript, "ended": true}),
+    );
+    sandbox.turn("claude", AUTHOR, written - 100, written + 10);
+    let elsewhere = json!({"where": "zellij:main#35", "branch": "feat/y",
+                           "cwd": sandbox.copy("copy", "feat/y")});
+    sandbox.session("claude", SECOND, &elsewhere);
+    let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    sandbox.look();
+    let expected = sandbox.sentence(1, &letter).replace(AUTHOR, SECOND);
+    assert_eq!(sandbox.typed(), [expected]);
+}
+
+#[test]
 fn of_several_writers_the_one_on_the_branch_is_woken() {
     let sandbox = Sandbox::new("writers");
     sandbox.letter("r1-request", "fathom", "", "Please review.");
@@ -988,20 +1267,20 @@ fn of_several_writers_the_one_on_the_branch_is_woken() {
     sandbox.letter("r2-review", "adrian", "changes", "Please fix F2.");
     sandbox.look();
     assert_eq!(sandbox.queue(), [pair("r2-review", "several")]);
-    // One of them is closed, and it may have been the writer: the other is not woken.
-    sandbox.session(
-        "claude",
-        AUTHOR,
-        &json!({"ended": true, "branch": "feat/y", "cwd": copy}),
-    );
+    // One of them is closed, and it may have been the writer. Neither the other one is woken
+    // nor a session on the branch that has written nothing.
+    let closed = json!({"ended": true, "branch": "feat/y", "cwd": copy});
+    sandbox.session("claude", AUTHOR, &closed);
     sandbox.look();
-    assert!(sandbox.queue().is_empty());
+    assert_eq!(sandbox.queue(), [pair("r2-review", "several")]);
+    let third = "0c1d2e3f-0000-4000-8000-0000000000f6";
+    sandbox.session("claude", third, &json!({"where": "zellij:main#36"}));
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r2-review", "several")]);
     assert_eq!(sandbox.typed().len(), 1);
     let notes = sandbox.notes(1);
     assert!(
-        notes
-            .iter()
-            .any(|note| note.contains("has no author to wake")),
+        notes.len() == 1 && notes[0].contains("several sessions may be the author's"),
         "{notes:?}"
     );
 }
@@ -1014,6 +1293,9 @@ fn when_the_writer_is_closed_the_branch_decides() {
     let closed = json!({"ended": true, "where": "zellij:main#35"});
     sandbox.session("claude", SECOND, &closed);
     sandbox.turn("claude", SECOND, written - 100, written + 10);
+    // Another one on the branch has just been opened: it has had no turn, so wrote nothing.
+    let fresh = json!({"status": "idle", "done_at": null, "where": "zellij:main#36"});
+    sandbox.session("claude", "0c1d2e3f-0000-4000-8000-0000000000f6", &fresh);
     let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
     sandbox.look();
     assert_eq!(sandbox.typed(), [sandbox.sentence(1, &letter)]);
@@ -1237,7 +1519,99 @@ fn nothing_is_typed_while_an_old_program_of_disp_runs() {
     assert_eq!(sandbox.typed().len(), 2);
 }
 
+/// Where there is no `/proc`: the path a program was started by may lead to another file by
+/// now, and only the file that runs tells the version.
+#[test]
+fn a_link_turned_to_a_new_version_does_not_make_the_process_new() {
+    let sandbox = Sandbox::new("no-proc");
+    let program = |version: &str| {
+        let dir = sandbox.path("versions").join(version);
+        fs::create_dir_all(&dir).expect("directory");
+        let exe = dir.join("disp");
+        fs::write(&exe, format!("#!/bin/sh\necho 'disp {version}'\n")).expect("program");
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).expect("permissions");
+        // Both were built long before the process started.
+        age_to(&exe, unix_now() - 5000);
+        exe
+    };
+    let (old, new) = (program("0.8.041"), program("0.8.043"));
+    let link = sandbox.path("panel");
+    symlink(&old, &link).expect("link");
+    let at = sandbox.dir.display();
+    // The postman itself is in the list too: `ps` is its child.
+    sandbox.program(
+        "ps",
+        &format!(
+            r#"case "$*" in
+  *comm=*) printf '%s 00:10 postman\n4242 10:00 {at}/panel\n' "$PPID" ;;
+  *) printf '%s postman run\n4242 {at}/panel watch\n' "$PPID" ;;
+esac"#
+        ),
+    );
+    let runs = |exe: &Path| {
+        let file = fs::metadata(exe).expect("program");
+        let listing = format!("p4242\nftxt\nD{:#x}\ni{}\n", file.dev(), file.ino());
+        fs::write(sandbox.path("lsof.txt"), listing).expect("listing");
+    };
+    sandbox.program("lsof", &format!("cat '{at}/lsof.txt'"));
+    runs(&old);
+    sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    let look = || {
+        let mut command = sandbox.postman(&["run", "--once"]);
+        assert!(
+            sandbox
+                .finish(command.env("DISP_PROC", "/none"))
+                .status
+                .success()
+        );
+        sandbox.queue()
+    };
+    let waits = [pair("r1-review", "old")];
+    assert_eq!(look(), waits);
+    fs::remove_file(&link).expect("link");
+    symlink(&new, &link).expect("link");
+    assert_eq!(look(), waits, "the process has not been restarted");
+    sandbox.program("lsof", "exit 1");
+    assert_eq!(look(), waits, "nobody tells what the process runs");
+    assert!(sandbox.typed().is_empty());
+    sandbox.program("lsof", &format!("cat '{at}/lsof.txt'"));
+    runs(&new);
+    assert!(look().is_empty());
+    assert_eq!(sandbox.typed().len(), 1);
+}
+
 // The running postman.
+
+/// The postman keeps what GitHub told for a while. A letter that has waited must not go by it.
+#[test]
+fn a_letter_that_waited_is_not_typed_once_the_pull_request_is_merged() {
+    let sandbox = Sandbox::new("merged-meanwhile");
+    sandbox.say_ends_with(3);
+    sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    let _running = Running(sandbox.postman(&["run"]).spawn().expect("postman"));
+    let until = Instant::now() + Duration::from_secs(30);
+    let wait = |done: &dyn Fn() -> bool| {
+        while !done() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(&|| sandbox.queue() == [pair("r1-review", "focus")]);
+    let tried = sandbox.typed().len();
+    sandbox.pull("MERGED");
+    sandbox.say_ends_with(0);
+    wait(&|| {
+        sandbox
+            .steps()
+            .last()
+            .is_some_and(|step| step.starts_with("closed"))
+    });
+    assert_eq!(
+        sandbox.steps().last().map(String::as_str),
+        Some("closed:pull request closed")
+    );
+    assert_eq!(sandbox.typed().len(), tried);
+    assert!(sandbox.notes(2)[1].contains("the pull request is closed already"));
+}
 
 #[test]
 fn one_postman_runs_and_ends_when_asked() {

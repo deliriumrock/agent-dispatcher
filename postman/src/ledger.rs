@@ -4,7 +4,8 @@
 //! The postman keeps one log for all letters with its state, and adds every line to
 //! `deliveries.jsonl` in the task folder of the letter too, for those who work there. Both
 //! are read: a letter that has been delivered is known again when its file is copied to
-//! another folder or working copy, and when one of the logs is lost.
+//! another folder or working copy, and when one of the logs is lost. The lines of a letter
+//! are numbered, so its history reads in one order, also when one log is behind the other.
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -30,7 +31,10 @@ pub enum Step {
     Copied,
     /// The author was told of the letter. Detail: the session.
     Woken,
-    /// The owner was notified. Detail: what about.
+    /// The owner is about to be notified. Detail: what about. Without `Told` after it nobody
+    /// knows whether the notification went out, and it is sent again.
+    Telling,
+    /// The notification went out. Detail: what about.
     Told,
     /// The owner asked to deliver the letter (`postman send`), also one that had ended. Detail:
     /// the session to wake, if the owner named one.
@@ -42,6 +46,8 @@ pub enum Step {
 /// One line of the log.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
+    /// The number of the line in the history of the letter, from 1.
+    pub n: u64,
     /// When, in unix seconds.
     pub ts: i64,
     /// The file of the letter.
@@ -64,6 +70,8 @@ pub struct Progress {
     pub copied: bool,
     /// Its author was told.
     pub woken: bool,
+    /// What the owner was to be notified about.
+    pub telling: BTreeSet<String>,
     /// What the owner was notified about.
     pub told: BTreeSet<String>,
     /// The owner asked to deliver it, to this session if it is not empty.
@@ -101,18 +109,28 @@ impl Ledger {
 
     /// What was done with the letter whose digest is `sha256`.
     pub fn progress(&self, sha256: &str) -> Progress {
+        let mut history: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.sha256 == sha256)
+            .collect();
+        history.sort_by_key(|entry| (entry.n, entry.ts));
         let mut progress = Progress::default();
-        for entry in self.entries.iter().filter(|entry| entry.sha256 == sha256) {
+        for entry in history {
             match entry.step {
                 Step::Posted => progress.posted = true,
                 Step::Copied => progress.copied = true,
                 Step::Woken => progress.woken = true,
+                Step::Telling => {
+                    progress.telling.insert(entry.detail.clone());
+                }
                 Step::Told => {
                     progress.told.insert(entry.detail.clone());
                 }
                 // What came before does not count: the owner has decided.
                 Step::Asked => {
                     progress.asked = Some(entry.detail.clone());
+                    progress.telling.clear();
                     progress.told.clear();
                     progress.closed = None;
                 }
@@ -130,15 +148,24 @@ impl Ledger {
                 && entry.sha256 != sha256
                 && match entry.step {
                     Step::Posted | Step::Copied | Step::Woken => true,
-                    Step::Told | Step::Asked => false,
+                    Step::Telling | Step::Told | Step::Asked => false,
                     Step::Closed => entry.detail == DROPPED,
                 }
         })
     }
 
     /// Adds a line to the log of the state, then to that of the task folder, if there is one
-    /// to add to. Returns once the first is on the disk, or with the error of either.
-    pub fn append(&mut self, entry: Entry, folder: Option<&Path>) -> io::Result<()> {
+    /// to add to, and gives it the next number in the history of its letter. Returns once the
+    /// first is on the disk, or with the error of either.
+    pub fn append(&mut self, mut entry: Entry, folder: Option<&Path>) -> io::Result<()> {
+        entry.n = self
+            .entries
+            .iter()
+            .filter(|other| other.sha256 == entry.sha256)
+            .map(|other| other.n)
+            .max()
+            .unwrap_or_default()
+            + 1;
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
         self.entries.push(entry);
@@ -179,6 +206,7 @@ mod tests {
 
     fn entry(letter: &str, sha256: &str, step: Step, detail: &str) -> Entry {
         Entry {
+            n: 0,
             ts: 1,
             letter: letter.to_string(),
             sha256: sha256.to_string(),
@@ -228,7 +256,11 @@ mod tests {
             assert!(a.told.contains("waits"));
             assert_eq!(log.progress("b").closed.as_deref(), Some("malformed"));
             let mut log = log.clone();
-            log.entries.push(entry("/b", "b", Step::Asked, "s"));
+            let asked = Entry {
+                n: 9,
+                ..entry("/b", "b", Step::Asked, "s")
+            };
+            log.entries.push(asked);
             let b = log.progress("b");
             assert!(b.closed.is_none() && b.told.is_empty() && b.asked.as_deref() == Some("s"));
             let changed = |letter: &str| log.knew_another(Path::new(letter), "new");
@@ -236,6 +268,48 @@ mod tests {
             // A letter that was refused is put right, and goes.
             assert!(!changed("/b") && !changed("/d"));
             assert!(!log.knew_another(Path::new("/a"), "a"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_that_is_behind_undoes_nothing() {
+        let dir = std::env::temp_dir().join(format!("postman-behind-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let folder = dir.join("task");
+        assert!(fs::create_dir_all(&folder).is_ok());
+        let (state, own) = (dir.join("all.jsonl"), folder.join(FILE));
+        let read = || {
+            let mut log = Ledger::read(&state).ok()?;
+            log.include(&folder).ok()?;
+            Some(log)
+        };
+        let Some(mut log) = read() else {
+            panic!("no log is an empty one");
+        };
+        assert!(
+            log.append(entry("/a", "a", Step::Asked, ""), Some(&folder))
+                .is_ok()
+        );
+        let behind = fs::read(&own).unwrap_or_default();
+        assert!(
+            log.append(entry("/a", "a", Step::Closed, DROPPED), Some(&folder))
+                .is_ok()
+        );
+        let whole = fs::read(&own).unwrap_or_default();
+        // Either log may have missed the last line.
+        for (first, second) in [(&whole, &behind), (&behind, &whole)] {
+            assert!(fs::write(&state, first).is_ok() && fs::write(&own, second).is_ok());
+            let Some(mut log) = read() else {
+                panic!("the logs read");
+            };
+            assert_eq!(log.progress("a").closed.as_deref(), Some(DROPPED));
+            // What comes next comes after both.
+            assert!(
+                log.append(entry("/a", "a", Step::Asked, "s"), Some(&folder))
+                    .is_ok()
+            );
+            assert!(read().is_some_and(|log| log.progress("a").closed.is_none()));
         }
         let _ = fs::remove_dir_all(&dir);
     }

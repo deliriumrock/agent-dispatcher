@@ -31,6 +31,9 @@ pub struct Pull {
     /// The branch it comes from.
     #[serde(rename = "headRefName")]
     pub branch: String,
+    /// The commit at its head, all 40 digits.
+    #[serde(rename = "headRefOid")]
+    pub head: String,
     /// The comments on it.
     comments: Vec<Comment>,
 }
@@ -91,16 +94,17 @@ impl Outside {
         emit(&format!("{time}  {would}{}\n", oneline(text)));
     }
 
-    /// Notifies the owner the way disp does. `title` stays on this machine.
-    pub fn notify(&self, text: &str, title: &str) {
-        self.tell(&format!("notify: {text} — {title}"));
-        if !self.dry {
-            let note = Note {
-                text: format!("postman: {text}"),
-                title: title.to_string(),
-            };
-            notify::send(&note, &self.settings);
-        }
+    /// Notifies the owner the way disp does. `title` stays on this machine. Returns whether
+    /// the notification went out.
+    pub fn notify(&self, text: &str, title: &str) -> bool {
+        let note = Note {
+            text: format!("postman: {text}"),
+            title: title.to_string(),
+        };
+        let sent = self.dry || notify::deliver(&note, &self.settings);
+        let what = if sent { "notify" } else { "could not notify" };
+        self.tell(&format!("{what}: {text} — {title}"));
+        sent
     }
 
     /// The pull request `number` of the repository in `top`. `None` when GitHub, or `gh`,
@@ -113,7 +117,7 @@ impl Outside {
             "view",
             &number,
             "--json",
-            "state,headRefName,comments",
+            "state,headRefName,headRefOid,comments",
         ]);
         let answer = run_until(&mut command, Instant::now() + GITHUB_WAIT).ok()?;
         serde_json::from_str(&answer).ok()

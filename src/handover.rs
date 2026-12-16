@@ -66,8 +66,13 @@ fn close(store: &Store, file: &Path, seen: &Session, now: i64) -> bool {
 /// The record may not say so yet, as it is closed only by the next sweep, or not at all:
 /// the sweep leaves a session alone that a person has accepted.
 pub fn moved(session: &Session) -> bool {
-    transcript(session)
-        .is_some_and(|transcript| detect::claude_continued_in(Path::new(transcript)).is_some())
+    successor(session).is_some()
+}
+
+/// The identifier of the session in which the conversation of `session` goes on, as the end of
+/// its transcript tells.
+pub fn successor(session: &Session) -> Option<String> {
+    detect::claude_continued_in(Path::new(transcript(session)?))
 }
 
 /// The transcript of a Claude Code session in the list, which the sweep looks through.
