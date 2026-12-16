@@ -3,7 +3,7 @@
 //!
 //! An agent that has finished its turn leaves a letter in a task folder of its project: it
 //! asks for a review, reviews, or answers a review. The postman posts the letter to the pull
-//! request, wakes the author of the pull request when a review asks for changes, and brings
+//! request, wakes the author of the pull request to answer a review or to merge, and brings
 //! everything else to the owner. It never merges, pushes or answers a permission request,
 //! and what it tells an agent is a sentence of its own with the path of the letter.
 

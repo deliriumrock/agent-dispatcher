@@ -10,6 +10,7 @@ use disp::model::Session;
 
 use crate::config::Config;
 use crate::container::Containers;
+use crate::letter::Found;
 use crate::repository::{Place, Repositories, Repository, main_copy, name_of};
 
 /// What git and the container engine told about directories.
@@ -19,30 +20,43 @@ pub struct Places {
     containers: Containers,
 }
 
+impl Places {
+    /// Lets git be asked anew.
+    pub fn forget(&self) {
+        self.repositories.forget();
+    }
+}
+
+/// The roots of the working copies that have task folders, by the main working copy of each.
+pub type Mailboxes = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
+
 /// A repository with a mailbox: all its clones on this machine together.
 #[derive(Clone)]
 pub struct Project {
-    /// The root of a main working copy: `gh` runs there.
+    /// What tells its repository from others. `None`: git does not tell now, and nobody knows
+    /// which one it is.
+    pub id: Option<String>,
+    /// Where `gh` is run: where the address is that its pull requests are at.
     pub top: PathBuf,
-    /// The name of that directory.
+    /// The name of the directory it is in.
     pub name: String,
     /// The roots of the working copies that have task folders.
     pub boxes: BTreeSet<PathBuf>,
-    /// What git tells of it. `None`: nothing now, and nobody knows which one it is.
-    repository: Option<Repository>,
+    /// The root of one of its main working copies.
+    copy: PathBuf,
     places: Rc<Places>,
 }
 
-/// The projects the sessions of disp run in, closed ones too, and those named in the
-/// settings. Only repositories with task folders count, and none the settings skip.
-pub fn known(rows: &[Row], config: &Config, places: &Rc<Places>) -> Vec<Project> {
+/// The mailboxes of the projects the sessions of disp run in, closed ones too, and of those
+/// named in the settings.
+pub fn mailboxes(rows: &[Row], config: &Config) -> Mailboxes {
     let dirs = rows
         .iter()
         .map(|row| &row.session)
         .filter(|session| session.container.is_none())
         .flat_map(recorded)
         .chain(config.projects.iter().cloned());
-    let mut boxes: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut boxes = Mailboxes::new();
     for dir in dirs {
         let Some(copy) = detect::git_toplevel(&dir) else {
             continue;
@@ -54,50 +68,67 @@ pub fn known(rows: &[Row], config: &Config, places: &Rc<Places>) -> Vec<Project>
             }
         }
     }
-    // Clones of one repository have one set of pull requests, and so one mailbox.
-    let mut found: BTreeMap<String, Project> = BTreeMap::new();
+    boxes
+}
+
+/// Whether the settings skip the directory with the root `top`, by its name.
+pub fn is_skipped(top: &Path, config: &Config) -> bool {
+    config.skip.contains(&base_name(&top.to_string_lossy()))
+}
+
+/// The projects the mailboxes belong to: the clones of one repository have one set of pull
+/// requests, and so one mailbox. Those come first of which an address is known: a letter that
+/// was copied elsewhere goes out from there. None the settings skip, by the name of any of its
+/// directories or of the repository.
+pub fn known(boxes: Mailboxes, config: &Config, places: &Rc<Places>) -> Vec<Project> {
+    let mut found: BTreeMap<(u8, String), (u8, Project)> = BTreeMap::new();
     let mut skipped = BTreeSet::new();
     for (top, boxes) in boxes {
         let repository = places.repositories.of(&top);
-        let id = match &repository {
-            Some(repository) => repository.id(),
-            None => top.to_string_lossy().into_owned(),
+        let pulls_at = repository.as_ref().and_then(Repository::pulls_at);
+        let (id, order) = match &repository {
+            Some(repository) => (repository.id(), u8::from(pulls_at.is_none())),
+            None => (top.to_string_lossy().into_owned(), 2),
         };
-        let name = base_name(&top.to_string_lossy());
-        if [name.as_str(), name_of(&id)]
-            .iter()
-            .any(|name| config.skip.iter().any(|skip| skip == name))
-        {
-            skipped.insert(id.clone());
+        let key = (order, id.clone());
+        if is_skipped(&top, config) || config.skip.iter().any(|skip| skip == name_of(&id)) {
+            skipped.insert(key.clone());
         }
-        let named_as_it = |name: &str| name.to_lowercase() == name_of(&id);
-        match found.get_mut(&id) {
-            Some(project) => {
-                project.boxes.extend(boxes);
-                if named_as_it(&name) && !named_as_it(&project.name) {
-                    (project.top, project.name) = (top, name);
-                }
-            }
-            None => {
-                let project = Project {
-                    top,
-                    name,
-                    boxes,
-                    repository,
-                    places: Rc::clone(places),
-                };
-                found.insert(id, project);
-            }
+        // It is called by the directory that has the name of the repository, or else by one
+        // that has its address, not by a clone of that one.
+        let name = base_name(&top.to_string_lossy());
+        let fits = if name.to_lowercase() == name_of(&id) {
+            2
+        } else {
+            u8::from(pulls_at == Some(top.as_path()))
+        };
+        let project = Project {
+            id: repository.is_some().then_some(id),
+            top: pulls_at.unwrap_or(&top).to_path_buf(),
+            name,
+            boxes: boxes.clone(),
+            copy: top,
+            places: Rc::clone(places),
+        };
+        let (best, known) = found.entry(key).or_insert((fits, project.clone()));
+        known.boxes.extend(boxes);
+        if fits > *best {
+            *best = fits;
+            known.name = project.name;
         }
     }
-    found.retain(|id, _| !skipped.contains(id));
-    found.into_values().collect()
+    found.retain(|key, _| !skipped.contains(key));
+    found.into_values().map(|(_, project)| project).collect()
 }
 
 impl Project {
-    /// What tells its repository from others. `None` when git does not tell.
-    pub fn id(&self) -> Option<String> {
-        self.repository.as_ref().map(Repository::id)
+    /// Takes the letters in the mailboxes of this project out of `all`, in the same order.
+    pub fn take_letters(&self, all: &mut Vec<Found>) -> Vec<Found> {
+        let (own, others) = std::mem::take(all)
+            .into_iter()
+            .partition(|found| self.boxes.contains(&found.top));
+        *all = others;
+        own
     }
 
     /// Whether the session works in this project. Reviews are done in fresh clones, so the
@@ -124,11 +155,11 @@ impl Project {
     /// The same for a directory of this machine.
     fn place_of(&self, dir: &Path) -> Place {
         let all = &self.places.repositories;
-        let theirs = detect::git_toplevel(dir).and_then(|copy| all.of(&main_copy(&copy)));
-        let (Some(ours), Some(theirs)) = (&self.repository, theirs) else {
+        let theirs = detect::git_toplevel(dir).and_then(|copy| all.of(&copy));
+        let (Some(ours), Some(theirs)) = (all.of(&self.copy), theirs) else {
             return Place::Unknown;
         };
-        match all.place(ours, &theirs) {
+        match all.place(&ours, &theirs) {
             // What was there had perhaps a repository of its own.
             Place::Elsewhere if !dir.is_dir() => Place::Unknown,
             place => place,

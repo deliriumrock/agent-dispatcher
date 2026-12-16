@@ -11,12 +11,13 @@
 //! of a program that has been replaced since. Elsewhere `lsof` tells the file a process runs.
 //! The path `ps` tells is the one it was started by: that may lead to another file by now, or
 //! nowhere. A file tells the version only when the process runs this very one, and a process
-//! whose file nobody tells may be any program.
+//! whose file nobody tells may be any program: the libraries `lsof` tells of do not stand in for
+//! it.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, File};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,6 +37,9 @@ const DELETED: &str = " (deleted)";
 /// rights of its own, as `ssh-agent` does, and no program of disp has. In `/proc` such a
 /// process is passed over too.
 const HIDDEN: &str = " (readlink: Permission denied)";
+
+/// What macOS writes at the beginning of a program, unlike a library (`MH_EXECUTE`).
+const MACH_PROGRAM: u32 = 2;
 
 /// How many links are followed, as in the system itself.
 const LINKS: usize = 40;
@@ -208,7 +212,15 @@ fn from_ps() -> Result<Vec<Program>> {
         return Err(unknown());
     }
     let untold = |files: &HashMap<u32, Vec<RunningFile>>| -> Vec<u32> {
-        pids(&listing).filter(|pid| !is_told(files, *pid)).collect()
+        listing
+            .lines()
+            .filter_map(read_process)
+            .filter(|(pid, _, started_as)| {
+                let files = files.get(pid).map_or(&[][..], Vec::as_slice);
+                !files.iter().any(|file| tells_program(file, started_as))
+            })
+            .map(|(pid, ..)| pid)
+            .collect()
     };
     // Those that `lsof` left out may have ended before it came to them.
     let mut untellable = HashSet::new();
@@ -239,13 +251,85 @@ fn running(listing: &str) -> impl Iterator<Item = u32> {
     })
 }
 
-/// Whether `lsof` tells enough of the process: the file it runs, or that it is hidden.
-fn is_told(files: &HashMap<u32, Vec<RunningFile>>, pid: u32) -> bool {
-    files.get(&pid).is_some_and(|files| {
-        files.iter().any(|file| {
-            (file.path.is_absolute() && file.number.is_some())
-                || file.path.to_string_lossy().ends_with(HIDDEN)
-        })
+/// A line `<pid> <time since the start> <program>` of a listing of `ps`. A process may have been
+/// started without a name.
+fn read_process(line: &str) -> Option<(u32, String, String)> {
+    let (pid, rest) = first_word(line)?;
+    let (elapsed, started_as) = first_word(&rest).unwrap_or((rest, String::new()));
+    Some((pid.parse().ok()?, elapsed, started_as))
+}
+
+/// The first word of a line and the rest of it, which may have blanks.
+fn first_word(line: &str) -> Option<(String, String)> {
+    let (first, rest) = line.trim().split_once(char::is_whitespace)?;
+    Some((first.to_string(), rest.trim_start().to_string()))
+}
+
+/// Whether `file` tells which program a process runs that was started as `started_as`, or that
+/// the system hides it. The libraries and the data of the process may be listed and its program
+/// not, as when the program has been replaced since: then nobody knows what runs.
+fn tells_program(file: &RunningFile, started_as: &str) -> bool {
+    let path = file.path.to_string_lossy();
+    if path.ends_with(HIDDEN) {
+        return true;
+    }
+    if !file.path.is_absolute() || file.number.is_none() {
+        return false;
+    }
+    let name = base_name(&without_mark(&file.path).to_string_lossy());
+    // A login shell is started with a dash before its name.
+    let started_as = base_name(started_as.strip_prefix('-').unwrap_or(started_as));
+    // Linux tells only of the program itself that it is gone.
+    path.ends_with(DELETED)
+        || PROGRAMS.contains(&name.as_str())
+        || name == started_as
+        // What has been put in its place since is of the same sort.
+        || is_program(&file.path).unwrap_or_else(|| is_named_as_program(&file.path))
+}
+
+/// Whether a file that is gone was a program by its name. Programs that update themselves remove
+/// the version that still runs, and those are called `node`, `python3.14` or `2.1.346`. Libraries
+/// and data have an extension of letters, or lie in a framework.
+fn is_named_as_program(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let name = base_name(&text);
+    let extension = path.extension().map(|it| it.to_string_lossy());
+    let is_word = |it: &str| !it.is_empty() && it.chars().all(char::is_alphabetic);
+    !extension.is_some_and(|it| is_word(&it))
+        && !name.contains(".so.")
+        && (!text.contains(".framework/") || text.contains(".app/Contents/MacOS/"))
+}
+
+/// Whether the file is a program by the way it begins, and not a library or data. `None` when it
+/// cannot be read. macOS lists all that a process has mapped to run, and tells in each file what
+/// it is. Linux lists only the program, but its libraries begin as programs do, so their names
+/// count.
+fn is_program(path: &Path) -> Option<bool> {
+    // Opening a pipe would wait for somebody to write into it.
+    fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
+    let file = File::open(path).ok()?;
+    let read = |at: u64| {
+        let mut bytes = [0; 4];
+        file.read_exact_at(&mut bytes, at).map(|()| bytes).ok()
+    };
+    let is_mach = |at: u64| {
+        matches!(read(at), Some([0xce | 0xcf, 0xfa, 0xed, 0xfe]))
+            && read(at + 12).map(u32::from_le_bytes) == Some(MACH_PROGRAM)
+    };
+    Some(match read(0) {
+        Some([0x7f, b'E', b'L', b'F']) => {
+            let name = base_name(&path.to_string_lossy());
+            !name.ends_with(".so") && !name.contains(".so.")
+        }
+        // The same program for several processors: the first one tells what all are.
+        Some([0xca, 0xfe, 0xba, 0xbe]) => {
+            read(16).is_some_and(|at| is_mach(u32::from_be_bytes(at).into()))
+        }
+        Some([0xca, 0xfe, 0xba, 0xbf]) => read(16).zip(read(20)).is_some_and(|(high, low)| {
+            let half = |bytes| u64::from(u32::from_be_bytes(bytes));
+            is_mach(half(high) << 32 | half(low))
+        }),
+        _ => is_mach(0),
     })
 }
 
@@ -382,17 +466,10 @@ fn read_ps(
     unknown: &HashSet<u32>,
     now: SystemTime,
 ) -> Vec<Program> {
-    let field = |line: &str| {
-        let line = line.trim();
-        let (first, rest) = line.split_once(char::is_whitespace)?;
-        Some((first.to_string(), rest.trim_start().to_string()))
-    };
     listing
         .lines()
         .filter_map(|line| {
-            let (pid, rest) = field(line)?;
-            let (elapsed, started_as) = field(&rest)?;
-            let pid: u32 = pid.parse().ok()?;
+            let (pid, elapsed, started_as) = read_process(line)?;
             let runs = files.get(&pid).map_or(&[][..], Vec::as_slice);
             // A link with another name leads to the program, if it is still there.
             let path = PathBuf::from(&started_as);
@@ -413,7 +490,7 @@ fn read_ps(
                 .or_else(|| may_be_any().then(|| base_name(&started_as)))?;
             let command = commands
                 .lines()
-                .filter_map(field)
+                .filter_map(first_word)
                 .find_map(|(at, command)| (at == pid.to_string()).then_some(command))
                 .unwrap_or_default();
             let exe = paths()
@@ -654,6 +731,12 @@ mod tests {
         );
         assert_eq!((files[1].device, files[1].number), (None, None));
         assert!(found.contains_key(&31) && read_lsof("ftxt\nn/lib\n").is_empty());
+        let is_told = |found: &HashMap<u32, Vec<RunningFile>>, pid: u32| {
+            let files = found.get(&pid).map_or(&[][..], Vec::as_slice);
+            files
+                .iter()
+                .any(|file| tells_program(file, "/gone/my disp"))
+        };
         assert!(is_told(&found, 30) && !is_told(&found, 31));
         let unread = read_lsof(
             "p32\nftxt\nn/proc/32/exe (readlink: Permission denied)\np33\np34\nftxt\n\
@@ -661,6 +744,86 @@ mod tests {
         );
         assert!(is_told(&unread, 32));
         assert!((33..36).all(|pid| !is_told(&unread, pid)));
+    }
+
+    #[test]
+    fn a_library_does_not_tell_which_program_runs() {
+        let dir = std::env::temp_dir().join(format!("disp-images-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+        // What macOS writes: the mark, the processor, its variant and what the file is.
+        let mach = |kind: u8| {
+            [
+                0xcf, 0xfa, 0xed, 0xfe, 12, 0, 0, 1, 0, 0, 0, 0, kind, 0, 0, 0,
+            ]
+        };
+        let several = |mark: u8, place: &[u8], kind: u8| {
+            let mut text = vec![0xca, 0xfe, 0xba, mark, 0, 0, 0, 1, 1, 0, 0, 12, 0, 0, 0, 0];
+            text.extend(place);
+            text.resize(64, 0);
+            text.extend(mach(kind));
+            text
+        };
+        let (near, far) = ([0, 0, 0, 64], [0, 0, 0, 0, 0, 0, 0, 64]);
+        let elf = b"\x7fELF\x02\x01\x01".to_vec();
+        for (name, text, expected) in [
+            ("tool", mach(2).to_vec(), true),
+            ("libtool.dylib", mach(6).to_vec(), false),
+            ("dyld", mach(7).to_vec(), false),
+            ("both", several(0xbe, &near, 2), true),
+            ("both-far", several(0xbf, &far, 2), true),
+            ("Tool Framework", several(0xbe, &near, 6), false),
+            ("far-framework", several(0xbf, &far, 6), false),
+            ("App.class", several(0xbe, &[0, 1, 0, 0], 2), false),
+            ("linux", elf.clone(), true),
+            ("libc.so.6", elf.clone(), false),
+            ("plugin.so", elf, false),
+            ("icudt.dat", b"data".to_vec(), false),
+            ("empty", Vec::new(), false),
+        ] {
+            let path = dir.join(name);
+            assert!(fs::write(&path, text).is_ok());
+            assert_eq!(is_program(&path), Some(expected), "{name}");
+            let mut file = RunningFile {
+                number: Some(7),
+                device: None,
+                path,
+            };
+            assert_eq!(tells_program(&file, "/gone/panel"), expected, "{name}");
+            // Whatever it is, the process was started by it.
+            assert!(tells_program(&file, &format!("/gone/{name}")), "{name}");
+            assert!(tells_program(&file, &format!("-{name}")), "{name}");
+            // Nobody tells which file it is.
+            file.number = None;
+            assert!(!tells_program(&file, &format!("/gone/{name}")), "{name}");
+        }
+        assert_eq!(is_program(&dir), None);
+        // Files that are gone.
+        for (path, expected) in [
+            ("opt/node", true),
+            ("opt/python3.14", true),
+            ("claude/versions/2.1.346", true),
+            (
+                "Python.framework/Versions/3.14/Python.app/Contents/MacOS/Python",
+                true,
+            ),
+            ("My Apps/disp", true),
+            ("opt/libc.so.6 (deleted)", true),
+            ("usr/lib/libSystem.B.dylib", false),
+            ("usr/lib/libc.so.6", false),
+            ("usr/lib/plugin.so", false),
+            ("usr/share/icudt.dat", false),
+            ("Tool.framework/Versions/A/Tool", false),
+        ] {
+            let file = RunningFile {
+                number: Some(7),
+                device: None,
+                path: dir.join("gone").join(path),
+            };
+            assert_eq!(is_program(&file.path), None);
+            assert_eq!(tells_program(&file, "panel"), expected, "{path}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -698,6 +861,13 @@ mod tests {
         let listing = "  30 Ss\n  31 Z+\n 320 R\n?\n";
         assert_eq!(running(listing).collect::<Vec<_>>(), [30, 320]);
         assert_eq!(pids(listing).collect::<Vec<_>>(), [30, 31, 320]);
+        let process = |line| read_process(line).map(|(pid, _, started_as)| (pid, started_as));
+        assert_eq!(
+            process("  30 01-00:00:00 /a b/c "),
+            Some((30, "/a b/c".to_string()))
+        );
+        assert_eq!(process("30 00:07 "), Some((30, String::new())));
+        assert_eq!(process("30"), None);
     }
 
     #[test]

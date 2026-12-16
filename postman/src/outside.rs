@@ -31,6 +31,10 @@ pub struct Pull {
     /// The branch it comes from.
     #[serde(rename = "headRefName")]
     pub branch: String,
+    /// Its address. It is the same whichever of the addresses of a repository `gh` was given,
+    /// and no other pull request has it.
+    #[serde(default)]
+    pub url: String,
     /// The comments on it.
     comments: Vec<Comment>,
 }
@@ -114,7 +118,7 @@ impl Outside {
             "view",
             &number,
             "--json",
-            "state,headRefName,comments",
+            "state,headRefName,url,comments",
         ]);
         let answer = run_until(&mut command, Instant::now() + GITHUB_WAIT).ok()?;
         serde_json::from_str(&answer).ok()

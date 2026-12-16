@@ -261,7 +261,9 @@ pub struct Found {
     pub file: String,
     /// What its name tells.
     pub name: Name,
-    /// The digest of the file, the key of the letter in the delivery log.
+    /// What was in it.
+    pub text: Vec<u8>,
+    /// The digest of that, the key of the letter in the delivery log.
     pub sha256: String,
     /// When the letter was written: when its file was last written, or the earliest of its
     /// copies.
@@ -301,7 +303,13 @@ pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Vec<Found> {
     for item in &mut found {
         item.written = first[&item.sha256];
     }
-    found.sort_by(|a, b| {
+    sort(&mut found);
+    found
+}
+
+/// Puts the letters in the order they came.
+pub fn sort(letters: &mut [Found]) {
+    letters.sort_by(|a, b| {
         a.name
             .pr
             .cmp(&b.name.pr)
@@ -309,7 +317,6 @@ pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Vec<Found> {
             .then(a.written.cmp(&b.written))
             .then_with(|| a.path.cmp(&b.path))
     });
-    found
 }
 
 /// The entries of a directory that are not symbolic links.
@@ -349,19 +356,22 @@ fn read(top: &Path, path: PathBuf) -> Option<Found> {
         path,
         file,
         name,
-        sha256: hex(&Sha256::digest(&bytes)),
+        sha256: digest(&bytes),
+        text: bytes,
         written,
         letter,
     })
 }
 
-/// The bytes as hexadecimal digits.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        // Writing to a string does not fail.
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
+/// The digest of a file that holds `text`, in hexadecimal digits.
+pub fn digest(text: &[u8]) -> String {
+    Sha256::digest(text)
+        .iter()
+        .fold(String::new(), |mut text, byte| {
+            // Writing to a string does not fail.
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
 }
 
 /// A number without a sign, spaces or leading zeros.
