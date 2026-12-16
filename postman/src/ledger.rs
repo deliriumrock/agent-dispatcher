@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::letter::Found;
+
 /// The name of the log in a task folder.
 pub const FILE: &str = "deliveries.jsonl";
 
@@ -50,6 +52,8 @@ pub struct Entry {
     pub n: u64,
     /// When, in unix seconds.
     pub ts: i64,
+    /// The main working copy of its project.
+    pub project: String,
     /// The file of the letter.
     pub letter: String,
     /// The digest of that file.
@@ -140,12 +144,15 @@ impl Ledger {
         progress
     }
 
-    /// Whether the file `letter` went out, or was dropped, while it held something else than
-    /// now: letters are never rewritten. One that was only refused may be put right.
-    pub fn knew_another(&self, letter: &Path, sha256: &str) -> bool {
+    /// Whether the letter went out, or was dropped, while it held something else than now. It
+    /// is the same letter by the name of its file in the project with the main working copy
+    /// `project`, in whatever folder: what went out may have been a copy. One that was only
+    /// refused may be put right.
+    pub fn knew_another(&self, project: &Path, letter: &Found) -> bool {
         self.entries.iter().any(|entry| {
-            Path::new(&entry.letter) == letter
-                && entry.sha256 != sha256
+            Path::new(&entry.project) == project
+                && Path::new(&entry.letter).file_name() == letter.path.file_name()
+                && entry.sha256 != letter.sha256
                 && match entry.step {
                     Step::Posted | Step::Copied | Step::Woken => true,
                     Step::Telling | Step::Told | Step::Asked => false,
@@ -202,12 +209,16 @@ fn add(path: &Path, line: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
+    use crate::letter::{Kind, Name};
 
     fn entry(letter: &str, sha256: &str, step: Step, detail: &str) -> Entry {
         Entry {
             n: 0,
             ts: 1,
+            project: "/p".to_string(),
             letter: letter.to_string(),
             sha256: sha256.to_string(),
             step,
@@ -263,11 +274,27 @@ mod tests {
             log.entries.push(asked);
             let b = log.progress("b");
             assert!(b.closed.is_none() && b.told.is_empty() && b.asked.as_deref() == Some("s"));
-            let changed = |letter: &str| log.knew_another(Path::new(letter), "new");
+            let found = |letter: &str, sha256: &str| Found {
+                top: PathBuf::new(),
+                path: PathBuf::from(letter),
+                file: String::new(),
+                name: Name {
+                    pr: 1,
+                    round: 1,
+                    kind: Kind::Review,
+                },
+                sha256: sha256.to_string(),
+                written: SystemTime::UNIX_EPOCH,
+                letter: Err(String::new()),
+            };
+            let changed = |letter| log.knew_another(Path::new("/p"), &found(letter, "new"));
             assert!(changed("/a") && changed("/c"));
             // A letter that was refused is put right, and goes.
             assert!(!changed("/b") && !changed("/d"));
-            assert!(!log.knew_another(Path::new("/a"), "a"));
+            assert!(!log.knew_another(Path::new("/p"), &found("/a", "a")));
+            // The same letter in another folder, and another one of another project.
+            assert!(changed("/folder/a"));
+            assert!(!log.knew_another(Path::new("/q"), &found("/a", "new")));
         }
         let _ = fs::remove_dir_all(&dir);
     }

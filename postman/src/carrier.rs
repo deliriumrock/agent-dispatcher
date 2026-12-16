@@ -29,7 +29,7 @@ use crate::config::Config;
 use crate::ledger::{DROPPED, Entry, Ledger, Progress, Step};
 use crate::letter::{self, Found, Kind, Letter, Name, Verdict};
 use crate::outside::{Outside, Pull, Said};
-use crate::project::{self, Project};
+use crate::project::{self, Place, Project};
 use crate::state::{State, Waiting};
 
 /// How long a file must have been left alone before it is read as a letter.
@@ -68,7 +68,7 @@ enum Wait {
     Covered(String),
     /// The author's session has failed or hangs.
     Failed(String),
-    /// There are several sessions the letter may be for.
+    /// Nobody knows which of these sessions the letter is for.
     Several(String),
     /// Programs of disp run that may change a session unseen.
     Old(String),
@@ -143,9 +143,9 @@ impl Wait {
                 "сесії автора потрібен ти: {why}"
             ),
             Wait::Several(sessions) => tr!(
-                "several sessions may be the author's: {sessions}; choose with postman send <letter> <session>",
-                "автором может быть несколько сессий: {sessions}; выбери: postman send <письмо> <сессия>",
-                "автором може бути кілька сесій: {sessions}; вибери: postman send <лист> <сесія>"
+                "it is not clear which session is the author's: {sessions}; choose with postman send <letter> <session>",
+                "неясно, какая сессия — автор: {sessions}; выбери: postman send <письмо> <сессия>",
+                "неясно, яка сесія — автор: {sessions}; вибери: postman send <лист> <сесія>"
             ),
             Wait::Old(programs) => tr!(
                 "restart the old programs of disp first: {programs}",
@@ -419,8 +419,9 @@ impl Carrier {
 
     /// Whether the writer of the letter is done with it: a letter is the last thing an agent
     /// writes in a turn, and that turn must be over. Every session of that agent that was in a
-    /// turn when the letter was written may be the writer, so all of them must have ended it.
-    /// A session whose turn began later is at work on something else.
+    /// turn when the letter was written may be the writer, so all of them must have ended it,
+    /// wherever they work, but for those in another repository. A session whose turn began
+    /// later is at work on something else.
     fn turn_is_over(&self, case: &Case) -> bool {
         let written = unix(case.found.written);
         let writer = case
@@ -435,7 +436,7 @@ impl Carrier {
                 && !session.ended
                 && row.view != View::Lost
                 && writer.is_none_or(|writer| session.agent == writer)
-                && case.project.has(session)
+                && case.project.place(session) != Place::Elsewhere
                 && (session.turn_started.is_none_or(|began| began <= written)
                     || works_since(self.journal(), session, written))
         })
@@ -450,6 +451,16 @@ impl Carrier {
     /// Takes all the steps of the letter that can be taken.
     fn carry(&mut self, case: &mut Case) -> Result<(), Wait> {
         let found = case.found;
+        let asked = case.progress.asked.is_some();
+        // A copy made before the letter was changed holds what the writer took back.
+        let outdated = case.letters.iter().any(|other| {
+            other.file == found.file
+                && other.sha256 != found.sha256
+                && other.written > found.written
+        });
+        if outdated && !asked && !case.progress.posted {
+            return Ok(());
+        }
         let letter = match &found.letter {
             Ok(letter) => letter,
             Err(wrong) => {
@@ -461,8 +472,7 @@ impl Carrier {
                 return self.hand_over(case, "malformed", &text);
             }
         };
-        let asked = case.progress.asked.is_some();
-        if !asked && self.ledger.knew_another(&found.path, &found.sha256) {
+        if !asked && self.ledger.knew_another(&case.project.top, found) {
             let text = tr!(
                 "was changed after it had been delivered: look at it yourself",
                 "изменено после доставки: посмотри сам",
@@ -837,7 +847,7 @@ impl Carrier {
                 let agent = row.session.agent.as_str();
                 reviewer != Some(agent)
                     && author.is_none_or(|author| author == agent)
-                    && case.project.has(&row.session)
+                    && case.project.place(&row.session) != Place::Elsewhere
             })
             .collect();
         let mut writers: Vec<&Row> = match (last, author) {
@@ -851,10 +861,11 @@ impl Carrier {
         writers.sort_by(|a, b| a.path.cmp(&b.path));
         writers.dedup_by(|a, b| a.path == b.path);
         let on_branch = |row: &&Row| case.project.has_on_branch(&row.session, &pull.branch);
+        let is_here = |row: &&Row| case.project.place(&row.session) == Place::Here;
         let open: Vec<&Row> = writers.iter().copied().filter(is_open).collect();
         let candidates: Vec<&Row> = if open.iter().any(on_branch) {
             open.into_iter().filter(on_branch).collect()
-        } else if !open.is_empty() && open.len() == writers.len() {
+        } else if !open.is_empty() && open.len() == writers.len() && open.iter().all(is_here) {
             open
         } else {
             let mut others: Vec<&Row> = ours
@@ -865,7 +876,8 @@ impl Carrier {
                 .filter(on_branch)
                 .collect();
             if !open.is_empty() {
-                // The writer is one that is open or one that is closed: only the owner can tell.
+                // The writer may be one that is closed, or one of which nobody knows whether it
+                // works in this project: only the owner can tell.
                 others.extend(open);
                 return Err(several(&others));
             }
@@ -924,6 +936,7 @@ impl Carrier {
             // The log numbers it.
             n: 0,
             ts: config::now(),
+            project: case.project.top.to_string_lossy().into_owned(),
             letter: case.found.path.to_string_lossy().into_owned(),
             sha256: case.found.sha256.clone(),
             step,

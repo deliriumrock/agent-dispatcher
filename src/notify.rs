@@ -64,7 +64,9 @@ fn couriers(note: &Note, settings: &Settings) -> Vec<Courier> {
         let config = format!("url = \"https://api.telegram.org/bot{token}/sendMessage\"\n");
         let mut command = Command::new("curl");
         command
-            .args(["-sS", "--max-time", "8", "-o", "/dev/null", "-K", "-"])
+            // Without `--fail` an answer that refuses the message ends with code 0.
+            .args(["-sS", "--fail", "--max-time", "8"])
+            .args(["-o", "/dev/null", "-K", "-"])
             .arg("--data-urlencode")
             .arg(format!("chat_id={chat}"))
             .arg("--data-urlencode")

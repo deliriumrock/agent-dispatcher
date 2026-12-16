@@ -6,6 +6,8 @@
 
 use std::cell::Cell;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
@@ -53,6 +55,8 @@ impl Sandbox {
         }
         fs::create_dir_all(dir.join("repo/_docs/tasks/2026-12-14-task")).expect("mailbox");
         fs::write(dir.join("repo/.git/HEAD"), "ref: refs/heads/feat/x\n").expect("HEAD");
+        let origin = "[remote \"origin\"]\n\turl = git@github.com:me/repo.git\n";
+        fs::write(dir.join("repo/.git/config"), origin).expect("settings of git");
         fs::write(dir.join("conf/env"), "").expect("settings of disp");
         let dir = dir.canonicalize().expect("sandbox path");
         let sandbox = Sandbox {
@@ -248,6 +252,16 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
 
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+
+    /// A repository of its own with the origin `origin`, on the branch `feat/x`.
+    fn repository(&self, name: &str, origin: &str) -> PathBuf {
+        let top = self.path(name);
+        fs::create_dir_all(top.join(".git")).expect("repository");
+        fs::write(top.join(".git/HEAD"), "ref: refs/heads/feat/x\n").expect("HEAD");
+        let config = format!("[remote \"origin\"]\n\turl = {origin}\n");
+        fs::write(top.join(".git/config"), config).expect("settings of git");
+        top
     }
 
     /// The bodies of the comments on the pull request.
@@ -507,6 +521,54 @@ fn two_letters_of_one_kind_round_and_commit_are_both_posted() {
 }
 
 #[test]
+fn a_letter_changed_beside_its_copy_is_still_the_same_letter() {
+    let sandbox = Sandbox::new("changed-copy");
+    let copied_to = sandbox.path("repo/_docs/tasks/2026-12-01-other");
+    fs::create_dir_all(&copied_to).expect("another folder");
+    let change = |letter: &Path, age: i64| {
+        let text = fs::read_to_string(letter).expect("letter");
+        fs::write(letter, text.replace("review.", "review again.")).expect("letter");
+        age_to(letter, unix_now() - age);
+    };
+    // The copy comes first and is the one that is posted.
+    let first = sandbox.letter("r1-request", "fathom", "", "Please review.");
+    fs::copy(&first, copied_to.join(first.file_name().expect("name"))).expect("a copy");
+    age_to(
+        &copied_to.join(first.file_name().expect("name")),
+        unix_now() - 30,
+    );
+    sandbox.look();
+    change(&first, 20);
+    sandbox.look();
+    sandbox.look();
+    assert_eq!(sandbox.comments().len(), 1);
+    let notes = sandbox.notes(2);
+    assert!(
+        notes.len() == 2 && notes[1].contains("was changed after it had been delivered"),
+        "{notes:?}"
+    );
+    // Changed before it was posted, it goes as it is now, and the old copy does not.
+    let second = sandbox.letter("r2-request", "fathom", "", "Please review.");
+    fs::copy(&second, copied_to.join(second.file_name().expect("name"))).expect("a copy");
+    age_to(
+        &copied_to.join(second.file_name().expect("name")),
+        unix_now() - 30,
+    );
+    change(&second, 20);
+    sandbox.look();
+    sandbox.look();
+    let comments = sandbox.comments();
+    assert_eq!(comments.len(), 2, "{comments:?}");
+    assert!(comments[1].contains("Please review again."));
+    let notes = sandbox.notes(3);
+    assert!(
+        notes.len() == 3 && notes[2].contains("Request r2 waits for a review"),
+        "{notes:?}"
+    );
+    assert!(sandbox.queue().is_empty());
+}
+
+#[test]
 fn a_comment_github_did_not_confirm_is_looked_for_first() {
     let sandbox = Sandbox::new("unsure");
     sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
@@ -619,6 +681,38 @@ fn the_end_of_another_turn_does_not_release_a_letter() {
     assert!(sandbox.comments().is_empty() && sandbox.typed().is_empty());
     sandbox.session("codex", REVIEWER, &json!({"where": "zellij:main#32"}));
     sandbox.look();
+    assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (1, 1));
+}
+
+/// Reviews are done in fresh clones, which are deleted at the end.
+#[test]
+fn a_reviewer_in_a_clone_must_finish_too() {
+    let sandbox = Sandbox::new("clone-reviewer");
+    let now = unix_now();
+    let project = sandbox.path("repo").to_string_lossy().into_owned();
+    let from_here = sandbox.repository("clone", &project);
+    let from_github = sandbox.repository("fresh", "https://github.com/me/repo");
+    let another = sandbox.repository("another", "git@github.com:me/another.git");
+    sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    let works_in = |dir: &Path| {
+        let record = json!({"status": "working", "where": "zellij:main#32", "done_at": null,
+                            "turn_started": now - 200, "updated": now, "cwd": dir});
+        sandbox.session("codex", REVIEWER, &record);
+        sandbox.look();
+        sandbox.queue()
+    };
+    let gone = sandbox.path("deleted/clone");
+    for dir in [&from_here, &from_github, &gone] {
+        assert_eq!(
+            works_in(dir),
+            [pair("r1-review", "writing")],
+            "{}",
+            dir.display()
+        );
+    }
+    assert!(sandbox.comments().is_empty() && sandbox.typed().is_empty());
+    // At work on another project, it has not written this letter.
+    assert!(works_in(&another).is_empty());
     assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (1, 1));
 }
 
@@ -1014,6 +1108,62 @@ fn a_notification_that_did_not_go_out_is_sent_again() {
     assert_eq!(sandbox.comments().len(), 1);
 }
 
+/// The real `curl`, sent to a server of the test instead of Telegram.
+#[test]
+fn a_message_telegram_refuses_is_sent_again() {
+    let sandbox = Sandbox::new("refused");
+    let server = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let port = server.local_addr().expect("its address").port();
+    let answers = ["429 Too Many Requests", "200 OK"];
+    let served = thread::spawn(move || {
+        answers.map(|answer| {
+            let (mut client, _) = server.accept().expect("a request");
+            let mut request = Vec::new();
+            let mut part = [0; 4096];
+            while !String::from_utf8_lossy(&request).contains("text=") {
+                match client.read(&mut part) {
+                    Ok(count) if count > 0 => request.extend_from_slice(&part[..count]),
+                    _ => break,
+                }
+            }
+            let answer =
+                format!("HTTP/1.1 {answer}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+            client.write_all(answer.as_bytes()).expect("an answer");
+            String::from_utf8_lossy(&request).into_owned()
+        })
+    });
+    sandbox.program(
+        "curl",
+        &format!(
+            r#"PATH="${{PATH#*:}}"
+sed 's|https://api.telegram.org|http://127.0.0.1:{port}|' | curl --noproxy '*' "$@""#
+        ),
+    );
+    sandbox.letter("r1-review", "adrian", "stop", "The frame is wrong.");
+    let look = || {
+        let mut command = sandbox.postman(&["run", "--once"]);
+        command.env_remove("DISP_NOTIFY_CMD");
+        command
+            .env("DISP_TG_TOKEN", "token")
+            .env("DISP_TG_CHAT", "1");
+        assert!(sandbox.finish(&mut command).status.success());
+        sandbox.queue()
+    };
+    assert_eq!(look(), [pair("r1-review", "owner")]);
+    assert!(!sandbox.steps().iter().any(|step| step.starts_with("told")));
+    assert!(look().is_empty());
+    assert_eq!(
+        sandbox.steps().last().map(String::as_str),
+        Some("closed:stop")
+    );
+    for request in served.join().expect("both requests") {
+        assert!(
+            request.starts_with("POST /bottoken/sendMessage"),
+            "{request}"
+        );
+    }
+}
+
 #[test]
 fn what_was_not_typed_is_not_told_as_typed_later() {
     let sandbox = Sandbox::new("unheard-impossible");
@@ -1225,6 +1375,33 @@ fn a_letter_does_not_go_to_another_session_when_the_writer_is_covered() {
 }
 
 #[test]
+fn a_writer_in_a_clone_is_the_author_and_one_nobody_can_place_may_be() {
+    let sandbox = Sandbox::new("clone-writer");
+    sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let written = unix_now() - 60;
+    let project = sandbox.path("repo").to_string_lossy().into_owned();
+    let clone = sandbox.repository("clone", &project);
+    fs::write(clone.join(".git/HEAD"), "ref: refs/heads/feat/y\n").expect("HEAD");
+    let writer = |dir: &Path| {
+        let record = json!({"where": "zellij:main#35", "branch": "feat/y", "cwd": dir});
+        sandbox.session("claude", SECOND, &record);
+    };
+    sandbox.turn("claude", SECOND, written - 100, written + 10);
+    // Another session is on the branch of the pull request, and has not written the letter.
+    writer(&sandbox.path("outside"));
+    let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "several")]);
+    assert!(sandbox.typed().is_empty());
+    let notes = sandbox.notes(1);
+    assert!(notes.len() == 1 && notes[0].contains("0000e5"), "{notes:?}");
+    writer(&clone);
+    sandbox.look();
+    let expected = sandbox.sentence(1, &letter).replace(AUTHOR, SECOND);
+    assert_eq!(sandbox.typed(), [expected]);
+}
+
+#[test]
 fn a_letter_waits_for_a_writer_that_works_or_is_lost() {
     let sandbox = Sandbox::new("writer-busy");
     sandbox.letter("r1-request", "fathom", "", "Please review.");
@@ -1304,7 +1481,7 @@ fn of_several_writers_the_one_on_the_branch_is_woken() {
     assert_eq!(sandbox.typed().len(), 1);
     let notes = sandbox.notes(1);
     assert!(
-        notes.len() == 1 && notes[0].contains("several sessions may be the author's"),
+        notes.len() == 1 && notes[0].contains("not clear which session is the author's"),
         "{notes:?}"
     );
 }
@@ -1578,10 +1755,15 @@ esac"#
     );
     let runs = |exe: &Path| {
         let file = fs::metadata(exe).expect("program");
-        let listing = format!("p4242\nftxt\nD{:#x}\ni{}\n", file.dev(), file.ino());
+        let (device, number) = (file.dev(), file.ino());
+        let path = exe.display();
+        let listing = format!("p4242\nftxt\nD{device:#x}\ni{number}\nn{path}\n");
         fs::write(sandbox.path("lsof.txt"), listing).expect("listing");
     };
-    sandbox.program("lsof", &format!("cat '{at}/lsof.txt'"));
+    // Like the real one, it ends with an error although it has told everything.
+    let lsof =
+        format!("printf 'p%s\\nftxt\\nn/opt/postman\\n' \"$PPID\"; cat '{at}/lsof.txt'; exit 1");
+    sandbox.program("lsof", &lsof);
     runs(&old);
     sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
     let look = || {
@@ -1599,10 +1781,12 @@ esac"#
     fs::remove_file(&link).expect("link");
     symlink(&new, &link).expect("link");
     assert_eq!(look(), waits, "the process has not been restarted");
+    fs::remove_file(&link).expect("link");
+    assert_eq!(look(), waits, "it runs on without the link");
     sandbox.program("lsof", "exit 1");
     assert_eq!(look(), waits, "nobody tells what the process runs");
     assert!(sandbox.typed().is_empty());
-    sandbox.program("lsof", &format!("cat '{at}/lsof.txt'"));
+    sandbox.program("lsof", &lsof);
     runs(&new);
     assert!(look().is_empty());
     assert_eq!(sandbox.typed().len(), 1);

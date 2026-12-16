@@ -5,7 +5,7 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -745,6 +745,19 @@ pub enum Unanswered {
 /// Runs `command` as [`run_with_timeout`] does, until `deadline` instead of for
 /// `ZELLIJ_TIMEOUT`, and tells a command that failed from one that was late.
 pub fn run_until(command: &mut Command, deadline: Instant) -> Result<String, Unanswered> {
+    let (status, output) = run_to_end(command, deadline)?;
+    if !status.success() {
+        return Err(Unanswered::Failed);
+    }
+    Ok(output)
+}
+
+/// Runs `command` until `deadline` and returns how it ended and what it wrote, for a command
+/// whose text is good whatever its exit code.
+pub fn run_to_end(
+    command: &mut Command,
+    deadline: Instant,
+) -> Result<(ExitStatus, String), Unanswered> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -783,10 +796,8 @@ pub fn run_until(command: &mut Command, deadline: Instant) -> Result<String, Una
             }
         }
     };
-    if !status.success() {
-        return Err(Unanswered::Failed);
-    }
-    String::from_utf8(output).map_err(|_| Unanswered::Failed)
+    let output = String::from_utf8(output).map_err(|_| Unanswered::Failed)?;
+    Ok((status, output))
 }
 
 /// How long [`run_with_timeout`] waits for output before it looks whether the command
