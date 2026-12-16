@@ -612,48 +612,26 @@ impl Carrier {
         };
         // The owner who asked for the letter has decided.
         if case.progress.asked.is_none() {
-            let said = verdict.name();
             match verdict {
-                Verdict::Ready => {
-                    // Only what was reviewed may be merged on this word.
-                    let now = self.ask(case)?;
-                    if !now.is_open() {
-                        return self.close(case, letter);
-                    }
-                    if now.head != letter.commit {
-                        let (read, head) = (short(&letter.commit), short(&now.head));
-                        let text = tr!(
-                            "verdict {said} is about {read}, and the pull request is at {head} now: that has not been reviewed",
-                            "вердикт {said} относится к {read}, а в PR уже {head}: его ещё не проверяли",
-                            "вердикт {said} стосується {read}, а в PR уже {head}: його ще не перевіряли"
-                        );
-                        return self.hand_over(case, "ready for another commit", &text);
-                    }
-                    let text = tr!(
-                        "verdict {said}: you may merge",
-                        "вердикт {said}: можно сливать",
-                        "вердикт {said}: можна зливати"
-                    );
-                    return self.hand_over(case, "ready", &text);
-                }
                 Verdict::Stop => {
                     let text = tr!(
-                        "verdict {said}: you decide",
-                        "вердикт {said}: решаешь ты",
-                        "вердикт {said}: вирішуєш ти"
+                        "is for you to decide",
+                        "ждёт твоего решения",
+                        "чекає на твоє рішення"
                     );
                     return self.hand_over(case, "stop", &text);
                 }
                 Verdict::Changes if last_round => {
                     let rounds = self.config.rounds;
                     let text = tr!(
-                        "verdict {said} after {rounds} rounds: you decide",
-                        "вердикт {said} после {rounds} раундов: решаешь ты",
-                        "вердикт {said} після {rounds} раундів: вирішуєш ти"
+                        "comes after {rounds} rounds: you decide",
+                        "пришло после {rounds} раундов: решаешь ты",
+                        "надійшло після {rounds} раундів: вирішуєш ти"
                     );
                     return self.hand_over(case, "rounds", &text);
                 }
-                Verdict::Changes => {}
+                // The author answers the one and merges after the other.
+                Verdict::Changes | Verdict::Ready => {}
             }
         }
         self.wake(case, letter, pull)
@@ -662,19 +640,18 @@ impl Carrier {
     /// Ends a letter of a pull request that is not open any more. Nothing is left to do, unless
     /// a review still asks for something.
     fn close(&mut self, case: &mut Case, letter: &Letter) -> Result<(), Wait> {
-        let Some(verdict) = letter.verdict.filter(|verdict| *verdict != Verdict::Ready) else {
+        if matches!(letter.verdict, None | Some(Verdict::Ready)) {
             case.told = tr!(
                 "the pull request is closed already",
                 "PR уже закрыт",
                 "PR уже закрито"
             );
             return self.log(case, Step::Closed, "pull request closed");
-        };
-        let said = verdict.name();
+        }
         let text = tr!(
-            "verdict {said}, and the pull request is closed already",
-            "вердикт {said}, а PR уже закрыт",
-            "вердикт {said}, а PR уже закрито"
+            "has come, and the pull request is closed already",
+            "пришло, а PR уже закрыт",
+            "надійшло, а PR уже закрито"
         );
         self.hand_over(case, "pull request closed", &text)
     }
@@ -716,7 +693,7 @@ impl Carrier {
         }
         self.go_on(case)?;
         let session = author.session.session_id.clone();
-        let sentence = sentence(&letter.name, &case.found.path);
+        let sentence = sentence(letter, &case.found.path);
         self.outside.tell(&format!(
             "type to {} {} in {place}: {sentence}",
             author.session.agent, author.sid
@@ -928,8 +905,10 @@ impl Carrier {
             }
             let Name { pr, round, kind } = case.found.name;
             let (project, what) = (&case.project.name, kind.title());
+            let verdict = case.found.letter.as_ref().ok().and_then(|it| it.verdict);
+            let verdict = verdict.map_or(String::new(), |it| format!(" ({})", it.name()));
             let sent = self.outside.notify(
-                &format!("{project} PR #{pr} · {what} r{round} {text}"),
+                &format!("{project} PR #{pr} · {what} r{round}{verdict} {text}"),
                 &case.found.path.to_string_lossy(),
             );
             if !sent {
@@ -966,14 +945,23 @@ impl Carrier {
 }
 
 /// What the author is told: a sentence of the postman with numbers and a path, nothing of
-/// the letter itself. The names in the path have been checked (`crate::letter`).
-fn sentence(name: &Name, path: &Path) -> String {
+/// the text of the letter. The names in the path have been checked (`crate::letter`).
+///
+/// After `ready` the author merges. The sentence names the commit that was reviewed and leaves
+/// it to the author whether the head may be merged: what fixes small findings of that very
+/// review may stand above the commit, and anything else needs another round.
+fn sentence(letter: &Letter, path: &Path) -> String {
+    let Name { pr, round, kind } = letter.name;
+    let (what, path) = (kind.title(), path.display());
+    if letter.verdict == Some(Verdict::Ready) {
+        let commit = letter.short_commit();
+        return format!(
+            "{what} r{round} of PR #{pr} is in {path}. It is ready at {commit}: merge it as \
+             AGENT_PROTOCOL.md section 7 says."
+        );
+    }
     format!(
-        "{} r{} of PR #{} is in {}. Answer it as AGENT_PROTOCOL.md section 5 says.",
-        name.kind.title(),
-        name.round,
-        name.pr,
-        path.display()
+        "{what} r{round} of PR #{pr} is in {path}. Answer it as AGENT_PROTOCOL.md section 5 says."
     )
 }
 
@@ -1061,11 +1049,6 @@ fn works_since(journal: &[JournalEvent], session: &Session, at: i64) -> bool {
         && entries_of(journal, session)
             .filter(|event| event.ts >= at)
             .all(|event| busy(&event.to))
-}
-
-/// The first digits of a commit, as a person reads it.
-fn short(commit: &str) -> &str {
-    commit.get(..7).unwrap_or(commit)
 }
 
 /// The task folder of a letter.

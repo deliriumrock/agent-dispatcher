@@ -189,9 +189,10 @@ header that names the pull request, the round, the sender, the commit and the ve
 turn, the letter is posted to the pull request with `gh`, a review is copied to
 `_docs/___result_review.md`, and then:
 
-- a review with the verdict `changes` wakes the author: one fixed sentence with the
-  path of the letter is typed into its zellij pane with `disp say`;
-- `ready`, `stop` and the review of the last round go to you as a notification;
+- a review with the verdict `changes` wakes the author to answer it, and one with `ready`
+  to merge: one fixed sentence with the path of the letter is typed into its zellij pane
+  with `disp say`;
+- `stop` and a review of the last round that is not `ready` go to you as a notification;
 - a request or a response is a notification too, with the agent that should review.
 
 Nothing is typed into a pane that is in focus or whose agent has not finished: the

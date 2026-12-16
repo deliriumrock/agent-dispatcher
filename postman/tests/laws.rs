@@ -120,14 +120,10 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("permissions");
     }
 
+    /// The pull request in the state `state`. It is replaced as a whole: a running postman may
+    /// be reading it.
     fn pull(&self, state: &str) {
-        self.pull_at(state, SHA);
-    }
-
-    /// The pull request in the state `state`, its head at `head`. It is replaced as a whole: a
-    /// running postman may be reading it.
-    fn pull_at(&self, state: &str, head: &str) {
-        let pull = json!({"state": state, "headRefName": "feat/x", "headRefOid": head});
+        let pull = json!({"state": state, "headRefName": "feat/x"});
         fs::write(self.path("pull.new"), pull.to_string()).expect("pull request");
         fs::rename(self.path("pull.new"), self.path("pull.json")).expect("pull request");
     }
@@ -324,6 +320,14 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
     fn sentence(&self, round: u32, letter: &Path) -> String {
         format!(
             "{AUTHOR}|Review r{round} of PR #7 is in {}. Answer it as AGENT_PROTOCOL.md section 5 says.",
+            letter.display()
+        )
+    }
+
+    /// The same for a review with the verdict `ready`.
+    fn merge_sentence(&self, round: u32, letter: &Path) -> String {
+        format!(
+            "{AUTHOR}|Review r{round} of PR #7 is in {}. It is ready at 0123456: merge it as AGENT_PROTOCOL.md section 7 says.",
             letter.display()
         )
     }
@@ -652,39 +656,55 @@ fn after_the_fifth_review_the_owner_decides() {
 }
 
 #[test]
-fn ready_and_stop_go_to_the_owner() {
-    for verdict in ["ready", "stop"] {
-        let sandbox = Sandbox::new(verdict);
-        let letter = sandbox.letter("r1-review", "adrian", verdict, "Done.");
-        sandbox.look();
-        sandbox.look();
-        assert!(sandbox.typed().is_empty());
-        assert_eq!(sandbox.comments().len(), 1);
-        let notes = sandbox.notes(1);
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].starts_with(&format!(
-            "postman: repo PR #7 · Review r1 verdict {verdict}"
-        )));
-        assert!(notes[0].ends_with(&letter.to_string_lossy().into_owned()));
-    }
+fn a_fifth_review_that_is_ready_wakes_the_author() {
+    let sandbox = Sandbox::new("last-ready");
+    let letter = sandbox.letter("r5-review", "adrian", "ready", "Done.");
+    sandbox.look();
+    assert_eq!(sandbox.typed(), [sandbox.merge_sentence(5, &letter)]);
 }
 
 #[test]
-fn only_the_reviewed_commit_may_be_merged() {
-    let sandbox = Sandbox::new("other-head");
-    sandbox.pull_at("OPEN", &"a".repeat(40));
-    sandbox.letter("r1-review", "adrian", "ready", "Done.");
+fn stop_goes_to_the_owner() {
+    let sandbox = Sandbox::new("stop");
+    let letter = sandbox.letter("r1-review", "adrian", "stop", "The frame is wrong.");
     sandbox.look();
     sandbox.look();
+    assert!(sandbox.typed().is_empty());
     assert_eq!(sandbox.comments().len(), 1);
     let notes = sandbox.notes(1);
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(!notes[0].contains("you may merge"), "{notes:?}");
-    assert!(notes[0].contains("is about 0123456") && notes[0].contains("is at aaaaaaa now"));
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].starts_with("postman: repo PR #7 · Review r1 (stop) is for you to decide"),
+        "{notes:?}"
+    );
+    assert!(notes[0].ends_with(&letter.to_string_lossy().into_owned()));
+}
+
+/// Whether the head may be merged is the author's to judge: the postman names the commit that
+/// was reviewed and asks nothing else.
+#[test]
+fn ready_wakes_the_author_to_merge_the_reviewed_commit() {
+    let sandbox = Sandbox::new("ready");
+    let letter = sandbox.letter("r1-review", "adrian", "ready", "F7 (P3) is left.");
+    sandbox.say_ends_with(3);
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "focus")]);
+    sandbox.say_ends_with(0);
+    sandbox.look();
+    sandbox.look();
+    let sentence = sandbox.merge_sentence(1, &letter);
+    assert_eq!(sandbox.typed(), [sentence.clone(), sentence]);
+    assert_eq!(sandbox.comments().len(), 1);
+    // The owner has heard that the letter waited, and nothing else.
+    let notes = sandbox.notes(1);
+    assert!(
+        notes.len() == 1 && notes[0].contains("Review r1 (ready) waits: "),
+        "{notes:?}"
+    );
 }
 
 #[test]
-fn nobody_is_asked_to_merge_what_has_been_merged_meanwhile() {
+fn nobody_is_woken_to_merge_what_has_been_merged_meanwhile() {
     let sandbox = Sandbox::new("ready-merged");
     // The pull request is merged while the postman posts the review.
     sandbox.pull("MERGED");
@@ -696,7 +716,7 @@ fn nobody_is_asked_to_merge_what_has_been_merged_meanwhile() {
         sandbox.steps().last().map(String::as_str),
         Some("closed:pull request closed")
     );
-    assert_eq!(sandbox.comments().len(), 1);
+    assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (1, 0));
     // Nothing is left to tell either.
     assert!(!sandbox.path("notify.log").exists());
 }
@@ -768,16 +788,20 @@ fn what_cannot_be_typed_goes_to_the_owner() {
 
 #[test]
 fn an_author_without_a_zellij_pane_is_left_to_the_owner() {
-    let sandbox = Sandbox::new("no-pane");
-    sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
-    sandbox.session("claude", AUTHOR, &json!({"where": "vscode"}));
-    sandbox.look();
-    assert!(sandbox.typed().is_empty());
-    let notes = sandbox.notes(1);
-    assert!(
-        notes.len() == 1 && notes[0].contains("is in vscode"),
-        "{notes:?}"
-    );
+    for verdict in ["changes", "ready"] {
+        let sandbox = Sandbox::new(&format!("no-pane-{verdict}"));
+        sandbox.letter("r1-review", "adrian", verdict, "Here it is.");
+        sandbox.session("claude", AUTHOR, &json!({"where": "vscode"}));
+        sandbox.look();
+        assert!(sandbox.typed().is_empty());
+        // The owner learns what the author is to do.
+        let notes = sandbox.notes(1);
+        let expected = format!("Review r1 ({verdict}) its author is in vscode");
+        assert!(
+            notes.len() == 1 && notes[0].contains(&expected),
+            "{notes:?}"
+        );
+    }
 }
 
 /// The whole way to the pane: the real `disp say` with a stand-in `zellij`.
@@ -972,7 +996,7 @@ fn a_notification_that_did_not_go_out_is_sent_again() {
     let notify = sandbox.path("bin/notify");
     let aside = sandbox.path("bin/notify.aside");
     fs::rename(&notify, &aside).expect("the command is gone");
-    sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    sandbox.letter("r1-review", "adrian", "stop", "The frame is wrong.");
     for _ in 0..2 {
         sandbox.look();
         assert_eq!(sandbox.queue(), [pair("r1-review", "owner")]);
@@ -984,7 +1008,7 @@ fn a_notification_that_did_not_go_out_is_sent_again() {
     assert!(sandbox.queue().is_empty());
     let notes = sandbox.notes(1);
     assert!(
-        notes.len() == 1 && notes[0].contains("you may merge"),
+        notes.len() == 1 && notes[0].contains("is for you to decide"),
         "{notes:?}"
     );
     assert_eq!(sandbox.comments().len(), 1);
@@ -1062,7 +1086,7 @@ fn a_dry_run_does_nothing_and_leaves_no_trace_for_the_real_one() {
     }
     let again = sandbox.postman(&dry).output().expect("postman");
     assert!(again.stdout.is_empty());
-    sandbox.letter("r2-review", "adrian", "ready", "Done.");
+    sandbox.letter("r2-review", "adrian", "stop", "The frame is wrong.");
     let told = sandbox.postman(&dry).output().expect("postman");
     let told = String::from_utf8_lossy(&told.stdout).into_owned();
     assert!(told.contains("[dry run] notify: "), "{told}");
@@ -1404,7 +1428,11 @@ fn nobody_is_woken_for_a_closed_pull_request() {
     sandbox.letter("r2-review", "adrian", "ready", "Done.");
     sandbox.look();
     assert_eq!((sandbox.comments().len(), sandbox.notes(2).len()), (2, 1));
-    assert!(sandbox.queue().is_empty());
+    // Nor is the answer to its small findings, which the author writes after the merge.
+    sandbox.letter("r2-response", "fathom", "", "F7 fixed.");
+    sandbox.look();
+    assert_eq!((sandbox.comments().len(), sandbox.notes(2).len()), (3, 1));
+    assert!(sandbox.queue().is_empty() && sandbox.typed().is_empty());
 }
 
 #[test]

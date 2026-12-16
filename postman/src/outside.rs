@@ -31,9 +31,6 @@ pub struct Pull {
     /// The branch it comes from.
     #[serde(rename = "headRefName")]
     pub branch: String,
-    /// The commit at its head, all 40 digits.
-    #[serde(rename = "headRefOid")]
-    pub head: String,
     /// The comments on it.
     comments: Vec<Comment>,
 }
@@ -117,7 +114,7 @@ impl Outside {
             "view",
             &number,
             "--json",
-            "state,headRefName,headRefOid,comments",
+            "state,headRefName,comments",
         ]);
         let answer = run_until(&mut command, Instant::now() + GITHUB_WAIT).ok()?;
         serde_json::from_str(&answer).ok()

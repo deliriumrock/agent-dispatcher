@@ -236,7 +236,8 @@ impl Letter {
             && text.split_whitespace().eq(self.body.split_whitespace())
     }
 
-    fn short_commit(&self) -> &str {
+    /// The first digits of the commit, as a person reads it.
+    pub fn short_commit(&self) -> &str {
         self.commit.get(..7).unwrap_or(&self.commit)
     }
 }
