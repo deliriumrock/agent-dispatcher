@@ -200,6 +200,10 @@ letter waits and goes later. The postman never merges, pushes or answers a permi
 request. Every letter goes once, and every step is in `deliveries.jsonl` next to the
 letter. Letters written before the first start are left alone.
 
+The postman works for repositories with one address on GitHub, the same in all their
+clones on this machine. Where `git remote -v` shows another one, such as the `upstream` of
+a fork, it does not guess where the letter belongs: the letter waits, and you are told once.
+
 ```sh
 postman run                      # carry letters until stopped (Ctrl+C)
 postman run --dry-run            # only tell what it would do

@@ -272,12 +272,9 @@ pub struct Found {
     pub letter: Result<Letter, String>,
 }
 
-/// The letters in the working copies `tops` of one project, in the order they came: by pull
-/// request, round, kind and the time they were written. Only plain files right in a task folder
-/// count.
+/// The letters in the working copies `tops`. Only plain files right in a task folder count.
 pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Vec<Found> {
-    let mut found: Vec<Found> = tops
-        .into_iter()
+    tops.into_iter()
         .flat_map(|top| {
             entries(&top.join("_docs/tasks"))
                 .into_iter()
@@ -290,25 +287,24 @@ pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Vec<Found> {
                 .filter_map(|path| read(top, path))
                 .collect::<Vec<_>>()
         })
-        .collect();
-    // A copy made later, in another folder or working copy, is not a later letter.
+        .collect()
+}
+
+/// Puts the letters of one project in the order they came: by pull request, round, kind and the
+/// time they were written. A copy made later, in another folder or working copy, is not a later
+/// letter.
+pub fn sort(letters: &mut [Found]) {
     let mut first: HashMap<String, SystemTime> = HashMap::new();
     for Found {
         sha256, written, ..
-    } in &found
+    } in letters.iter()
     {
         let earliest = first.entry(sha256.clone()).or_insert(*written);
         *earliest = (*earliest).min(*written);
     }
-    for item in &mut found {
+    for item in letters.iter_mut() {
         item.written = first[&item.sha256];
     }
-    sort(&mut found);
-    found
-}
-
-/// Puts the letters in the order they came.
-pub fn sort(letters: &mut [Found]) {
     letters.sort_by(|a, b| {
         a.name
             .pr

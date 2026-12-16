@@ -26,14 +26,15 @@ const ASTRAY: [&str; 4] = ["GH_REPO", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DI
 /// A pull request as GitHub has it.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Pull {
+    /// What GitHub knows it by. No other pull request has it, and it stays the same when the
+    /// repository gets another name or owner.
+    pub id: String,
     /// `OPEN`, `CLOSED` or `MERGED`.
     pub state: String,
     /// The branch it comes from.
     #[serde(rename = "headRefName")]
     pub branch: String,
-    /// Its address. It is the same whichever of the addresses of a repository `gh` was given,
-    /// and no other pull request has it.
-    #[serde(default)]
+    /// Its address.
     pub url: String,
     /// The comments on it.
     comments: Vec<Comment>,
@@ -118,19 +119,19 @@ impl Outside {
             "view",
             &number,
             "--json",
-            "state,headRefName,url,comments",
+            "id,state,headRefName,url,comments",
         ]);
         let answer = run_until(&mut command, Instant::now() + GITHUB_WAIT).ok()?;
         serde_json::from_str(&answer).ok()
     }
 
-    /// Puts the comment in the file `text` on the pull request. Returns whether GitHub
-    /// confirmed it: when it did not, the comment may be there all the same.
-    pub fn comment(&self, top: &Path, number: u64, text: &Path) -> bool {
-        let number = number.to_string();
+    /// Puts the comment in the file `text` on the very pull request GitHub told of, whatever the
+    /// settings in `top` lead to now. Returns whether GitHub confirmed it: when it did not, the
+    /// comment may be there all the same.
+    pub fn comment(&self, top: &Path, pull: &Pull, text: &Path) -> bool {
         let mut command = github(top);
         command
-            .args(["pr", "comment", &number, "--body-file"])
+            .args(["pr", "comment", &pull.url, "--body-file"])
             .arg(text);
         self.dry || run_until(&mut command, Instant::now() + GITHUB_WAIT).is_ok()
     }

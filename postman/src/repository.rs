@@ -5,9 +5,13 @@
 //! knows their syntax, the files they include and the addresses they rewrite, and so is where the
 //! repository lies and whether its history is whole. No file tells when that has changed, so an
 //! answer is good for one look only ([`Repositories::forget`]).
+//!
+//! A repository is told by its address, and only when it has no other one: which of several
+//! `gh` would take depends on settings that each working copy may have of its own, and a wrong
+//! guess shows a letter to strangers.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,14 +102,6 @@ pub fn name_of(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
 
-/// Whether two [`Repository::id`]s may be of one repository: the host may have another name in
-/// the settings of `ssh`, but who it belongs to is told by the rest.
-pub fn may_be_one(a: &str, b: &str) -> bool {
-    let path = |id: &'_ str| id.split_once('/').map(|(_, path)| path.to_string());
-    a == b
-        || (!a.starts_with('/') && !b.starts_with('/') && path(a).is_some() && path(a) == path(b))
-}
-
 /// A repository on this machine.
 #[derive(Clone, Debug)]
 struct Copy {
@@ -120,42 +116,52 @@ struct Copy {
 /// What is known of the repository of a working copy.
 #[derive(Clone, Debug)]
 pub struct Repository {
-    /// The repository itself, and those on this machine it was cloned from.
+    /// The working copy, the main one of its repository, and those on this machine it was
+    /// cloned from.
     copies: Vec<Copy>,
-    /// The origin of the last of them.
-    origin: Option<Address>,
-    /// The other remotes of all of them.
-    others: Vec<Address>,
-    /// The address whose pull requests `gh` takes, and the first of the copies that has it.
-    pulls: Option<(PathBuf, Address)>,
+    /// The addresses all of them have away from this machine, each once, and the first of the
+    /// copies that has it.
+    addresses: Vec<(PathBuf, Address)>,
 }
 
 impl Repository {
-    /// What tells this repository from others, the same for all its clones: the address its
-    /// pull requests are at, or without one the directory all were cloned from.
-    pub fn id(&self) -> String {
-        if let Some((_, address)) = &self.pulls {
-            return address.to_string();
+    /// What tells this repository from others, the same for all its clones: its address, or
+    /// without one the directory all were cloned from. `None` when it has several addresses:
+    /// nobody knows which of them counts.
+    pub fn id(&self) -> Option<String> {
+        match self.addresses.as_slice() {
+            [] => {
+                let directory = self.copies.last()?.directory.as_path();
+                // It has the name of the directory it is in, as a person calls it.
+                let called = match directory.parent() {
+                    Some(parent) if directory.ends_with(".git") => parent,
+                    _ => directory,
+                };
+                Some(called.to_string_lossy().into_owned())
+            }
+            [(_, address)] => Some(address.to_string()),
+            _ => None,
         }
-        let directory = self.copies.last().map(|copy| copy.directory.as_path());
-        // It has the name of the directory it is in, as a person calls it.
-        let called = directory.map(|dir| match dir.parent() {
-            Some(parent) if dir.ends_with(".git") => parent,
-            _ => dir,
-        });
-        called.map_or_else(String::new, |dir| dir.to_string_lossy().into_owned())
+    }
+
+    /// Its addresses, as a person reads them.
+    pub fn addresses(&self) -> Vec<String> {
+        self.addresses
+            .iter()
+            .map(|(_, address)| address.to_string())
+            .collect()
     }
 
     /// Where `gh` finds the pull requests. `None` when no remote leads away from this machine.
     pub fn pulls_at(&self) -> Option<&Path> {
-        self.pulls.as_ref().map(|(at, _)| at.as_path())
+        self.addresses.first().map(|(at, _)| at.as_path())
     }
 
-    /// The names its addresses end with.
-    fn names(&self) -> impl Iterator<Item = &str> {
-        let pulls = self.pulls.iter().map(|(_, address)| address);
-        let all = self.origin.iter().chain(&self.others).chain(pulls);
-        all.map(Address::name)
+    /// Notes one more address, that of the copy `at`.
+    fn add(&mut self, at: &Path, address: Address) {
+        if !self.addresses.iter().any(|(_, known)| *known == address) {
+            self.addresses.push((at.to_path_buf(), address));
+        }
     }
 }
 
@@ -187,59 +193,53 @@ impl Repositories {
     /// The repository of the working copy with the root `top`. `None` when git does not tell.
     pub fn of(&self, top: &Path) -> Option<Repository> {
         let mut found = Repository {
-            copies: vec![self.copy(top)?],
-            origin: None,
-            others: Vec::new(),
-            pulls: None,
+            copies: Vec::new(),
+            addresses: Vec::new(),
         };
-        loop {
-            let at = found.copies.last()?.at.clone();
-            let mut near = None;
-            let mut far = Vec::new();
-            for (name, url) in remotes(&self.git(&at, REMOTES)?) {
+        // A linked working copy may have settings of its own, so its main one is asked too.
+        let mut next = VecDeque::from([top.to_path_buf()]);
+        next.extend(Some(main_copy(top)).filter(|main| main != top));
+        while let Some(at) = next.pop_front() {
+            found.copies.push(self.copy(&at)?);
+            let mut remotes = Vec::new();
+            for (name, url) in addresses(&self.git(&at, REMOTES)?) {
                 match on_this_machine(&url) {
-                    Some(path) if name == "origin" => near = Some(at.join(path)),
+                    // A clone of something on this machine: what that is a clone of counts.
+                    Some(path) if name == "origin" => {
+                        let source = self.source(&at.join(path)).filter(|source| {
+                            let known = |it: &Copy| it.directory == source.directory;
+                            !found.copies.iter().any(known)
+                                && !next.contains(&source.at)
+                                && found.copies.len() < CLONES
+                        });
+                        next.extend(source.map(|source| source.at));
+                    }
                     Some(_) => {}
-                    None => far.extend(Address::parse(&url).map(|address| (name, address))),
+                    None => remotes.extend(Address::parse(&url).map(|address| (name, address))),
                 }
             }
-            if found.pulls.is_none() && !far.is_empty() {
-                found.pulls = Some((at.clone(), self.pulls(&at, &far)?));
+            if remotes.is_empty() {
+                continue;
             }
-            for (name, address) in far {
-                if name == "origin" {
-                    found.origin = Some(address);
-                } else {
-                    found.others.push(address);
-                }
-            }
-            // A clone of something on this machine: what that is a clone of counts.
-            match near.and_then(|path| self.source(&path)) {
-                Some(next)
-                    if found.copies.len() < CLONES
-                        && !found.copies.iter().any(|it| it.directory == next.directory) =>
-                {
-                    found.copies.push(next);
-                }
-                _ => return Some(found),
+            let chosen = self.chosen(&at, &remotes)?;
+            for address in remotes.into_iter().map(|(_, it)| it).chain(chosen) {
+                found.add(&at, address);
             }
         }
+        Some(found)
     }
 
-    /// Where the working copy of `theirs` is, seen from `ours`. It is in another repository
-    /// when neither a name nor a first commit is the same in both. One with the same name on
-    /// another host may be reached by an alias of `ssh`, one with another name may have been
-    /// renamed, and one with the same history may be a fork.
+    /// Where the working copy of `theirs` is, seen from `ours`. It is in the same repository
+    /// when both are known to have one address, the same. It is in another one when neither a
+    /// name nor a first commit is the same in both: one with the same name on another host may
+    /// be reached by an alias of `ssh`, one with another name may have been renamed, and one with
+    /// the same history may be a fork.
     pub fn place(&self, ours: &Repository, theirs: &Repository) -> Place {
-        let of_ours = |copy: &Copy| ours.copies.iter().any(|it| it.directory == copy.directory);
-        let address = |it: &Repository| it.pulls.as_ref().map(|(_, address)| address.clone());
-        if theirs.copies.iter().any(of_ours)
-            || (ours.origin.is_some() && ours.origin == theirs.origin)
-            || (ours.pulls.is_some() && address(ours) == address(theirs))
-        {
+        if ours.id().is_some() && ours.id() == theirs.id() {
             return Place::Here;
         }
-        if ours.names().any(|name| theirs.names().any(|it| it == name)) {
+        let named = |name: &str| theirs.addresses.iter().any(|(_, it)| it.name() == name);
+        if ours.addresses.iter().any(|(_, it)| named(it.name())) {
             return Place::Unknown;
         }
         match (self.first_commits(ours), self.first_commits(theirs)) {
@@ -281,35 +281,27 @@ impl Repositories {
             .find_map(|path| self.copy(&path))
     }
 
-    /// The address whose pull requests `gh` takes in the directory `at` with these remotes: the
-    /// one it was told to (`gh repo set-default`), or the first in its own order.
-    fn pulls(&self, at: &Path, remotes: &[(String, Address)]) -> Option<Address> {
-        let mut remotes: Vec<_> = remotes.iter().collect();
-        remotes.sort_by_key(|(name, _)| match name.to_lowercase().as_str() {
-            "upstream" => 0,
-            "github" => 1,
-            "origin" => 2,
-            _ => 3,
-        });
+    /// The repositories `gh` was told to take the pull requests of in the directory `at` (`gh repo
+    /// set-default`), where that is another one than that of a remote. `None` when git does not
+    /// tell.
+    fn chosen(&self, at: &Path, remotes: &[(String, Address)]) -> Option<Vec<Address>> {
         let settings = self.git(at, SETTINGS)?;
-        let told = |name: &str| {
-            let key = format!("remote.{name}.gh-resolved");
-            let mut values = settings
-                .split('\0')
-                .filter_map(|setting| setting.split_once('\n'))
-                .filter_map(|(it, value)| (it == key).then_some(value));
-            values.next_back()
-        };
-        remotes
-            .iter()
-            .find_map(|(name, address)| match told(name)? {
-                "base" => Some(address.clone()),
-                path => Some(Address {
-                    host: address.host.clone(),
-                    path: path.to_lowercase(),
-                }),
-            })
-            .or_else(|| remotes.first().map(|(_, address)| address.clone()))
+        let chosen = settings
+            .split('\0')
+            .filter_map(|setting| setting.split_once('\n'))
+            .filter_map(|(key, value)| {
+                let name = key.strip_prefix("remote.")?.strip_suffix(".gh-resolved")?;
+                let (_, remote) = remotes.iter().find(|(remote, _)| remote == name)?;
+                (value != "base").then(|| match value.matches('/').count() {
+                    // With the host before the owner and the name.
+                    2 => Address::parse(&format!("https://{value}")),
+                    _ => Some(Address {
+                        host: remote.host.clone(),
+                        path: value.to_lowercase(),
+                    }),
+                })?
+            });
+        Some(chosen.collect())
     }
 
     /// What git answers to `question` in the directory `at`. `None` when it does not answer.
@@ -339,13 +331,13 @@ impl Repositories {
     }
 }
 
-/// The names and addresses in an answer to [`REMOTES`].
-fn remotes(answer: &str) -> Vec<(String, String)> {
+/// The names and addresses in an answer to [`REMOTES`], those that are only pushed to as well.
+fn addresses(answer: &str) -> Vec<(String, String)> {
     answer
         .lines()
         .filter_map(|line| {
             let (name, rest) = line.split_once('\t')?;
-            let (url, _) = rest.rsplit_once(" (fetch)")?;
+            let (url, _) = rest.rsplit_once(" (")?;
             Some((name.to_string(), url.to_string()))
         })
         .collect()
@@ -543,14 +535,12 @@ mod tests {
         let other = from("git@github.com:owner/other.git");
         assert_eq!(place(&make("other", &other, "other")), Place::Elsewhere);
         assert_eq!(place(&make("alone", "", "alone")), Place::Elsewhere);
-        // A fork whose pull requests are those of the repository it was made of, for `gh` too.
-        let upstream = format!("{other}[remote \"upstream\"]\n\turl = {github}\n");
-        assert_eq!(place(&make("up", &upstream, "up")), Place::Here);
-        let own = format!("{upstream}[remote \"origin\"]\n\tgh-resolved = base\n");
+        // A fork that knows the repository it was made of has two addresses.
+        let own = format!("{other}[remote \"upstream\"]\n\turl = {github}\n");
         for (name, config, history) in [
             ("fork", from("git@github.com:somebody/app.git"), "fork"),
             ("host", from("git@example.com:owner/app.git"), "host"),
-            ("own", own, "own"),
+            ("own", own.clone(), "own"),
             ("renamed", other.clone(), "app"),
             ("copied", String::new(), "app"),
             ("lost", from("/nowhere/app"), "app"),
@@ -559,6 +549,12 @@ mod tests {
             let copy = make(name, &config, history);
             assert_eq!(place(&copy), Place::Unknown, "{name}");
         }
+        // Of two with the same two addresses nobody knows which either goes by.
+        let twins = ["own", "own-too"].map(|name| all.of(&make(name, &own, name)));
+        let [Some(a), Some(b)] = twins else {
+            panic!("git tells about both");
+        };
+        assert_eq!(all.place(&a, &b), Place::Unknown);
         // Settings git cannot read, and a repository it does not take for one.
         assert!(all.of(&make("broken", "[remote", "")).is_none());
         let inner = make("app/inner", &other, "");
@@ -619,58 +615,104 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// What `gh` would take of several depends on settings each working copy may have.
     #[test]
-    fn pull_requests_are_where_gh_takes_them() {
-        let dir = scratch("pulls");
+    fn a_repository_is_known_by_its_only_address() {
+        let dir = scratch("addresses");
         let all = Repositories::default();
         let remote = |name: &str, url: &str| format!("[remote \"{name}\"]\n\turl = {url}\n");
         let (me, them) = ("git@github.com:me/app.git", "https://github.com/them/App");
-        let pulls = |name: &str, config: &str| {
-            let top = repository(dir.join(name), config, "");
-            let found = all.of(&top)?;
-            let at = found.pulls_at().map(Path::to_path_buf);
-            assert!(
-                at.is_none_or(|at| at == top || at == dir.join("app.git")),
-                "{name}"
-            );
-            Some(found.id())
-        };
         let (ours, theirs) = ("github.com/me/app", "github.com/them/app");
-        let fork = remote("origin", me) + &remote("upstream", them);
-        let told = |remote: &str, what: &str| {
-            format!("{fork}[remote \"{remote}\"]\n\tgh-resolved = {what}\n")
+        let found = |name: &str| {
+            let Some(found) = all.of(&dir.join(name)) else {
+                panic!("git tells about {name}");
+            };
+            let addresses = found.addresses();
+            let id = found.id();
+            assert_eq!(id.is_some(), addresses.len() < 2, "{name}");
+            assert_eq!(found.pulls_at().is_some(), !addresses.is_empty(), "{name}");
+            (id, addresses, found.pulls_at().map(Path::to_path_buf))
         };
+        let origin = remote("origin", me);
+        let told = |what: &str| format!("{origin}\tgh-resolved = {what}\n");
         for (name, config, expected) in [
-            ("origin", remote("a", them) + &remote("origin", me), ours),
+            ("one", origin.clone(), vec![ours]),
             (
-                "github",
-                remote("origin", me) + &remote("GitHub", them),
-                theirs,
+                "twice",
+                origin.clone() + &remote("web", "https://github.com/Me/app"),
+                vec![ours],
             ),
-            ("upstream", fork.clone(), theirs),
-            ("told", told("origin", "base"), ours),
-            ("told-name", told("origin", "Them/App"), theirs),
+            ("base", told("base"), vec![ours]),
+            ("itself", told("Me/App"), vec![ours]),
+            ("itself-there", told("github.com/me/app"), vec![ours]),
+            (
+                "fork",
+                origin.clone() + &remote("upstream", them),
+                vec![ours, theirs],
+            ),
+            ("told", told("them/app"), vec![ours, theirs]),
+            (
+                "told-there",
+                told("git.example.com/me/app"),
+                vec![ours, "git.example.com/me/app"],
+            ),
+            (
+                "pushed",
+                format!("{origin}\tpushurl = {them}\n"),
+                vec![ours, theirs],
+            ),
+            (
+                "backup",
+                origin.clone() + &remote("backup", "/mnt/app"),
+                vec![ours],
+            ),
         ] {
-            assert_eq!(pulls(name, &config).as_deref(), Some(expected), "{name}");
+            let top = repository(dir.join(name), &config, "");
+            assert_eq!(found(name).1, expected, "{name}");
+            assert_eq!(found(name).2, Some(top), "{name}");
         }
         // Without an address of its own, where the one it was cloned from has it: git takes the
-        // address without `.git` too.
-        let bare = repository(dir.join("bare"), &fork, "app").join(".git");
-        assert!(fs::rename(bare, dir.join("app.git")).is_ok());
-        for (name, origin) in [
-            ("local", dir.join("app").to_string_lossy().into_owned()),
-            ("relative", "../app.git".to_string()),
+        // address without `.git` too. And with one of its own both count.
+        let bare = repository(dir.join("bare"), &origin, "app").join(".git");
+        let app = dir.join("app.git");
+        assert!(fs::rename(bare, &app).is_ok());
+        let from_app = from(&dir.join("app").to_string_lossy());
+        for (name, config, expected) in [
+            ("local", from_app.clone(), vec![ours]),
+            ("relative", from("../app.git"), vec![ours]),
+            ("both", from_app + &remote("up", them), vec![theirs, ours]),
         ] {
-            assert_eq!(
-                pulls(name, &from(&origin)).as_deref(),
-                Some(theirs),
-                "{name}"
-            );
+            let top = repository(dir.join(name), &config, "");
+            let at = if name == "both" { &top } else { &app };
+            assert_eq!(found(name).1, expected, "{name}");
+            assert_eq!(found(name).2.as_ref(), Some(at), "{name}");
         }
-        let alone = dir.join("alone");
-        assert_eq!(pulls("alone", "").map(PathBuf::from), Some(alone.clone()));
-        let clone = pulls("its-clone", &from(&alone.to_string_lossy()));
-        assert_eq!(clone.map(PathBuf::from), Some(alone));
+        let alone = repository(dir.join("alone"), "", "");
+        repository(dir.join("clone"), &from(&alone.to_string_lossy()), "");
+        for name in ["alone", "clone"] {
+            let (id, addresses, _) = found(name);
+            assert_eq!(id.map(PathBuf::from), Some(alone.clone()), "{name}");
+            assert!(addresses.is_empty(), "{name}");
+        }
+        // A linked working copy may have an address of its own, instead of the common one or
+        // besides it.
+        let top = repository(dir.join("main"), &origin, "main");
+        git(&top, &["config", "core.repositoryFormatVersion", "0"]);
+        git(&top, &["config", "extensions.worktreeConfig", "true"]);
+        git(&top, &["worktree", "add", "-q", "--detach", "../linked"]);
+        assert_eq!(found("linked").1, [ours]);
+        let linked = dir.join("linked");
+        git(
+            &linked,
+            &["config", "--worktree", "remote.origin.url", them],
+        );
+        all.forget();
+        assert_eq!(found("linked").1, [ours, theirs]);
+        git(&top, &["config", "--unset", "remote.origin.url"]);
+        git(&top, &["config", "--worktree", "remote.origin.url", me]);
+        all.forget();
+        assert_eq!(found("linked").1, [theirs, ours]);
+        assert_eq!(found("main").1, [ours]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -682,7 +724,7 @@ mod tests {
         let top = repository(dir.join("app"), included, "");
         let id = |origin: &str| {
             assert!(fs::write(dir.join("included"), from(origin)).is_ok());
-            all.of(&top).map(|found| found.id())
+            all.of(&top).and_then(|found| found.id())
         };
         assert_eq!(id("a.b:c/d").as_deref(), Some("a.b/c/d"));
         assert_eq!(id("e.f:c/d").as_deref(), Some("a.b/c/d"));

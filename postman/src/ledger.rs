@@ -1,5 +1,6 @@
-//! The delivery log: a line for everything done with a letter. The key of a letter is the
-//! digest of its file.
+//! The delivery log: a line for everything done with a letter. A letter is known by the digest
+//! of its file and by its pull request: two pull requests may get letters that are the same to
+//! the last byte.
 //!
 //! The postman keeps one log for all letters with its state, and adds every line to
 //! `deliveries.jsonl` in the task folder of the letter too, for those who work there. Both
@@ -7,15 +8,14 @@
 //! another folder or working copy, and when one of the logs is lost. The lines of a letter
 //! are numbered, so its history reads in one order, also when one log is behind the other.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::letter::Found;
-use crate::repository::may_be_one;
+use crate::letter::{Found, Name};
 
 /// The name of the log in a task folder.
 pub const FILE: &str = "deliveries.jsonl";
@@ -63,7 +63,7 @@ pub struct Entry {
     pub letter: String,
     /// The digest of that file.
     pub sha256: String,
-    /// The address of its pull request, once GitHub has told it.
+    /// What GitHub knows its pull request by, once it has told.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pull: String,
     /// When the letter was written, in unix seconds: a copy made later does not tell. 0 in a
@@ -77,16 +77,36 @@ pub struct Entry {
     pub detail: String,
 }
 
-impl Entry {
-    /// Whether the letter is about the pull request `pull` of the repository `project`, where
-    /// its file name fits. GitHub tells pull requests apart whatever the repository is called
-    /// here; where it has not told, the addresses do.
-    pub fn is_about(&self, pull: &str, project: &str) -> bool {
-        if self.pull.is_empty() || pull.is_empty() {
-            may_be_one(&self.project, project)
+/// A letter as it is looked up in the log.
+#[derive(Clone, Copy, Debug)]
+pub struct Key<'a> {
+    /// The letter.
+    pub found: &'a Found,
+    /// What tells the repository of its project from others; empty when nobody knows.
+    pub project: &'a str,
+    /// What GitHub knows its pull request by; empty while GitHub has not told.
+    pub pull: &'a str,
+}
+
+impl Key<'_> {
+    /// Whether the line is about a letter of the same pull request, given that the name of the
+    /// file or what is in it is the same. The very file is, whatever has become of its
+    /// repository.
+    fn is_pull_of(&self, entry: &Entry) -> bool {
+        if Path::new(&entry.letter) == self.found.path {
+            true
+        } else if self.pull.is_empty() || entry.pull.is_empty() {
+            !self.project.is_empty() && self.project == entry.project
         } else {
-            self.pull == pull || self.project == project
+            self.pull == entry.pull
         }
+    }
+
+    /// Whether the line is about this very letter. One whose file is gone was moved here: it is
+    /// no letter of another pull request that happens to be the same.
+    fn is_letter_of(&self, entry: &Entry) -> bool {
+        entry.sha256 == self.found.sha256
+            && (self.is_pull_of(entry) || !Path::new(&entry.letter).exists())
     }
 }
 
@@ -136,12 +156,12 @@ impl Ledger {
         Ok(())
     }
 
-    /// What was done with the letter whose digest is `sha256`.
-    pub fn progress(&self, sha256: &str) -> Progress {
+    /// What was done with the letter.
+    pub fn progress(&self, key: Key) -> Progress {
         let mut history: Vec<&Entry> = self
             .entries
             .iter()
-            .filter(|entry| entry.sha256 == sha256)
+            .filter(|entry| key.is_letter_of(entry))
             .collect();
         history.sort_by_key(|entry| (entry.n, entry.ts));
         let mut progress = Progress::default();
@@ -169,31 +189,59 @@ impl Ledger {
         progress
     }
 
-    /// When the letter whose digest is `sha256` was written, as far as the log knows.
-    pub fn written(&self, sha256: &str) -> Option<i64> {
+    /// When the letter was written, as far as the log knows.
+    pub fn written(&self, key: Key) -> Option<i64> {
         self.entries
             .iter()
-            .filter(|entry| entry.sha256 == sha256 && entry.written > 0)
+            .filter(|entry| entry.written > 0 && key.is_letter_of(entry))
             .map(|entry| entry.written)
             .min()
     }
 
-    /// What tells that a letter of the same file name went out, or was dropped, while it held
-    /// something else. One that was only refused may be put right.
-    pub fn others_out(&self, letter: &Found) -> Vec<Entry> {
+    /// How many lines there are about letters with the digest `sha256`, of any pull request.
+    pub fn lines(&self, sha256: &str) -> usize {
         self.entries
             .iter()
-            .filter(|entry| {
-                Path::new(&entry.letter).file_name() == letter.path.file_name()
-                    && entry.sha256 != letter.sha256
-                    && match entry.step {
-                        Step::Posted | Step::Copied | Step::Woken => true,
-                        Step::Telling | Step::Told | Step::Asked => false,
-                        Step::Closed => entry.detail == DROPPED,
-                    }
+            .filter(|entry| entry.sha256 == sha256)
+            .count()
+    }
+
+    /// What GitHub knows the pull requests by, as it has told before: by the address of the
+    /// repository and the number in the name of the letter.
+    pub fn pulls(&self) -> HashMap<(String, u64), String> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.pull.is_empty())
+            .filter_map(|entry| {
+                let file = Path::new(&entry.letter).file_name()?.to_str()?;
+                let number = (entry.project.clone(), Name::parse(file)?.pr);
+                Some((number, entry.pull.clone()))
             })
-            .cloned()
             .collect()
+    }
+
+    /// The lines about a letter of the same file name and pull request that held something else.
+    fn others<'a>(&'a self, key: Key<'a>) -> impl Iterator<Item = &'a Entry> {
+        self.entries.iter().filter(move |entry| {
+            Path::new(&entry.letter).file_name() == key.found.path.file_name()
+                && entry.sha256 != key.found.sha256
+                && key.is_pull_of(entry)
+        })
+    }
+
+    /// Whether the letter went out, or was dropped, while it held something else. One that was
+    /// only refused may be put right.
+    pub fn went_out_changed(&self, key: Key) -> bool {
+        self.others(key).any(|entry| match entry.step {
+            Step::Posted | Step::Copied | Step::Woken => true,
+            Step::Telling | Step::Told | Step::Asked => false,
+            Step::Closed => entry.detail == DROPPED,
+        })
+    }
+
+    /// Whether the owner has sent the letter while it held something else.
+    pub fn was_another_asked(&self, key: Key) -> bool {
+        self.others(key).any(|entry| entry.step == Step::Asked)
     }
 
     /// Adds a line to the log of the state, then to that of the task folder, if there is one
@@ -247,7 +295,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::letter::{Kind, Name};
+    use crate::letter::Kind;
 
     fn entry(letter: &str, sha256: &str, step: Step, detail: &str) -> Entry {
         Entry {
@@ -274,7 +322,7 @@ mod tests {
             panic!("no log is an empty one");
         };
         assert!(log.include(&folder).is_ok());
-        assert_eq!(log.progress("a"), Progress::default());
+        assert_eq!(progress(&log, "a"), Progress::default());
         let add = |log: &mut Ledger, entry: Entry| {
             assert!(log.append(entry, Some(&folder)).is_ok());
         };
@@ -294,48 +342,63 @@ mod tests {
             panic!("the log reads");
         };
         assert!(fs::remove_file(&state).is_ok());
-        let Ok(mut found) = Ledger::read(&state) else {
+        let Ok(mut beside) = Ledger::read(&state) else {
             panic!("no log is an empty one");
         };
-        assert!(found.include(&folder).is_ok());
-        for log in [&log, &kept, &found] {
-            let a = log.progress("a");
+        assert!(beside.include(&folder).is_ok());
+        for log in [&log, &kept, &beside] {
+            let a = progress(log, "a");
             assert!(a.posted && a.woken && !a.copied && a.closed.is_none());
             assert!(a.told.contains("waits"));
-            assert_eq!(log.progress("b").closed.as_deref(), Some("malformed"));
+            assert_eq!(progress(log, "b").closed.as_deref(), Some("malformed"));
             let mut log = log.clone();
             let asked = Entry {
                 n: 9,
                 ..entry("/b", "b", Step::Asked, "s")
             };
             log.entries.push(asked);
-            let b = log.progress("b");
+            let b = progress(&log, "b");
             assert!(b.closed.is_none() && b.told.is_empty() && b.asked.as_deref() == Some("s"));
-            let found = |letter: &str, sha256: &str| Found {
-                top: PathBuf::new(),
-                path: PathBuf::from(letter),
-                file: String::new(),
-                name: Name {
-                    pr: 1,
-                    round: 1,
-                    kind: Kind::Review,
-                },
-                text: Vec::new(),
-                sha256: sha256.to_string(),
-                written: SystemTime::UNIX_EPOCH,
-                letter: Err(String::new()),
-            };
-            let out = |letter| -> Vec<String> {
-                let others = log.others_out(&found(letter, "new"));
-                others.into_iter().map(|entry| entry.letter).collect()
-            };
-            assert_eq!(out("/a"), ["/a", "/a"]);
-            assert_eq!(out("/folder/c"), ["/c"]);
+            let out = |letter, sha256| log.went_out_changed(key(&found(letter, sha256)));
+            assert!(out("/a", "new") && out("/folder/c", "new"));
             // A letter that was refused is put right, and goes.
-            assert!(out("/b").is_empty() && out("/d").is_empty());
-            assert!(log.others_out(&found("/a", "a")).is_empty());
+            assert!(!out("/b", "new") && !out("/d", "new") && !out("/a", "a"));
+            let asked = |letter| log.was_another_asked(key(&found(letter, "new")));
+            assert!(asked("/folder/b") && !asked("/a"));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The letter in the file `letter`.
+    fn found(letter: &str, sha256: &str) -> Found {
+        Found {
+            top: PathBuf::new(),
+            path: PathBuf::from(letter),
+            file: String::new(),
+            name: Name {
+                pr: 1,
+                round: 1,
+                kind: Kind::Review,
+            },
+            text: Vec::new(),
+            sha256: sha256.to_string(),
+            written: SystemTime::UNIX_EPOCH,
+            letter: Err(String::new()),
+        }
+    }
+
+    /// The same, as it is looked up when its pull request is not known.
+    fn key(found: &Found) -> Key<'_> {
+        Key {
+            found,
+            project: "github.com/me/p",
+            pull: "",
+        }
+    }
+
+    /// What was done with the letter in `/<digest>`.
+    fn progress(log: &Ledger, sha256: &str) -> Progress {
+        log.progress(key(&found(&format!("/{sha256}"), sha256)))
     }
 
     #[test]
@@ -345,51 +408,66 @@ mod tests {
         assert!(entry.is_ok_and(|entry| entry.step == Step::Posted && entry.written == 0));
     }
 
+    /// The same bytes may be a letter of two pull requests, or the same letter in two places.
     #[test]
     fn github_tells_pull_requests_apart_and_else_the_address_does() {
-        let posted = |pull: &str| Entry {
-            pull: pull.to_string(),
-            ..entry("/a", "a", Step::Posted, "sent")
+        let there = std::env::temp_dir().join(format!("postman-there-{}", std::process::id()));
+        assert!(fs::write(&there, "").is_ok());
+        let there = there.to_string_lossy();
+        let lines = |letter: &str, pull: &str| Ledger {
+            path: PathBuf::new(),
+            entries: vec![Entry {
+                pull: pull.to_string(),
+                written: 5,
+                ..entry(letter, "a", Step::Posted, "sent")
+            }],
+            folders: BTreeSet::new(),
         };
-        let (known, unknown) = (posted("https://github.com/me/p/pull/7"), posted(""));
-        for (pull, project, by_pull, by_address) in [
-            ("", "github.com/me/p", true, true),
-            ("", "alias/me/p", true, true),
-            ("", "github.com/other/p", false, false),
-            ("", "/me/p", false, false),
-            ("", "", false, false),
-            (
-                "https://github.com/me/p/pull/7",
-                "alias/old/name",
-                true,
-                false,
-            ),
-            (
-                "https://github.com/me/new/pull/7",
-                "github.com/me/p",
-                true,
-                true,
-            ),
-            (
-                "https://example.com/me/p/pull/7",
-                "example.com/me/p",
-                false,
-                true,
-            ),
-            (
-                "https://github.com/other/p/pull/7",
-                "github.com/other/p",
-                false,
-                false,
-            ),
+        let (me, other) = ("github.com/me/p", "github.com/other/p");
+        for (letter, known, project, pull, is_same) in [
+            // GitHub has told of both.
+            (&*there, "P1", me, "P1", true),
+            (&there, "P1", other, "P1", true),
+            (&there, "P1", me, "P2", false),
+            // It has not.
+            (&there, "", me, "P1", true),
+            (&there, "P1", me, "", true),
+            (&there, "", other, "P1", false),
+            (&there, "P1", "", "", false),
+            // The file the log names is gone: it has been moved here.
+            ("/gone/a", "P1", other, "P2", true),
+            ("/gone/a", "", other, "", true),
+            // The very file, whatever its repository is now.
+            ("/here/a", "P1", other, "P2", true),
+            ("/here/a", "", "", "", true),
         ] {
-            assert_eq!(known.is_about(pull, project), by_pull, "{pull} {project}");
-            assert_eq!(
-                unknown.is_about(pull, project),
-                by_address,
-                "{pull} {project}"
-            );
+            let log = lines(letter, known);
+            let case = format!("{letter} {known} {project} {pull}");
+            let same = found("/here/a", "a");
+            let key = Key {
+                found: &same,
+                project,
+                pull,
+            };
+            assert_eq!(log.progress(key).posted, is_same, "{case}");
+            assert_eq!(log.written(key), is_same.then_some(5), "{case}");
+            // Of another text only the pull request and the file tell.
+            let name = Path::new(letter).file_name().unwrap_or_default();
+            let changed = Found {
+                path: match letter {
+                    "/here/a" => PathBuf::from(letter),
+                    _ => Path::new("/here").join(name),
+                },
+                ..found("", "b")
+            };
+            let key = Key {
+                found: &changed,
+                ..key
+            };
+            let is_same = is_same && letter != "/gone/a";
+            assert_eq!(log.went_out_changed(key), is_same, "{case}");
         }
+        let _ = fs::remove_file(&*there);
     }
 
     #[test]
@@ -408,8 +486,30 @@ mod tests {
             ],
             folders: BTreeSet::new(),
         };
-        assert_eq!((log.written("a"), log.written("b")), (Some(7), Some(5)));
-        assert_eq!(log.written("c"), None);
+        let at = |sha256| log.written(key(&found("/a", sha256)));
+        assert_eq!((at("a"), at("b"), at("c")), (Some(7), Some(5), None));
+        assert_eq!((log.lines("a"), log.lines("c")), (3, 0));
+    }
+
+    #[test]
+    fn the_log_keeps_what_github_knows_a_pull_request_by() {
+        let line = |letter: &str, pull: &str| Entry {
+            pull: pull.to_string(),
+            ..entry(letter, "a", Step::Posted, "sent")
+        };
+        let log = Ledger {
+            path: PathBuf::new(),
+            entries: vec![
+                line("/a/pr-7-2026-12-15-r1-request.md", "P1"),
+                line("/b/pr-7-2026-12-16-r1-review.md", "P2"),
+                line("/b/pr-7-2026-12-16-r1-response.md", ""),
+                line("/a/pr-8-2026-12-15-r1-request.md", ""),
+                line("/a/notes.md", "P3"),
+            ],
+            folders: BTreeSet::new(),
+        };
+        let seven = ("github.com/me/p".to_string(), 7);
+        assert_eq!(log.pulls(), HashMap::from([(seven, "P2".to_string())]));
     }
 
     #[test]
@@ -443,13 +543,13 @@ mod tests {
             let Some(mut log) = read() else {
                 panic!("the logs read");
             };
-            assert_eq!(log.progress("a").closed.as_deref(), Some(DROPPED));
+            assert_eq!(progress(&log, "a").closed.as_deref(), Some(DROPPED));
             // What comes next comes after both.
             assert!(
                 log.append(entry("/a", "a", Step::Asked, "s"), Some(&folder))
                     .is_ok()
             );
-            assert!(read().is_some_and(|log| log.progress("a").closed.is_none()));
+            assert!(read().is_some_and(|log| progress(&log, "a").closed.is_none()));
         }
         let _ = fs::remove_dir_all(&dir);
     }

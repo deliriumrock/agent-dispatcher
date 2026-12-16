@@ -124,27 +124,27 @@ impl State {
         write(&self.dir.join("queue.json"), &text)
     }
 
-    /// Whether the letter was being typed when the postman was last heard of. The note stays
-    /// only when the postman ended in the middle: nobody knows then what was typed.
-    pub fn typing(&self, sha256: &str) -> bool {
-        self.note(sha256).exists()
+    /// Whether the letter known as `letter` was being typed when the postman was last heard of.
+    /// The note stays only when the postman ended in the middle: nobody knows then what was typed.
+    pub fn typing(&self, letter: &str) -> bool {
+        self.note(letter).exists()
     }
 
     /// Notes that the letter is about to be typed.
-    pub fn begin_typing(&self, sha256: &str) -> io::Result<()> {
-        let path = self.note(sha256);
+    pub fn begin_typing(&self, letter: &str) -> io::Result<()> {
+        let path = self.note(letter);
         write(&path, "")?;
         File::open(&path)?.sync_all()
     }
 
     /// Notes that it is known and logged what came of the typing. A note that cannot be
     /// taken back leaves the letter to the owner, who then looks at the pane.
-    pub fn end_typing(&self, sha256: &str) {
-        let _ = fs::remove_file(self.note(sha256));
+    pub fn end_typing(&self, letter: &str) {
+        let _ = fs::remove_file(self.note(letter));
     }
 
-    fn note(&self, sha256: &str) -> PathBuf {
-        self.dir.join(format!("typing-{sha256}"))
+    fn note(&self, letter: &str) -> PathBuf {
+        self.dir.join(format!("typing-{letter}"))
     }
 
     /// What the owner was last told about old programs of disp.

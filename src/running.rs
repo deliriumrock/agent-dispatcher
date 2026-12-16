@@ -267,7 +267,8 @@ fn first_word(line: &str) -> Option<(String, String)> {
 
 /// Whether `file` tells which program a process runs that was started as `started_as`, or that
 /// the system hides it. The libraries and the data of the process may be listed and its program
-/// not, as when the program has been replaced since: then nobody knows what runs.
+/// not, as when the program has been replaced since: then nobody knows what runs. A file that is
+/// gone tells nothing but its name, and counts only when the process was started by that name.
 fn tells_program(file: &RunningFile, started_as: &str) -> bool {
     let path = file.path.to_string_lossy();
     if path.ends_with(HIDDEN) {
@@ -282,28 +283,28 @@ fn tells_program(file: &RunningFile, started_as: &str) -> bool {
     // Linux tells only of the program itself that it is gone.
     path.ends_with(DELETED)
         || PROGRAMS.contains(&name.as_str())
-        || name == started_as
         // What has been put in its place since is of the same sort.
-        || is_program(&file.path).unwrap_or_else(|| is_named_as_program(&file.path))
+        || is_program(&file.path)
+            .unwrap_or_else(|| name == started_as && !is_named_as_library(&file.path))
 }
 
-/// Whether a file that is gone was a program by its name. Programs that update themselves remove
-/// the version that still runs, and those are called `node`, `python3.14` or `2.1.346`. Libraries
-/// and data have an extension of letters, or lie in a framework.
-fn is_named_as_program(path: &Path) -> bool {
+/// Whether a file is called as a library is, or lies where one does.
+fn is_named_as_library(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let name = base_name(&text);
-    let extension = path.extension().map(|it| it.to_string_lossy());
-    let is_word = |it: &str| !it.is_empty() && it.chars().all(char::is_alphabetic);
-    !extension.is_some_and(|it| is_word(&it))
-        && !name.contains(".so.")
-        && (!text.contains(".framework/") || text.contains(".app/Contents/MacOS/"))
+    let is_called = |end: &str| name.ends_with(end);
+    let lies_in = |dir: &str| text.contains(dir);
+    is_called(".so")
+        || is_called(".dylib")
+        || name.contains(".so.")
+        // A framework may have a program of its own inside.
+        || ((lies_in(".framework/") || lies_in(".bundle/")) && !lies_in(".app/Contents/MacOS/"))
 }
 
-/// Whether the file is a program by the way it begins, and not a library or data. `None` when it
-/// cannot be read. macOS lists all that a process has mapped to run, and tells in each file what
-/// it is. Linux lists only the program, but its libraries begin as programs do, so their names
-/// count.
+/// Whether the file is a program by the way it begins, and not a library. `None` when it cannot be
+/// read or is neither, as a script is not. macOS lists all that a process has mapped to run, and
+/// tells in each file what it is. Linux lists only the program, but its libraries begin as programs
+/// do, so their names count.
 fn is_program(path: &Path) -> Option<bool> {
     // Opening a pipe would wait for somebody to write into it.
     fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
@@ -312,25 +313,22 @@ fn is_program(path: &Path) -> Option<bool> {
         let mut bytes = [0; 4];
         file.read_exact_at(&mut bytes, at).map(|()| bytes).ok()
     };
-    let is_mach = |at: u64| {
-        matches!(read(at), Some([0xce | 0xcf, 0xfa, 0xed, 0xfe]))
-            && read(at + 12).map(u32::from_le_bytes) == Some(MACH_PROGRAM)
+    let is_mach = |at: u64| match read(at) {
+        Some([0xce | 0xcf, 0xfa, 0xed, 0xfe]) => {
+            Some(read(at + 12).map(u32::from_le_bytes) == Some(MACH_PROGRAM))
+        }
+        _ => None,
     };
-    Some(match read(0) {
-        Some([0x7f, b'E', b'L', b'F']) => {
-            let name = base_name(&path.to_string_lossy());
-            !name.ends_with(".so") && !name.contains(".so.")
-        }
+    match read(0)? {
+        [0x7f, b'E', b'L', b'F'] => Some(!is_named_as_library(path)),
         // The same program for several processors: the first one tells what all are.
-        Some([0xca, 0xfe, 0xba, 0xbe]) => {
-            read(16).is_some_and(|at| is_mach(u32::from_be_bytes(at).into()))
+        [0xca, 0xfe, 0xba, 0xbe] => is_mach(u32::from_be_bytes(read(16)?).into()),
+        [0xca, 0xfe, 0xba, 0xbf] => {
+            let half = |at| read(at).map(|bytes| u64::from(u32::from_be_bytes(bytes)));
+            is_mach(half(16)? << 32 | half(20)?)
         }
-        Some([0xca, 0xfe, 0xba, 0xbf]) => read(16).zip(read(20)).is_some_and(|(high, low)| {
-            let half = |bytes| u64::from(u32::from_be_bytes(bytes));
-            is_mach(half(high) << 32 | half(low))
-        }),
         _ => is_mach(0),
-    })
+    }
 }
 
 /// Whether `path` still leads where it led at the moment `at`: no link on the way and not the
@@ -767,53 +765,58 @@ mod tests {
         let (near, far) = ([0, 0, 0, 64], [0, 0, 0, 0, 0, 0, 0, 64]);
         let elf = b"\x7fELF\x02\x01\x01".to_vec();
         for (name, text, expected) in [
-            ("tool", mach(2).to_vec(), true),
-            ("libtool.dylib", mach(6).to_vec(), false),
-            ("dyld", mach(7).to_vec(), false),
-            ("both", several(0xbe, &near, 2), true),
-            ("both-far", several(0xbf, &far, 2), true),
-            ("Tool Framework", several(0xbe, &near, 6), false),
-            ("far-framework", several(0xbf, &far, 6), false),
-            ("App.class", several(0xbe, &[0, 1, 0, 0], 2), false),
-            ("linux", elf.clone(), true),
-            ("libc.so.6", elf.clone(), false),
-            ("plugin.so", elf, false),
-            ("icudt.dat", b"data".to_vec(), false),
-            ("empty", Vec::new(), false),
+            ("tool", mach(2).to_vec(), Some(true)),
+            ("libtool.dylib", mach(6).to_vec(), Some(false)),
+            ("dyld", mach(7).to_vec(), Some(false)),
+            ("Renderer", mach(8).to_vec(), Some(false)),
+            ("both", several(0xbe, &near, 2), Some(true)),
+            ("both-far", several(0xbf, &far, 2), Some(true)),
+            ("Tool Framework", several(0xbe, &near, 6), Some(false)),
+            ("far-framework", several(0xbf, &far, 6), Some(false)),
+            ("linux", elf.clone(), Some(true)),
+            ("libc.so.6", elf.clone(), Some(false)),
+            ("plugin.so", elf, Some(false)),
+            ("App.class", several(0xbe, &[0, 1, 0, 0], 2), None),
+            ("script", b"#!/bin/sh\n".to_vec(), None),
+            ("cut", vec![0xca, 0xfe, 0xba, 0xbf], None),
+            ("empty", Vec::new(), None),
         ] {
             let path = dir.join(name);
             assert!(fs::write(&path, text).is_ok());
-            assert_eq!(is_program(&path), Some(expected), "{name}");
+            assert_eq!(is_program(&path), expected, "{name}");
             let mut file = RunningFile {
                 number: Some(7),
                 device: None,
                 path,
             };
-            assert_eq!(tells_program(&file, "/gone/panel"), expected, "{name}");
-            // Whatever it is, the process was started by it.
-            assert!(tells_program(&file, &format!("/gone/{name}")), "{name}");
-            assert!(tells_program(&file, &format!("-{name}")), "{name}");
+            let tells = |file: &RunningFile, name: &str| tells_program(file, name);
+            assert_eq!(
+                tells(&file, "/gone/panel"),
+                expected == Some(true),
+                "{name}"
+            );
+            // What it is counts, and only where that does not show the name the process was
+            // started by.
+            for started_as in [format!("/gone/{name}"), format!("-{name}")] {
+                assert_eq!(tells(&file, &started_as), expected != Some(false), "{name}");
+            }
             // Nobody tells which file it is.
             file.number = None;
-            assert!(!tells_program(&file, &format!("/gone/{name}")), "{name}");
+            assert!(!tells(&file, &format!("/gone/{name}")), "{name}");
         }
         assert_eq!(is_program(&dir), None);
-        // Files that are gone.
-        for (path, expected) in [
-            ("opt/node", true),
-            ("opt/python3.14", true),
-            ("claude/versions/2.1.346", true),
-            (
-                "Python.framework/Versions/3.14/Python.app/Contents/MacOS/Python",
-                true,
-            ),
-            ("My Apps/disp", true),
-            ("opt/libc.so.6 (deleted)", true),
-            ("usr/lib/libSystem.B.dylib", false),
-            ("usr/lib/libc.so.6", false),
-            ("usr/lib/plugin.so", false),
-            ("usr/share/icudt.dat", false),
-            ("Tool.framework/Versions/A/Tool", false),
+        // Files that are gone, of a process that was started by another name or by this one.
+        for (path, by_another, by_this) in [
+            ("My Apps/disp", true, true),
+            ("opt/libc.so.6 (deleted)", true, true),
+            ("opt/node", false, true),
+            ("claude/versions/2.1.346", false, true),
+            ("Tool.framework/Tool.app/Contents/MacOS/Tool", false, true),
+            ("Tool.framework/Versions/A/Tool", false, false),
+            ("Viewer.bundle/Contents/MacOS/Renderer", false, false),
+            ("usr/lib/libSystem.B.dylib", false, false),
+            ("usr/lib/libc.so.6", false, false),
+            ("usr/lib/plugin.so", false, false),
         ] {
             let file = RunningFile {
                 number: Some(7),
@@ -821,7 +824,9 @@ mod tests {
                 path: dir.join("gone").join(path),
             };
             assert_eq!(is_program(&file.path), None);
-            assert_eq!(tells_program(&file, "panel"), expected, "{path}");
+            assert_eq!(tells_program(&file, "panel"), by_another, "{path}");
+            let name = base_name(&without_mark(&file.path).to_string_lossy());
+            assert_eq!(tells_program(&file, &name), by_this, "{path}");
         }
         let _ = fs::remove_dir_all(&dir);
     }
