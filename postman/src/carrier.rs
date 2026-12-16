@@ -926,7 +926,9 @@ impl Carrier {
             if !case.progress.telling.contains(about) {
                 self.log(case, Step::Telling, about)?;
             }
-            let Name { pr, round, kind } = case.found.name;
+            let Name {
+                pr, round, kind, ..
+            } = case.found.name;
             let (project, what) = (&case.project.name, kind.title());
             let sent = self.outside.notify(
                 &format!("{project} PR #{pr} · {what} r{round} {text}"),

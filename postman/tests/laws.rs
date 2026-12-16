@@ -179,6 +179,8 @@ exit "$(cat say.code 2>/dev/null || echo 0)""#
     fn letter(&self, name: &str, from: &str, verdict: &str, body: &str) -> PathBuf {
         let rest = name.strip_prefix("r").expect("a name like r1-review");
         let (round, kind) = rest.split_once('-').expect("a name like r1-review");
+        // The number of a request stands in the name only.
+        let kind = kind.split('-').next().unwrap_or(kind);
         let verdict = match kind {
             "review" => format!("verdict: {verdict}\n"),
             _ => String::new(),
@@ -500,6 +502,40 @@ fn two_letters_of_one_kind_round_and_commit_are_both_posted() {
         notes.len() == 1 && notes[0].ends_with("pr-7-2026-12-16-r1-request.md"),
         "{notes:?}"
     );
+}
+
+#[test]
+fn the_request_with_the_highest_number_is_the_one_to_review() {
+    let sandbox = Sandbox::new("numbered");
+    sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let third = sandbox.letter("r1-request-3", "fathom", "", "Please review the third one.");
+    // The number counts, not the time of the file.
+    let second = sandbox.letter(
+        "r1-request-2",
+        "fathom",
+        "",
+        "Please review the second one.",
+    );
+    age_to(&second, unix_now() - 30);
+    sandbox.look();
+    sandbox.look();
+    let comments = sandbox.comments();
+    assert_eq!(comments.len(), 3, "all are on the record: {comments:?}");
+    let notes = sandbox.notes(1);
+    let path = third.to_string_lossy().into_owned();
+    assert!(notes.len() == 1 && notes[0].ends_with(&path), "{notes:?}");
+    // Once the review is there, a request of its round asks for nothing.
+    let review = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    sandbox.look();
+    sandbox.letter(
+        "r1-request-4",
+        "fathom",
+        "",
+        "Please review the fourth one.",
+    );
+    sandbox.look();
+    assert_eq!(sandbox.typed(), [sandbox.sentence(1, &review)]);
+    assert_eq!((sandbox.comments().len(), sandbox.notes(1).len()), (5, 1));
 }
 
 #[test]

@@ -185,6 +185,8 @@ type a title, the selection stays where you put it.
 Agents that review each other's pull requests write letters: a request, a review, a
 response, each a file `_docs/tasks/<date>-<slug>/pr-<N>-<date>-r<K>-<kind>.md` with a
 header that names the pull request, the round, the sender, the commit and the verdict.
+A request written anew before its review gets a number, `…-request-2.md`; the highest one
+counts.
 `postman` carries them, so that you do not have to. Once the writer has finished its
 turn, the letter is posted to the pull request with `gh`, a review is copied to
 `_docs/___result_review.md`, and then:

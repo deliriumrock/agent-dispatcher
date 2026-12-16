@@ -1,5 +1,6 @@
 //! Letters of the agent protocol: the files `pr-<N>-<date>-r<K>-<kind>.md` in the task
-//! folders `_docs/tasks/<date>-<slug>/` of a project.
+//! folders `_docs/tasks/<date>-<slug>/` of a project. A request that replaces an earlier one
+//! of its round has a number, `pr-<N>-<date>-r<K>-request-2.md` and so on.
 //!
 //! What an agent is told about a letter, and where the letter goes, is made of its file name
 //! and its header only, and both are checked here to the last character. The text of the
@@ -89,26 +90,36 @@ pub struct Name {
     pub round: u32,
     /// What the letter is.
     pub kind: Kind,
+    /// Which request of the round it is, from 1. Always 1 for a review and a response.
+    pub number: u32,
 }
 
 impl Name {
-    /// Reads `pr-<N>-<YYYY-MM-DD>-r<K>-<kind>.md`. `None` for any other file.
+    /// Reads `pr-<N>-<YYYY-MM-DD>-r<K>-<kind>.md`, where a request may have a number from 2
+    /// on at the end. `None` for any other file.
     pub fn parse(file: &str) -> Option<Name> {
         let rest = file.strip_prefix("pr-")?.strip_suffix(".md")?;
         let (pr, rest) = rest.split_once('-')?;
         let (date, rest) = (rest.get(..10)?, rest.get(10..)?);
         let (round, kind) = rest.strip_prefix("-r")?.split_once('-')?;
         is_date(date).then_some(())?;
+        let small = |text| u32::try_from(number(text)?).ok();
+        let (kind, number_of_kind) = match kind.strip_prefix("request-") {
+            // The first one has no number.
+            Some(text) => (Kind::Request, small(text).filter(|number| *number > 1)?),
+            None => (Kind::parse(kind)?, 1),
+        };
         Some(Name {
             pr: number(pr)?,
-            round: u32::try_from(number(round)?).ok()?,
-            kind: Kind::parse(kind)?,
+            round: small(round)?,
+            kind,
+            number: number_of_kind,
         })
     }
 
     /// Which of two letters of one pull request comes later.
     pub fn order(&self, other: &Name) -> Ordering {
-        (self.round, self.kind).cmp(&(other.round, other.kind))
+        (self.round, self.kind, self.number).cmp(&(other.round, other.kind, other.number))
     }
 }
 
@@ -419,6 +430,7 @@ mod tests {
             pr: 0,
             round: 0,
             kind: Kind::Request,
+            number: 0,
         })
     }
 
@@ -427,7 +439,12 @@ mod tests {
     #[test]
     fn a_letter_is_known_by_the_whole_name_of_its_file() {
         let name = named(FILE);
-        assert_eq!((name.pr, name.round, name.kind), (46, 2, Kind::Review));
+        assert_eq!(
+            (name.pr, name.round, name.kind, name.number),
+            (46, 2, Kind::Review, 1)
+        );
+        let third = named("pr-46-2026-12-14-r1-request-3.md");
+        assert_eq!((third.kind, third.number), (Kind::Request, 3));
         for other in [
             "pr-46-2026-12-14-r2-review.md.tmp",
             "pr-46-2026-12-14-r2-review (1).md",
@@ -436,6 +453,13 @@ mod tests {
             "pr-46-2026-12-14-r+2-review.md",
             "pr-46-14-12-2026-r2-review.md",
             "pr-46-2026-12-14-r2-handoff.md",
+            // Only requests are numbered, and the first one is not.
+            "pr-46-2026-12-14-r2-review-2.md",
+            "pr-46-2026-12-14-r2-response-2.md",
+            "pr-46-2026-12-14-r2-request-1.md",
+            "pr-46-2026-12-14-r2-request-02.md",
+            "pr-46-2026-12-14-r2-request-.md",
+            "pr-46-2026-12-14-r2-request-2b.md",
             "postman-2026-12-15-r2-review.md",
             "pr-46-2026-12-1я-r2-review.md",
             "frame.md",
@@ -448,6 +472,8 @@ mod tests {
     fn letters_of_a_pull_request_come_in_order() {
         let order = [
             "pr-46-2026-12-14-r1-request.md",
+            "pr-46-2026-12-14-r1-request-2.md",
+            "pr-46-2026-12-14-r1-request-10.md",
             "pr-46-2026-12-14-r1-review.md",
             "pr-46-2026-12-14-r1-response.md",
             "pr-46-2026-12-14-r2-review.md",
