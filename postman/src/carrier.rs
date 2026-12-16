@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use disp::agents;
@@ -29,7 +30,8 @@ use crate::config::Config;
 use crate::ledger::{DROPPED, Entry, Ledger, Progress, Step};
 use crate::letter::{self, Found, Kind, Letter, Name, Verdict};
 use crate::outside::{Outside, Pull, Said};
-use crate::project::{self, Place, Project};
+use crate::project::{self, Places, Project};
+use crate::repository::Place;
 use crate::state::{State, Waiting};
 
 /// How long a file must have been left alone before it is read as a letter.
@@ -60,6 +62,10 @@ enum Wait {
     GitHub,
     /// The delivery log cannot be read or written.
     Log(String),
+    /// Git does not tell which repository the letter is in.
+    Repository(String),
+    /// There are files with its name that hold different things.
+    Versions(String),
     /// The author's pane is in focus.
     Focused(String),
     /// The author is at work, or waits for the owner.
@@ -84,6 +90,8 @@ impl Wait {
             Wait::Paused => "paused",
             Wait::GitHub => "github",
             Wait::Log(_) => "log",
+            Wait::Repository(_) => "repository",
+            Wait::Versions(_) => "versions",
             Wait::Focused(_) => "focus",
             Wait::Busy(_) => "busy",
             Wait::Covered(_) => "covered",
@@ -116,6 +124,16 @@ impl Wait {
                 "the delivery log cannot be used: {err}",
                 "журнал доставки недоступен: {err}",
                 "журнал доставки недоступний: {err}"
+            ),
+            Wait::Repository(top) => tr!(
+                "git does not tell which repository {top} is",
+                "git не говорит, что за репозиторий в {top}",
+                "git не каже, що за репозиторій у {top}"
+            ),
+            Wait::Versions(files) => tr!(
+                "there are different versions of it: {files}; choose with postman send <letter>",
+                "есть разные версии этого письма: {files}; выбери: postman send <письмо>",
+                "є різні версії цього листа: {files}; вибери: postman send <лист>"
             ),
             Wait::Focused(place) => tr!(
                 "the author's pane {place} is in focus",
@@ -160,6 +178,8 @@ impl Wait {
         match self {
             Wait::Writing | Wait::Paused | Wait::Unheard => None,
             Wait::GitHub | Wait::Log(_) => (now - since >= GITHUB_SILENT).then_some("silent"),
+            Wait::Repository(_) => (now - since >= GITHUB_SILENT).then_some("repository"),
+            Wait::Versions(_) => Some("versions"),
             Wait::Focused(_) | Wait::Busy(_) => Some("waits"),
             Wait::Covered(_) => Some("covered"),
             Wait::Failed(_) => Some("failed"),
@@ -205,6 +225,7 @@ pub struct Carrier {
     ledger: Ledger,
     pulls: HashMap<(PathBuf, u64), (Instant, Pull)>,
     retry: HashMap<String, Instant>,
+    places: Rc<Places>,
     /// The event journal of disp, read once for a look.
     journal: OnceCell<Vec<JournalEvent>>,
 }
@@ -220,6 +241,7 @@ impl Carrier {
             ledger,
             pulls: HashMap::new(),
             retry: HashMap::new(),
+            places: Rc::default(),
             journal: OnceCell::new(),
         })
     }
@@ -237,9 +259,9 @@ impl Carrier {
         let rows = Board::load().rows();
         let earlier = self.state.queue();
         let mut queue = Vec::new();
-        // A letter copied to another folder or working copy is the same letter.
+        // A letter copied to another folder or project is the same letter.
         let mut seen = HashSet::new();
-        for project in project::known(&rows, &self.config) {
+        for project in project::known(&rows, &self.config, &self.places) {
             let letters = letter::mailbox(&project.boxes);
             for found in &letters {
                 if !seen.insert(found.sha256.clone()) {
@@ -304,7 +326,12 @@ impl Carrier {
                 }
             }
         };
-        if let Some(about) = wait.told_as(first, now) {
+        // One question about all versions of a letter.
+        let asked = matches!(wait, Wait::Versions(_))
+            && self
+                .versions(case)
+                .any(|(_, progress)| progress.told.contains("versions"));
+        if let Some(about) = wait.told_as(first, now).filter(|_| !asked) {
             let text = tr!("waits: {}", "ждёт: {}", "чекає: {}", wait.why());
             // Not logged, not told: the next look tells it.
             let _ = self.tell_owner(case, about, &text);
@@ -374,7 +401,7 @@ impl Carrier {
         self.ledger = self.state.ledger().map_err(|err| err.to_string())?;
         self.journal = OnceCell::new();
         let rows = Board::load().rows();
-        for project in project::known(&rows, &self.config) {
+        for project in project::known(&rows, &self.config, &self.places) {
             let letters = letter::mailbox(&project.boxes);
             let Some(found) = letters.iter().find(|found| found.path == path) else {
                 continue;
@@ -417,6 +444,16 @@ impl Carrier {
         Ok(())
     }
 
+    /// The files with the name of the letter that hold something else, and what was done with
+    /// them.
+    fn versions<'a>(&self, case: &Case<'a>) -> impl Iterator<Item = (&'a Found, Progress)> {
+        let found = case.found;
+        case.letters
+            .iter()
+            .filter(|other| other.file == found.file && other.sha256 != found.sha256)
+            .map(|other| (other, self.ledger.progress(&other.sha256)))
+    }
+
     /// Whether the writer of the letter is done with it: a letter is the last thing an agent
     /// writes in a turn, and that turn must be over. Every session of that agent that was in a
     /// turn when the letter was written may be the writer, so all of them must have ended it,
@@ -452,14 +489,30 @@ impl Carrier {
     fn carry(&mut self, case: &mut Case) -> Result<(), Wait> {
         let found = case.found;
         let asked = case.progress.asked.is_some();
-        // A copy made before the letter was changed holds what the writer took back.
-        let outdated = case.letters.iter().any(|other| {
-            other.file == found.file
-                && other.sha256 != found.sha256
-                && other.written > found.written
-        });
-        if outdated && !asked && !case.progress.posted {
-            return Ok(());
+        let Some(project) = case.project.id() else {
+            let top = case.project.top.to_string_lossy().into_owned();
+            return Err(Wait::Repository(top));
+        };
+        let went_out = !asked && self.ledger.knew_another(&project, found);
+        if !asked && !case.progress.posted {
+            let others: Vec<&Found> = self
+                .versions(case)
+                .filter(|(_, progress)| went_out || progress.closed.is_none())
+                .map(|(other, _)| other)
+                .collect();
+            if went_out {
+                // A copy from before the letter was changed holds what the writer took back.
+                if others.iter().any(|other| other.written > found.written) {
+                    return Ok(());
+                }
+            } else if !others.is_empty() {
+                // The times of the files do not tell which one counts: a copy may be newer
+                // than what it was made of.
+                let files = others.into_iter().chain([found]);
+                let mut files: Vec<_> = files.map(|it| it.path.display().to_string()).collect();
+                files.sort();
+                return Err(Wait::Versions(files.join(", ")));
+            }
         }
         let letter = match &found.letter {
             Ok(letter) => letter,
@@ -472,11 +525,11 @@ impl Carrier {
                 return self.hand_over(case, "malformed", &text);
             }
         };
-        if !asked && self.ledger.knew_another(&case.project.top, found) {
+        if went_out {
             let text = tr!(
-                "was changed after it had been delivered: look at it yourself",
-                "изменено после доставки: посмотри сам",
-                "змінено після доставки: подивися сам"
+                "differs from the letter of this name that was delivered or dropped: look at it yourself",
+                "отличается от уже доставленного или отменённого письма с тем же именем: посмотри сам",
+                "відрізняється від уже доставленого або скасованого листа з тією ж назвою: подивися сам"
             );
             return self.hand_over(case, "changed", &text);
         }
@@ -936,7 +989,7 @@ impl Carrier {
             // The log numbers it.
             n: 0,
             ts: config::now(),
-            project: case.project.top.to_string_lossy().into_owned(),
+            project: case.project.id().unwrap_or_default(),
             letter: case.found.path.to_string_lossy().into_owned(),
             sha256: case.found.sha256.clone(),
             step,

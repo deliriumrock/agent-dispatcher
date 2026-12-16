@@ -10,15 +10,16 @@
 //! panel may be started by a link with any name. Linux tells the executable in `/proc`, also
 //! of a program that has been replaced since. Elsewhere `lsof` tells the file a process runs.
 //! The path `ps` tells is the one it was started by: that may lead to another file by now, or
-//! nowhere. A file tells the version only when the process runs this very one.
+//! nowhere. A file tells the version only when the process runs this very one, and a process
+//! whose file nobody tells may be any program.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::env_nonempty;
 use crate::detect::{self, base_name, run_to_end, run_until};
@@ -30,6 +31,14 @@ const PROGRAMS: [&str; 3] = ["disp", "disp-tray", "disp-gui"];
 
 /// What Linux adds to the path of an executable whose file is gone or replaced.
 const DELETED: &str = " (deleted)";
+
+/// What `lsof` adds to a process whose executable the system hides from its own user: it has
+/// rights of its own, as `ssh-agent` does, and no program of disp has. In `/proc` such a
+/// process is passed over too.
+const HIDDEN: &str = " (readlink: Permission denied)";
+
+/// How many links are followed, as in the system itself.
+const LINKS: usize = 40;
 
 /// How long a program may take to tell its version, and `ps` to list the processes.
 const ANSWER_WAIT: Duration = Duration::from_secs(3);
@@ -72,7 +81,8 @@ impl fmt::Display for Build {
 pub struct Program {
     /// The process number.
     pub pid: u32,
-    /// The name of the program: `disp`, `disp-tray` or `disp-gui`.
+    /// The name of the program: `disp`, `disp-tray` or `disp-gui`. Of a process that may be
+    /// one of them, the name it was started by.
     pub name: String,
     /// Whether it is a hook, `disp hook <agent>`: it ends by itself within seconds.
     pub hook: bool,
@@ -184,21 +194,105 @@ fn from_proc(proc: &Path) -> Result<Vec<Program>> {
     Ok(found)
 }
 
-/// The programs by what `ps` tells. An error when it does not answer, or when its list does
-/// not have this very process: then others may be missing too.
+/// The programs by what `ps` and `lsof` tell. An error when they do not answer, or when a list
+/// does not have this very process: then others may be missing too.
 fn from_ps() -> Result<Vec<Program>> {
     let listing = ps("pid=,etime=,comm=")?;
     let commands = ps("pid=,args=")?;
-    let own = std::process::id().to_string();
-    let lists_own = |text: &str| {
-        text.lines()
-            .any(|line| line.split_whitespace().next() == Some(own.as_str()))
-    };
-    let files = running_files()?;
-    if !lists_own(&listing) || !lists_own(&commands) || !files.contains_key(&std::process::id()) {
+    let own = std::process::id();
+    let mut files = running_files(&[])?;
+    if !pids(&listing).any(|pid| pid == own)
+        || !pids(&commands).any(|pid| pid == own)
+        || !files.contains_key(&own)
+    {
         return Err(unknown());
     }
-    Ok(read_ps(&listing, &commands, &files, SystemTime::now()))
+    let untold = |files: &HashMap<u32, Vec<RunningFile>>| -> Vec<u32> {
+        pids(&listing).filter(|pid| !is_told(files, *pid)).collect()
+    };
+    // Those that `lsof` left out may have ended before it came to them.
+    let mut untellable = HashSet::new();
+    let left_out = untold(&files);
+    if !left_out.is_empty() {
+        files.extend(running_files(&left_out)?);
+        let alive: HashSet<u32> = running(&ps("pid=,stat=")?).collect();
+        untellable.extend(untold(&files).into_iter().filter(|pid| alive.contains(pid)));
+    }
+    let now = SystemTime::now();
+    Ok(read_ps(&listing, &commands, &files, &untellable, now))
+}
+
+/// The process numbers at the beginning of the lines of a listing of `ps`.
+fn pids(listing: &str) -> impl Iterator<Item = u32> {
+    listing
+        .lines()
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+}
+
+/// The processes that run, from a listing `<pid> <state>`. One that has ended and waits for
+/// its parent to notice (`Z`) runs nothing.
+fn running(listing: &str) -> impl Iterator<Item = u32> {
+    listing.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        let pid = words.next()?.parse().ok()?;
+        (!words.next()?.starts_with('Z')).then_some(pid)
+    })
+}
+
+/// Whether `lsof` tells enough of the process: the file it runs, or that it is hidden.
+fn is_told(files: &HashMap<u32, Vec<RunningFile>>, pid: u32) -> bool {
+    files.get(&pid).is_some_and(|files| {
+        files.iter().any(|file| {
+            (file.path.is_absolute() && file.number.is_some())
+                || file.path.to_string_lossy().ends_with(HIDDEN)
+        })
+    })
+}
+
+/// Whether `path` still leads where it led at the moment `at`: no link on the way and not the
+/// file itself has been made, moved or written since. The moment is known to the second.
+fn leads_there_since(path: &Path, at: SystemTime) -> bool {
+    let Some(at) = at
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|at| i64::try_from(at.as_secs()).ok())
+    else {
+        return false;
+    };
+    let unchanged = |meta: &fs::Metadata| meta.ctime() + 1 < at;
+    let mut links = 0;
+    let mut here = PathBuf::from("/");
+    let mut rest = path.to_path_buf();
+    if !rest.is_absolute() {
+        return false;
+    }
+    loop {
+        let mut parts = rest.components();
+        let Some(part) = parts.next() else {
+            return fs::symlink_metadata(&here)
+                .is_ok_and(|meta| meta.is_file() && unchanged(&meta));
+        };
+        let left = parts.as_path().to_path_buf();
+        // An absolute target begins at the root again, and `..` leads up from a real directory.
+        let next = match part {
+            Component::ParentDir => here.parent().unwrap_or(&here).to_path_buf(),
+            part => here.join(part),
+        };
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.is_symlink() => {
+                links += 1;
+                let Ok(target) = fs::read_link(&next) else {
+                    return false;
+                };
+                if links > LINKS || !unchanged(&meta) {
+                    return false;
+                }
+                rest = target.join(left);
+            }
+            Ok(_) => (here, rest) = (next, left),
+            Err(_) => return false,
+        }
+    }
 }
 
 /// A file a process runs, as `lsof` tells it: on macOS its libraries are such files too.
@@ -209,17 +303,23 @@ struct RunningFile {
     number: Option<u64>,
 }
 
-/// The files the processes run, by process number. `lsof` ends with an error also when it only
-/// had to leave something out, so its exit code tells nothing.
-fn running_files() -> Result<HashMap<u32, Vec<RunningFile>>> {
+/// The files the processes `pids` run, or all processes when none are named, by process number.
+/// `lsof` ends with an error also when it only had to leave something out, so its exit code
+/// tells nothing.
+fn running_files(pids: &[u32]) -> Result<HashMap<u32, Vec<RunningFile>>> {
     // On macOS it lies outside the `PATH` of a service.
     let lsof = detect::which("lsof").unwrap_or_else(|| PathBuf::from("/usr/sbin/lsof"));
-    run_to_end(
-        Command::new(lsof).args(["-d", "txt", "-F", "pfDin"]),
-        Instant::now() + FILES_WAIT,
-    )
-    .map(|(_, listing)| read_lsof(&listing))
-    .map_err(|_| unknown())
+    let mut command = Command::new(lsof);
+    command.args(["-d", "txt", "-F", "pfDin"]);
+    // Its remarks are read too.
+    command.env("LC_ALL", "C");
+    if !pids.is_empty() {
+        let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+        command.args(["-a", "-p", &pids.join(",")]);
+    }
+    run_to_end(&mut command, Instant::now() + FILES_WAIT)
+        .map(|(_, listing)| read_lsof(&listing))
+        .map_err(|_| unknown())
 }
 
 /// Reads a listing of `lsof -F pfDin`: a line `p…` begins a process, `f…` a file of it; `D0x…`
@@ -272,11 +372,14 @@ fn unknown() -> Error {
 }
 
 /// The programs from two listings of `ps`, `<pid> <time since the start> <program>` and
-/// `<pid> <command line>`, taken at the moment `now`, and the files the processes run.
+/// `<pid> <command line>`, taken at the moment `now`, and the files the processes run. Nobody
+/// knows what those in `unknown` run: each may be a program of disp, whatever its name, unless
+/// the path it was started by has led to another one all the time.
 fn read_ps(
     listing: &str,
     commands: &str,
     files: &HashMap<u32, Vec<RunningFile>>,
+    unknown: &HashSet<u32>,
     now: SystemTime,
 ) -> Vec<Program> {
     let field = |line: &str| {
@@ -298,11 +401,16 @@ fn read_ps(
                 let runs = runs.iter().map(|file| file.path.as_path());
                 runs.chain(resolved.as_deref())
             };
-            let name = paths()
-                .chain([path.as_path()])
-                .find_map(|path| program_name(&without_mark(path)))?;
             let started =
                 seconds(&elapsed).and_then(|secs| now.checked_sub(Duration::from_secs(secs)));
+            let may_be_any = || {
+                unknown.contains(&pid)
+                    && !started.is_some_and(|started| leads_there_since(&path, started))
+            };
+            let name = paths()
+                .chain([path.as_path()])
+                .find_map(|path| program_name(&without_mark(path)))
+                .or_else(|| may_be_any().then(|| base_name(&started_as)))?;
             let command = commands
                 .lines()
                 .filter_map(field)
@@ -356,6 +464,7 @@ fn seconds(elapsed: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::thread;
 
     use super::*;
     use crate::fakeproc::FakeProc;
@@ -464,16 +573,22 @@ mod tests {
         let link = link.display();
         let gone = dir.join("gone/disp");
         let gone = gone.display();
+        script(&dir.join("vim"), "vim");
+        let editor = dir.join("editor");
+        assert!(symlink(dir.join("vim"), &editor).is_ok());
+        let editor = editor.display();
         let later = SystemTime::now() + Duration::from_secs(100);
         let listing = format!(
             "  30    00:50 {link}\n  31 01-00:00:00 {link}\n  32 00:01 /Users/u/My Apps/disp-gui\n\
              33 00:01 vim\n  34 00:01 disp\n  35 00:01 {gone}\n  36 00:50 /gone/panel\n\
-             37 00:50 panel\n  38 00:50 panel\n"
+             37 00:50 panel\n  38 00:50 panel\n  39 00:50 /gone/my panel\n\
+             40 00:50 {editor}\n  41 01-00:00:00 {editor}\n"
         );
         let commands = format!(
             "  30 {link} hook somebody Stop\n  31 {link} watch\n  32 /Users/u/My Apps/disp-gui\n\
              33 vim disp hook claude\n  34 disp hook claude\n  35 {gone} watch\n\
-             36 /gone/panel watch\n  37 panel\n  38 panel\n"
+             36 /gone/panel watch\n  37 panel\n  38 panel\n  39 /gone/my panel watch\n\
+             40 {editor}\n  41 {editor}\n"
         );
         let runs = |path: &Path| RunningFile {
             path: path.to_path_buf(),
@@ -493,7 +608,8 @@ mod tests {
             ..runs(&exe)
         };
         files.insert(38, vec![other]);
-        let found = read_ps(&listing, &commands, &files, later);
+        let unknown = HashSet::from([30, 39, 40, 41]);
+        let found = read_ps(&listing, &commands, &files, &unknown, later);
         let seen: Vec<_> = found
             .iter()
             .map(|program| (program.pid, program.name.as_str(), program.hook))
@@ -509,6 +625,10 @@ mod tests {
                 (36, "disp", false),
                 (37, "disp-tray", false),
                 (38, "disp", false),
+                // Nobody tells what it runs, and the path does only when it has not been changed
+                // since the start.
+                (39, "my panel", false),
+                (41, "editor", false),
             ]
         );
         // The version is told only by a file the process is known to run, and only when it
@@ -534,6 +654,50 @@ mod tests {
         );
         assert_eq!((files[1].device, files[1].number), (None, None));
         assert!(found.contains_key(&31) && read_lsof("ftxt\nn/lib\n").is_empty());
+        assert!(is_told(&found, 30) && !is_told(&found, 31));
+        let unread = read_lsof(
+            "p32\nftxt\nn/proc/32/exe (readlink: Permission denied)\np33\np34\nftxt\n\
+             n/proc/34/exe (readlink: No such file or directory)\n",
+        );
+        assert!(is_told(&unread, 32));
+        assert!((33..36).all(|pid| !is_told(&unread, pid)));
+    }
+
+    #[test]
+    fn a_path_leads_there_only_while_nothing_on_the_way_has_changed() {
+        let dir = std::env::temp_dir().join(format!("disp-leads-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(dir.join("v1/bin")).is_ok());
+        script(&dir.join("v1/bin/tool"), "");
+        // `panel` leads through `now`, a link in the middle of the way.
+        assert!(symlink("v1", dir.join("now")).is_ok());
+        assert!(symlink("now/../now/bin/tool", dir.join("panel")).is_ok());
+        assert!(symlink("loop", dir.join("loop")).is_ok());
+        let after = SystemTime::now() + Duration::from_secs(10);
+        let before = SystemTime::now() - Duration::from_secs(10);
+        for name in ["v1/bin/tool", "now/bin/tool", "panel"] {
+            assert!(leads_there_since(&dir.join(name), after), "{name}");
+            assert!(!leads_there_since(&dir.join(name), before), "{name}");
+        }
+        for name in ["gone", "loop", "now", "v1/bin"] {
+            assert!(!leads_there_since(&dir.join(name), after), "{name}");
+        }
+        assert!(!leads_there_since(Path::new("tool"), after));
+        // Everything but the link in the middle was there before.
+        thread::sleep(Duration::from_millis(3100));
+        assert!(fs::remove_file(dir.join("now")).is_ok());
+        assert!(symlink("v1", dir.join("now")).is_ok());
+        let start = SystemTime::now() - Duration::from_millis(200);
+        assert!(leads_there_since(&dir.join("v1/bin/tool"), start));
+        assert!(!leads_there_since(&dir.join("panel"), start));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_process_that_has_ended_runs_nothing() {
+        let listing = "  30 Ss\n  31 Z+\n 320 R\n?\n";
+        assert_eq!(running(listing).collect::<Vec<_>>(), [30, 320]);
+        assert_eq!(pids(listing).collect::<Vec<_>>(), [30, 31, 320]);
     }
 
     #[test]

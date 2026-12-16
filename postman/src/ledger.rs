@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::letter::Found;
+use crate::repository::name_of;
 
 /// The name of the log in a task folder.
 pub const FILE: &str = "deliveries.jsonl";
@@ -52,7 +53,8 @@ pub struct Entry {
     pub n: u64,
     /// When, in unix seconds.
     pub ts: i64,
-    /// The main working copy of its project.
+    /// What tells the repository of its project from others (`Repository::id`).
+    #[serde(default)]
     pub project: String,
     /// The file of the letter.
     pub letter: String,
@@ -145,13 +147,16 @@ impl Ledger {
     }
 
     /// Whether the letter went out, or was dropped, while it held something else than now. It
-    /// is the same letter by the name of its file in the project with the main working copy
-    /// `project`, in whatever folder: what went out may have been a copy. One that was only
-    /// refused may be put right.
-    pub fn knew_another(&self, project: &Path, letter: &Found) -> bool {
+    /// is the same letter by the name of its file in the repository `project`, in whatever
+    /// folder or clone: what went out may have been a copy. A repository may have several
+    /// addresses, so one of the same name counts too: nothing then goes out a second time
+    /// unseen. One that was only refused may be put right.
+    pub fn knew_another(&self, project: &str, letter: &Found) -> bool {
         self.entries.iter().any(|entry| {
-            Path::new(&entry.project) == project
-                && Path::new(&entry.letter).file_name() == letter.path.file_name()
+            let path = Path::new(&entry.letter);
+            (path == letter.path
+                || (path.file_name() == letter.path.file_name()
+                    && name_of(&entry.project) == name_of(project)))
                 && entry.sha256 != letter.sha256
                 && match entry.step {
                     Step::Posted | Step::Copied | Step::Woken => true,
@@ -218,7 +223,7 @@ mod tests {
         Entry {
             n: 0,
             ts: 1,
-            project: "/p".to_string(),
+            project: "github.com/me/p".to_string(),
             letter: letter.to_string(),
             sha256: sha256.to_string(),
             step,
@@ -287,16 +292,27 @@ mod tests {
                 written: SystemTime::UNIX_EPOCH,
                 letter: Err(String::new()),
             };
-            let changed = |letter| log.knew_another(Path::new("/p"), &found(letter, "new"));
+            let changed = |letter| log.knew_another("github.com/me/p", &found(letter, "new"));
             assert!(changed("/a") && changed("/c"));
             // A letter that was refused is put right, and goes.
             assert!(!changed("/b") && !changed("/d"));
-            assert!(!log.knew_another(Path::new("/p"), &found("/a", "a")));
-            // The same letter in another folder, and another one of another project.
+            assert!(!log.knew_another("github.com/me/p", &found("/a", "a")));
+            // The same letter in another folder, also by another address of the repository, and
+            // another one of another project.
             assert!(changed("/folder/a"));
-            assert!(!log.knew_another(Path::new("/q"), &found("/a", "new")));
+            let there = found("/folder/a", "new");
+            assert!(log.knew_another("alias/me/p", &there));
+            assert!(!log.knew_another("github.com/me/q", &there));
+            assert!(log.knew_another("github.com/me/q", &found("/a", "new")));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_without_a_project_still_counts() {
+        let line = r#"{"n":1,"ts":1,"letter":"/a","sha256":"a","step":"posted","detail":"sent"}"#;
+        let entry = serde_json::from_str::<Entry>(line);
+        assert!(entry.is_ok_and(|entry| entry.step == Step::Posted));
     }
 
     #[test]
