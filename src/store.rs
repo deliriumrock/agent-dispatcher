@@ -48,7 +48,7 @@ impl Quiet {
 }
 
 /// A journal entry: a status change of a session.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEvent {
     /// The time of the event.
     #[serde(default)]

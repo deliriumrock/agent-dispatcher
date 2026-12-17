@@ -8,7 +8,8 @@
 //! another folder or working copy, and when one of the logs is lost. The lines of a letter
 //! are numbered, so its history reads in one order, also when one log is behind the other.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -76,8 +77,8 @@ pub struct Entry {
     /// What GitHub knows its pull request by, once it has told.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pull: String,
-    /// When the letter was written, in unix seconds: a copy made later does not tell. 0 in a
-    /// log of an earlier build.
+    /// When the letter was written, in nanoseconds of unix time: a copy made later does not tell.
+    /// Two letters may be written in one second, and one of them overtakes the other.
     #[serde(default)]
     pub written: i64,
     /// What was done.
@@ -85,6 +86,11 @@ pub struct Entry {
     /// More about it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
+    /// What lay in the mailboxes when the owner asked to deliver the letter: the letters with its
+    /// number, each by the name of its file and its digest, and the directories that could not be
+    /// looked into. The owner has decided past these, and knew of nothing else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub past: Vec<String>,
 }
 
 /// A letter as it is looked up in the log.
@@ -163,8 +169,8 @@ pub struct Progress {
     pub told: BTreeSet<String>,
     /// The owner asked to deliver it, to this session if it is not empty.
     pub asked: Option<String>,
-    /// When the owner did, in unix seconds.
-    pub asked_at: i64,
+    /// What there was when the owner did ([`Entry::past`]).
+    pub past: BTreeSet<String>,
     /// How it ended.
     pub closed: Option<String>,
     /// It went to another pull request, or may have done so.
@@ -174,7 +180,7 @@ pub struct Progress {
 }
 
 /// The delivery log, as it was read.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Ledger {
     path: PathBuf,
     entries: Vec<Entry>,
@@ -331,7 +337,7 @@ impl Ledger {
                 // What came before does not count: the owner has decided.
                 Step::Asked => {
                     progress.asked = Some(entry.detail.clone());
-                    progress.asked_at = entry.ts;
+                    progress.past = entry.past.iter().cloned().collect();
                     progress.telling.clear();
                     progress.told.clear();
                     progress.typing = false;
@@ -366,13 +372,21 @@ impl Ledger {
         })
     }
 
-    /// Whether the log has what came of the typing that `note` tells of, or the note itself.
+    /// Whether the log has what came of the typing that `note` tells of, or the note itself. The
+    /// number in the note is the one the next line would have had ([`Ledger::next`]): what is known
+    /// of an earlier attempt tells nothing of this one, be it in the same second.
     pub fn knows_typing(&self, note: &Entry) -> bool {
         self.entries.iter().any(|entry| {
             (&entry.sha256, &entry.letter) == (&note.sha256, &note.letter)
-                && matches!(entry.step, Step::Typing | Step::Woken)
-                && entry.ts >= note.ts
+                && matches!(entry.step, Step::Typing | Step::Woken | Step::Closed)
+                && entry.n >= note.n
         })
+    }
+
+    /// The number the next line about a letter with the digest `sha256` gets.
+    pub fn next(&self, sha256: &str) -> u64 {
+        let known = { self.entries.iter() }.filter(|entry| entry.sha256 == sha256);
+        known.map(|entry| entry.n).max().unwrap_or_default() + 1
     }
 
     /// How many lines there are about letters with the digest `sha256`, of any pull request.
@@ -383,18 +397,16 @@ impl Ledger {
             .count()
     }
 
-    /// What GitHub knows the pull requests by, as it has told before: by the address of the
-    /// repository and the number in the name of the letter.
-    pub fn pulls(&self) -> HashMap<(String, u64), String> {
-        self.entries
-            .iter()
-            .filter(|entry| !entry.pull.is_empty())
-            .filter_map(|entry| {
-                let file = Path::new(&entry.letter).file_name()?.to_str()?;
-                let number = (entry.project.clone(), Name::parse(file)?.pr);
-                Some((number, entry.pull.clone()))
-            })
-            .collect()
+    /// Whether the pull request `number` of the repository with the address `project` was once the one
+    /// that GitHub knows by `pull`.
+    pub fn was_pull(&self, project: &str, number: u64, pull: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            let file = || Path::new(&entry.letter).file_name()?.to_str();
+            (entry.project.as_str(), entry.pull.as_str()) == (project, pull)
+                && file()
+                    .and_then(Name::parse)
+                    .is_some_and(|it| it.pr == number)
+        })
     }
 
     /// The lines about a letter of the same file name and pull request that held something else.
@@ -417,12 +429,16 @@ impl Ledger {
         })
     }
 
-    /// The digests of what the letter held before and was about to be posted as.
-    pub fn unconfirmed(&self, key: Key) -> Vec<String> {
-        self.others(key)
-            .filter(|entry| entry.step == Step::Posting)
-            .map(|entry| entry.sha256.clone())
-            .collect()
+    /// The digests of what the letter held before and was about to be posted as, where nobody knows
+    /// whether it was.
+    pub fn unconfirmed(&self, key: Key) -> BTreeSet<String> {
+        let digests = |step: Step| -> BTreeSet<String> {
+            { self.others(key) }
+                .filter(|entry| entry.step == step)
+                .map(|entry| entry.sha256.clone())
+                .collect()
+        };
+        &digests(Step::Posting) - &digests(Step::Posted)
     }
 
     /// Whether the owner has sent the letter while it held something else.
@@ -434,14 +450,7 @@ impl Ledger {
     /// to add to, and gives it the next number in the history of its letter. Returns once the
     /// first is on the disk, or with the error of either.
     pub fn append(&mut self, mut entry: Entry, folder: Option<&Path>) -> io::Result<()> {
-        entry.n = self
-            .entries
-            .iter()
-            .filter(|other| other.sha256 == entry.sha256)
-            .map(|other| other.n)
-            .max()
-            .unwrap_or_default()
-            + 1;
+        entry.n = self.next(&entry.sha256);
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
         self.entries.push(entry);
@@ -450,29 +459,52 @@ impl Ledger {
     }
 }
 
-/// The lines of a log, none when there is no such file. A line that does not read, such as
-/// one cut off by a full disk, is passed over.
+/// The lines of a log, none when there is no such file. What was cut off at its end, by a full disk
+/// or with the power, is passed over: a step is taken only once the line before it is there. Any
+/// other line that does not read may tell that a letter went out, or that the owner does not want it
+/// to, so a log with one is not read in part.
 fn entries(path: &Path) -> io::Result<Vec<Entry>> {
-    let text = match fs::read(path) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(err),
+    let wrong = |err: &dyn Display| format!("{}: {err}", path.display());
+    let bytes = match fs::read(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+        bytes => bytes.map_err(|err| io::Error::new(err.kind(), wrong(&err)))?,
     };
-    Ok(text
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect())
+    bytes[..end_of_lines(&bytes)]
+        .split(|byte| *byte == b'\n')
+        .enumerate()
+        .filter(|(_, line)| !line.trim_ascii().is_empty())
+        .map(|(at, line)| {
+            serde_json::from_slice(line).map_err(|_| {
+                let what = format!("line {} is not an entry", at + 1);
+                io::Error::new(ErrorKind::InvalidData, wrong(&what))
+            })
+        })
+        .collect()
 }
 
-/// Adds a line to the file. One cut off before must not swallow it.
+/// Where the lines of a log end, and what was cut off begins.
+fn end_of_lines(bytes: &[u8]) -> usize {
+    let last = { bytes.iter() }
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    // A person who edits it may leave out the end of the last line.
+    let is_line = serde_json::from_slice::<Entry>(&bytes[last..]).is_ok();
+    if is_line { bytes.len() } else { last }
+}
+
+/// Adds a line to the file, in the place of one that was cut off.
 fn add(path: &Path, line: &str) -> io::Result<()> {
-    let cut = match fs::read(path) {
-        Ok(bytes) => bytes.last().is_some_and(|last| *last != b'\n'),
-        Err(err) if err.kind() == ErrorKind::NotFound => false,
-        Err(err) => return Err(err),
+    let bytes = match fs::read(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+        bytes => bytes?,
     };
+    let end = end_of_lines(&bytes);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    file.write_all(format!("{}{line}", if cut { "\n" } else { "" }).as_bytes())?;
+    if end < bytes.len() {
+        file.set_len(u64::try_from(end).map_err(io::Error::other)?)?;
+    }
+    let is_open = bytes[..end].last().is_some_and(|last| *last != b'\n');
+    file.write_all(format!("{}{line}", if is_open { "\n" } else { "" }).as_bytes())?;
     file.sync_data()
 }
 
@@ -494,6 +526,7 @@ mod tests {
             written: 0,
             step,
             detail: detail.to_string(),
+            past: Vec::new(),
         }
     }
 
@@ -545,6 +578,27 @@ mod tests {
             log.entries.push(asked);
             let b = progress(&log, "b");
             assert!(b.closed.is_none() && b.told.is_empty() && b.asked.as_deref() == Some("s"));
+            // The owner decides past what there is when they ask, not past what there was.
+            for (n, past) in [(10, "before"), (11, "now")] {
+                log.entries.push(Entry {
+                    n,
+                    past: vec![past.to_string()],
+                    ..entry("/b", "b", Step::Asked, "s")
+                });
+            }
+            let past = progress(&log, "b").past;
+            assert!(past.contains("now") && !past.contains("before"));
+            // Whatever came of a typing is known, and nothing of the next one.
+            for (letter, n) in [("a", 3), ("c", 1)] {
+                let knows = |n| {
+                    let file = format!("/{letter}");
+                    log.knows_typing(&Entry {
+                        n,
+                        ..entry(&file, letter, Step::Woken, "s")
+                    })
+                };
+                assert!(knows(n) && !knows(n + 1), "{letter}");
+            }
             let out = |letter, sha256| log.went_out_changed(key(&found(letter, sha256)));
             assert!(out("/a", "new") && out("/folder/c", "new"));
             // A letter that was refused is put right, and goes.
@@ -853,8 +907,11 @@ mod tests {
             ],
             folders: BTreeMap::new(),
         };
-        let seven = ("github.com/me/p".to_string(), 7);
-        assert_eq!(log.pulls(), HashMap::from([(seven, "P2".to_string())]));
+        let was = |project: &str, number, pull: &str| log.was_pull(project, number, pull);
+        let here = "github.com/me/p";
+        // Whatever it led to once, not only the last.
+        assert!(was(here, 7, "P1") && was(here, 7, "P2"));
+        assert!(!was(here, 7, "P3") && !was(here, 8, "P1") && !was("github.com/me/q", 7, "P1"));
     }
 
     #[test]

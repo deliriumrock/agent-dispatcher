@@ -760,23 +760,42 @@ pub fn repair_roots(board: &Board) -> usize {
     repaired
 }
 
-/// The last `limit` entries of the journal of status changes, oldest first.
+/// The last `limit` entries of the journal of status changes, oldest first. Lines that do not read
+/// are passed over.
 pub fn journal(paths: &Paths, limit: usize) -> Vec<JournalEvent> {
-    read_journal(paths, limit).unwrap_or_default()
+    let bytes = fs::read(paths.events()).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(limit)..]
+        .iter()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
 }
 
-/// The same, or why the journal cannot be read. One that is not there is empty.
-pub fn read_journal(paths: &Paths, limit: usize) -> io::Result<Vec<JournalEvent>> {
+/// All entries of the journal, oldest first, or why they cannot be read. A journal that is not there
+/// is empty. One with a line that is no entry is not read in part: for whoever goes by it, nobody
+/// knows which session that line was about.
+pub fn read_journal(paths: &Paths) -> io::Result<Vec<JournalEvent>> {
     let bytes = match fs::read(paths.events()) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
         bytes => bytes?,
     };
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    Ok(lines[lines.len().saturating_sub(limit)..]
-        .iter()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect())
+    let is_whole = |event: &JournalEvent| {
+        let told = [&event.agent, &event.sid, &event.from, &event.to];
+        event.ts > 0 && told.iter().all(|it| !it.is_empty())
+    };
+    bytes
+        .split(|byte| *byte == b'\n')
+        .enumerate()
+        .filter(|(_, line)| !line.trim_ascii().is_empty())
+        .map(|(at, line)| {
+            let event = serde_json::from_slice(line).ok().filter(is_whole);
+            event.ok_or_else(|| {
+                let what = format!("line {} is not an entry", at + 1);
+                io::Error::new(io::ErrorKind::InvalidData, what)
+            })
+        })
+        .collect()
 }
 
 /// The name of a journal status as a person sees it.
@@ -1090,6 +1109,40 @@ mod tests {
 
         let counts = Counts::of([&command, &other]);
         assert_eq!(counts.working, 2, "в фоне — тоже работа");
+    }
+
+    /// Whoever goes by the journal gets all of it or none; for a person to look at, what reads is
+    /// good enough.
+    #[test]
+    fn a_journal_with_a_damaged_line_is_not_read_in_part() {
+        let dir = std::env::temp_dir().join(format!("disp-journal-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("directory");
+        let paths = Paths {
+            sessions: dir.join("sessions"),
+            conf_file: dir.join("env"),
+            state_dir: dir.clone(),
+        };
+        let line = |ts: i64, from: &str| {
+            format!(r#"{{"ts":{ts},"agent":"claude","sid":"a","from":"{from}","to":"done"}}"#)
+        };
+        let read = |text: &[u8]| {
+            fs::write(paths.events(), text).expect("journal");
+            let strict = read_journal(&paths).map(|all| all.len()).map_err(|err| err.to_string());
+            (strict, journal(&paths, 10).len())
+        };
+        assert_eq!(read_journal(&paths).map(|all| all.len()).ok(), Some(0));
+        let good = line(1, "new");
+        assert_eq!(read(format!("{good}\n\n{good}\n").as_bytes()), (Ok(2), 2));
+        let wrong = |at: usize| Err(format!("line {at} is not an entry"));
+        let cut = &good[..good.len() - 1];
+        assert_eq!(read(format!("{cut}\n{good}\n").as_bytes()), (wrong(1), 1));
+        assert_eq!(read(format!("{good}\n{cut}").as_bytes()), (wrong(2), 1));
+        assert_eq!(read(&[good.as_bytes(), b"\n\xff\n"].concat()), (wrong(2), 1));
+        // Each field tells something that counts.
+        for bad in [line(0, "new"), line(1, ""), good.replace("claude", "")] {
+            assert_eq!(read(format!("{good}\n{bad}\n").as_bytes()), (wrong(2), 2), "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

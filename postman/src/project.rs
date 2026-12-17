@@ -84,20 +84,27 @@ pub struct Project {
     places: Rc<Places>,
 }
 
-/// The mailboxes of the projects the sessions of disp run in, closed ones too, and of those
-/// named in the settings.
-pub fn mailboxes(rows: &[Row], config: &Config) -> Mailboxes {
+/// The mailboxes of the projects the sessions of disp run in, closed ones too, of those named in the
+/// settings, and of the files `letters`: the postman has seen them there, whatever is known of the
+/// sessions now.
+pub fn mailboxes(
+    rows: &[Row],
+    config: &Config,
+    letters: impl IntoIterator<Item = PathBuf>,
+) -> Mailboxes {
     let dirs = rows
         .iter()
         .map(|row| &row.session)
         .filter(|session| session.container.is_none())
         .flat_map(recorded)
         .chain(config.projects.iter().cloned());
+    let tops = letters.into_iter().filter_map(|letter| {
+        let mailbox = letter.ancestors().find(|dir| dir.ends_with(MAILBOX))?;
+        Some(mailbox.ancestors().nth(2)?.to_path_buf())
+    });
+    let copies = dirs.filter_map(|dir| detect::git_toplevel(&dir));
     let mut boxes = Mailboxes::new();
-    for dir in dirs {
-        let Some(copy) = detect::git_toplevel(&dir) else {
-            continue;
-        };
+    for copy in copies.chain(tops) {
         let main = main_copy(&copy);
         for place in [&main, &copy] {
             // One that cannot be looked into is there.

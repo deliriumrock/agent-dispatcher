@@ -119,7 +119,7 @@ fn run(flags: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// `postman status`: whether it runs, and which letters wait for what.
+/// `postman status`: whether it runs, what is wrong, and which letters wait for what.
 fn status() -> Result<(), String> {
     let mut told = String::new();
     for dry in [false, true] {
@@ -152,6 +152,10 @@ fn status() -> Result<(), String> {
             ),
         });
         told.push('\n');
+        for trouble in state.troubles() {
+            let since = age(disp::config::now() - trouble.since);
+            told.push_str(&format!("  {since}  {}\n", trouble.what));
+        }
         for item in state.queue() {
             let waited = age(disp::config::now() - item.since);
             told.push_str(&format!(
@@ -197,7 +201,7 @@ fn carrier(state: &State) -> Result<Carrier, String> {
         dry: state.dry,
         settings: Settings::load(&conf_file),
     };
-    Carrier::new(config, state.clone(), outside)
+    Ok(Carrier::new(config, state.clone(), outside))
 }
 
 /// The path of a letter as the mailboxes have it.

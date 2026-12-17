@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use disp::store;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::ledger::{self, Entry, Ledger};
@@ -47,6 +48,17 @@ pub struct Waiting {
     pub why: String,
     /// Since when, in unix seconds.
     pub since: i64,
+}
+
+/// Something wrong that is no matter of one letter, as the owner is told of it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Trouble {
+    /// What is wrong.
+    pub what: String,
+    /// Since when, in unix seconds.
+    pub since: i64,
+    /// Whether the owner was told.
+    pub told: bool,
 }
 
 /// The directory of the postman.
@@ -120,9 +132,29 @@ impl State {
         }
     }
 
-    /// The letters that waited at the last look.
+    /// The letters that waited at the last look. A list that does not read tells nothing: what
+    /// becomes of a letter does not depend on it.
     pub fn queue(&self) -> Vec<Waiting> {
-        fs::read(self.dir.join("queue.json"))
+        self.list("queue.json")
+    }
+
+    /// What was wrong at the last look.
+    pub fn troubles(&self) -> Vec<Trouble> {
+        self.list("troubles.json")
+    }
+
+    /// Keeps what is wrong, if that has changed.
+    pub fn set_troubles(&self, troubles: &[Trouble]) -> io::Result<()> {
+        if self.troubles() == troubles {
+            return Ok(());
+        }
+        let text = serde_json::to_string_pretty(troubles)?;
+        write(&self.dir.join("troubles.json"), &text)
+    }
+
+    /// What the file `name` lists, nothing when it does not read.
+    fn list<T: DeserializeOwned>(&self, name: &str) -> Vec<T> {
+        fs::read(self.dir.join(name))
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
