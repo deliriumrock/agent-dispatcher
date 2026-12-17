@@ -131,12 +131,8 @@ impl Repository {
     pub fn id(&self) -> Option<String> {
         match self.addresses.as_slice() {
             [] => {
-                let directory = self.copies.last()?.directory.as_path();
                 // It has the name of the directory it is in, as a person calls it.
-                let called = match directory.parent() {
-                    Some(parent) if directory.ends_with(".git") => parent,
-                    _ => directory,
-                };
+                let called = main_settings(self.copies.last()?.directory.clone());
                 Some(called.to_string_lossy().into_owned())
             }
             [(_, address)] => Some(address.to_string()),
@@ -196,9 +192,9 @@ impl Repositories {
             copies: Vec::new(),
             addresses: Vec::new(),
         };
-        // A linked working copy may have settings of its own, so its main one is asked too.
+        // A linked working copy may have settings of its own, so those of the main one count too.
         let mut next = VecDeque::from([top.to_path_buf()]);
-        next.extend(Some(main_copy(top)).filter(|main| main != top));
+        next.extend(Some(main_settings(self.copy(top)?.directory)).filter(|main| main != top));
         while let Some(at) = next.pop_front() {
             found.copies.push(self.copy(&at)?);
             let mut remotes = Vec::new();
@@ -353,8 +349,18 @@ fn on_this_machine(url: &str) -> Option<PathBuf> {
     (!start.contains(':')).then(|| PathBuf::from(url))
 }
 
-/// The root of the main working copy of the repository that `copy` is a working copy of: a
-/// linked one (`git worktree`) has a file `.git` that points into the main one.
+/// Where git goes by the settings of the main working copy, given the git directory all share. Git
+/// does not tell where that working copy is when its git directory lies apart, but in the git
+/// directory itself the same settings hold.
+fn main_settings(directory: PathBuf) -> PathBuf {
+    match directory.parent() {
+        Some(parent) if directory.ends_with(".git") => parent.to_path_buf(),
+        _ => directory,
+    }
+}
+
+/// The root of the main working copy of the repository that `copy` is a working copy of, where
+/// that can be told: a linked one (`git worktree`) has a file `.git` that points into the main one.
 pub fn main_copy(copy: &Path) -> PathBuf {
     let pointer = fs::read_to_string(copy.join(".git")).unwrap_or_default();
     pointer

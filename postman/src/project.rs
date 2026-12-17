@@ -10,7 +10,7 @@ use disp::model::Session;
 
 use crate::config::Config;
 use crate::container::Containers;
-use crate::letter::Found;
+use crate::letter::{Found, MAILBOX};
 use crate::repository::{Place, Repositories, Repository, main_copy, name_of};
 
 /// What git and the container engine told about directories.
@@ -98,7 +98,7 @@ pub fn mailboxes(rows: &[Row], config: &Config) -> Mailboxes {
         };
         let main = main_copy(&copy);
         for place in [&main, &copy] {
-            if place.join("_docs/tasks").is_dir() {
+            if place.join(MAILBOX).is_dir() {
                 boxes.insert(place.clone(), main.clone());
             }
         }
@@ -175,9 +175,13 @@ impl Project {
         own
     }
 
-    /// Whether git tells of its repository now what it told when the mailboxes were read.
-    pub fn is_where_it_was(&self) -> bool {
-        Standing::of(self.places.repositories.of(&self.copy).as_ref()) == self.standing
+    /// Whether both may be of one repository.
+    pub fn may_be(&self, other: &Project) -> bool {
+        let all = &self.places.repositories;
+        match (all.of(&self.copy), all.of(&other.copy)) {
+            (Some(ours), Some(theirs)) => all.place(&ours, &theirs) != Place::Elsewhere,
+            _ => true,
+        }
     }
 
     /// Whether the session works in this project. Reviews are done in fresh clones, so the

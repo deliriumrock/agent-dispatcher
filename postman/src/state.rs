@@ -13,10 +13,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use disp::store;
 use serde::{Deserialize, Serialize};
 
-use crate::ledger::{self, Ledger};
+use crate::ledger::{self, Entry, Ledger};
+use crate::letter;
 
 /// How long a command waits for the postman to finish what it is doing.
 const TURN_WAIT: Duration = Duration::from_secs(120);
+
+/// The file with the time of the first start.
+const SINCE: &str = "since";
+
+/// How the name of the note about a letter that is being typed begins and ends.
+const TYPING: &str = "typing-";
+const NOTE: &str = ".json";
 
 /// A letter that waits, for `postman status` and for the tray.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,20 +76,25 @@ impl State {
     /// Since when letters are carried: the first start. What was written before has been
     /// carried by hand.
     pub fn since(&self, now: i64) -> io::Result<SystemTime> {
-        let path = self.dir.join("since");
-        let since = match fs::read_to_string(&path) {
+        if let Some(since) = self.started()? {
+            return Ok(since);
+        }
+        let now = u64::try_from(now).unwrap_or_default();
+        write(&self.dir.join(SINCE), &now.to_string())?;
+        Ok(UNIX_EPOCH + Duration::from_secs(now))
+    }
+
+    /// The same; `None` before the first start.
+    pub fn started(&self) -> io::Result<Option<SystemTime>> {
+        match fs::read_to_string(self.dir.join(SINCE)) {
             Ok(text) => text
                 .trim()
-                .parse::<u64>()
-                .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                let now = u64::try_from(now).unwrap_or_default();
-                write(&path, &now.to_string())?;
-                now
-            }
-            Err(err) => return Err(err),
-        };
-        Ok(UNIX_EPOCH + Duration::from_secs(since))
+                .parse()
+                .map(|since| Some(UNIX_EPOCH + Duration::from_secs(since)))
+                .map_err(|err| io::Error::new(ErrorKind::InvalidData, err)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// The delivery log of all letters.
@@ -124,27 +137,37 @@ impl State {
         write(&self.dir.join("queue.json"), &text)
     }
 
-    /// Whether the letter known as `letter` was being typed when the postman was last heard of.
-    /// The note stays only when the postman ended in the middle: nobody knows then what was typed.
-    pub fn typing(&self, letter: &str) -> bool {
-        self.note(letter).exists()
+    /// The letters that were being typed when the postman was last heard of, as they were known
+    /// then, each with the file of the note. A note stays only when the postman ended in the
+    /// middle: nobody knows then what was typed.
+    pub fn typing(&self) -> io::Result<Vec<(PathBuf, Entry)>> {
+        let mut notes = Vec::new();
+        for file in fs::read_dir(&self.dir)? {
+            let path = file?.path();
+            let name = path.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(|name| name.starts_with(TYPING) && name.ends_with(NOTE)) {
+                let letter = serde_json::from_slice(&fs::read(&path)?).map_err(|err| {
+                    io::Error::new(ErrorKind::InvalidData, format!("{}: {err}", path.display()))
+                })?;
+                notes.push((path, letter));
+            }
+        }
+        Ok(notes)
     }
 
-    /// Notes that the letter is about to be typed.
-    pub fn begin_typing(&self, letter: &str) -> io::Result<()> {
-        let path = self.note(letter);
-        write(&path, "")?;
-        File::open(&path)?.sync_all()
+    /// Notes that the letter is about to be typed. Returns the file of the note.
+    pub fn begin_typing(&self, letter: &Entry) -> io::Result<PathBuf> {
+        let known_by = letter::digest(format!("{} {}", letter.sha256, letter.letter).as_bytes());
+        let path = self.dir.join(format!("{TYPING}{known_by}{NOTE}"));
+        write(&path, &serde_json::to_string(letter)?)?;
+        File::open(&path)?.sync_all()?;
+        Ok(path)
     }
 
     /// Notes that it is known and logged what came of the typing. A note that cannot be
     /// taken back leaves the letter to the owner, who then looks at the pane.
-    pub fn end_typing(&self, letter: &str) {
-        let _ = fs::remove_file(self.note(letter));
-    }
-
-    fn note(&self, letter: &str) -> PathBuf {
-        self.dir.join(format!("typing-{letter}"))
+    pub fn end_typing(&self, note: &Path) {
+        let _ = fs::remove_file(note);
     }
 
     /// What the owner was last told about old programs of disp.

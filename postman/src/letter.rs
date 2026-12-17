@@ -14,6 +14,9 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
+/// Where the task folders of a working copy are.
+pub const MAILBOX: &str = "_docs/tasks";
+
 /// The longest letter that is carried, in bytes: GitHub takes a comment of 65 536
 /// characters, and the signature line needs some of them.
 const LONGEST: usize = 65_000;
@@ -225,7 +228,7 @@ impl Letter {
         let comment = comment.trim();
         let last = comment.lines().next_back().unwrap_or_default();
         if last.starts_with(MARK) {
-            return last == mark(sha256);
+            return is_marked(comment, sha256);
         }
         let (first, text) = comment.split_once('\n').unwrap_or((comment, ""));
         first.starts_with(&format!(
@@ -248,6 +251,11 @@ const MARK: &str = "<!-- postman letter sha256:";
 /// The mark for the letter with the digest `sha256`.
 fn mark(sha256: &str) -> String {
     format!("{MARK}{sha256} -->")
+}
+
+/// Whether the postman has posted the comment for the letter with the digest `sha256`.
+pub fn is_marked(comment: &str, sha256: &str) -> bool {
+    comment.trim().lines().next_back() == Some(&mark(sha256))
 }
 
 /// A file in a mailbox that is named as a letter.
@@ -276,7 +284,7 @@ pub struct Found {
 pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Vec<Found> {
     tops.into_iter()
         .flat_map(|top| {
-            entries(&top.join("_docs/tasks"))
+            entries(&top.join(MAILBOX))
                 .into_iter()
                 .map(move |folder| (top, folder))
         })

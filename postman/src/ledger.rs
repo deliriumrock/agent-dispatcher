@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::letter::{Found, Name};
+use crate::letter::{Found, MAILBOX, Name};
 
 /// The name of the log in a task folder.
 pub const FILE: &str = "deliveries.jsonl";
@@ -30,6 +30,9 @@ pub const NOT_CHOSEN: &str = "not chosen";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
+    /// The letter is about to be posted. Without `Posted` after it nobody knows whether it went
+    /// out, and it is looked for on the pull request.
+    Posting,
     /// The letter is on the pull request. Detail: `sent`, or `found` when somebody else had
     /// posted it.
     Posted,
@@ -102,17 +105,37 @@ impl Key<'_> {
         }
     }
 
-    /// Whether the line is about this very letter. One whose file is gone was moved here: it is
-    /// no letter of another pull request that happens to be the same.
+    /// Whether the line is about this very letter: it has the same pull request, or lies in the
+    /// same working copy, wherever that leads now.
     fn is_letter_of(&self, entry: &Entry) -> bool {
-        entry.sha256 == self.found.sha256
-            && (self.is_pull_of(entry) || !Path::new(&entry.letter).exists())
+        let is_beside = || Path::new(&entry.letter).starts_with(self.found.top.join(MAILBOX));
+        entry.sha256 == self.found.sha256 && (self.is_pull_of(entry) || is_beside())
+    }
+
+    /// Whether the line is about a letter that is the same and whose file is gone. It may have been
+    /// moved here, or be one of another pull request.
+    fn may_have_been(&self, entry: &Entry) -> bool {
+        entry.sha256 == self.found.sha256 && !Path::new(&entry.letter).exists()
+    }
+
+    /// Whether the line is known to be about another pull request. Without what GitHub knows that
+    /// one by, the address tells.
+    fn is_elsewhere(&self, entry: &Entry) -> bool {
+        let differ = |ours: &str, theirs: &str| !theirs.is_empty() && ours != theirs;
+        !self.pull.is_empty()
+            && if entry.pull.is_empty() {
+                differ(self.project, &entry.project)
+            } else {
+                differ(self.pull, &entry.pull)
+            }
     }
 }
 
 /// What the log tells of one letter.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
+    /// It was about to be posted to the pull request.
+    pub posting: bool,
     /// It is on the pull request.
     pub posted: bool,
     /// It is in `_docs/___result_review.md`, or was.
@@ -127,6 +150,10 @@ pub struct Progress {
     pub asked: Option<String>,
     /// How it ended.
     pub closed: Option<String>,
+    /// It went to another pull request, or may have done so.
+    pub elsewhere: bool,
+    /// All this is told of a letter that is the same and whose file is gone.
+    pub moved: bool,
 }
 
 /// The delivery log, as it was read.
@@ -156,17 +183,53 @@ impl Ledger {
         Ok(())
     }
 
+    /// Whether anything was done with the letter itself. What the owner was told of it does not
+    /// count: that may have been the very question whether it is another one.
+    fn has_history(&self, key: Key) -> bool {
+        let mut own = self.entries.iter().filter(|entry| key.is_letter_of(entry));
+        own.any(|entry| !matches!(entry.step, Step::Telling | Step::Told))
+    }
+
+    /// The lines about the letter. One with which nothing was done may have been moved here: then
+    /// those about a letter that is the same and whose file is gone, too.
+    fn history<'a>(&'a self, key: Key<'a>) -> Vec<&'a Entry> {
+        let moved = !self.has_history(key);
+        self.entries
+            .iter()
+            .filter(|entry| key.is_letter_of(entry) || moved && key.may_have_been(entry))
+            .collect()
+    }
+
+    /// Whether `entry`, which need not be in the log, belongs to the history of the letter.
+    pub fn is_history_of(&self, key: Key, entry: &Entry) -> bool {
+        key.is_letter_of(entry) || key.may_have_been(entry) && !self.has_history(key)
+    }
+
     /// What was done with the letter.
     pub fn progress(&self, key: Key) -> Progress {
-        let mut history: Vec<&Entry> = self
-            .entries
-            .iter()
-            .filter(|entry| key.is_letter_of(entry))
-            .collect();
+        let mut history = self.history(key);
         history.sort_by_key(|entry| (entry.n, entry.ts));
-        let mut progress = Progress::default();
+        let mut progress = Progress {
+            moved: !self.has_history(key) && history.iter().any(|entry| !key.is_letter_of(entry)),
+            ..Progress::default()
+        };
         for entry in history {
+            if key.is_elsewhere(entry) {
+                match entry.step {
+                    Step::Posting | Step::Posted | Step::Copied | Step::Woken => {
+                        progress.elsewhere = true;
+                    }
+                    // Nobody knows whether it is the same letter.
+                    Step::Closed if progress.moved => progress.elsewhere = true,
+                    // What has ended stays so, wherever its repository leads now.
+                    Step::Closed => progress.closed = Some(entry.detail.clone()),
+                    Step::Asked => progress.closed = None,
+                    Step::Telling | Step::Told => {}
+                }
+                continue;
+            }
             match entry.step {
+                Step::Posting => progress.posting = true,
                 Step::Posted => progress.posted = true,
                 Step::Copied => progress.copied = true,
                 Step::Woken => progress.woken = true,
@@ -191,11 +254,18 @@ impl Ledger {
 
     /// When the letter was written, as far as the log knows.
     pub fn written(&self, key: Key) -> Option<i64> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.written > 0 && key.is_letter_of(entry))
+        self.history(key)
+            .into_iter()
+            .filter(|entry| entry.written > 0)
             .map(|entry| entry.written)
             .min()
+    }
+
+    /// Whether there is a line about this very file with what is in it now.
+    pub fn knows_file(&self, found: &Found) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.sha256 == found.sha256 && Path::new(&entry.letter) == found.path)
     }
 
     /// How many lines there are about letters with the digest `sha256`, of any pull request.
@@ -234,9 +304,17 @@ impl Ledger {
     pub fn went_out_changed(&self, key: Key) -> bool {
         self.others(key).any(|entry| match entry.step {
             Step::Posted | Step::Copied | Step::Woken => true,
-            Step::Telling | Step::Told | Step::Asked => false,
+            Step::Posting | Step::Telling | Step::Told | Step::Asked => false,
             Step::Closed => entry.detail == DROPPED,
         })
+    }
+
+    /// The digests of what the letter held before and was about to be posted as.
+    pub fn unconfirmed(&self, key: Key) -> Vec<String> {
+        self.others(key)
+            .filter(|entry| entry.step == Step::Posting)
+            .map(|entry| entry.sha256.clone())
+            .collect()
     }
 
     /// Whether the owner has sent the letter while it held something else.
@@ -424,23 +502,31 @@ mod tests {
             folders: BTreeSet::new(),
         };
         let (me, other) = ("github.com/me/p", "github.com/other/p");
-        for (letter, known, project, pull, is_same) in [
+        // Whether the line is about the letter, and whether it is known to have gone elsewhere.
+        let (same, another, elsewhere) = ((true, false), (false, false), (false, true));
+        for (letter, known, project, pull, expected) in [
             // GitHub has told of both.
-            (&*there, "P1", me, "P1", true),
-            (&there, "P1", other, "P1", true),
-            (&there, "P1", me, "P2", false),
+            (&*there, "P1", me, "P1", same),
+            (&there, "P1", other, "P1", same),
+            (&there, "P1", me, "P2", another),
             // It has not.
-            (&there, "", me, "P1", true),
-            (&there, "P1", me, "", true),
-            (&there, "", other, "P1", false),
-            (&there, "P1", "", "", false),
-            // The file the log names is gone: it has been moved here.
-            ("/gone/a", "P1", other, "P2", true),
-            ("/gone/a", "", other, "", true),
+            (&there, "", me, "P1", same),
+            (&there, "P1", me, "", same),
+            (&there, "", other, "P1", another),
+            (&there, "P1", "", "", another),
+            // The file the log names is gone: it may have been moved here.
+            ("/gone/a", "P1", me, "P1", same),
+            ("/gone/a", "P1", other, "P2", elsewhere),
+            ("/gone/a", "", other, "P2", elsewhere),
+            ("/gone/a", "", me, "P2", same),
+            ("/gone/a", "P1", other, "", same),
+            ("/gone/a", "", other, "", same),
             // The very file, whatever its repository is now.
-            ("/here/a", "P1", other, "P2", true),
-            ("/here/a", "", "", "", true),
+            ("/here/a", "P1", me, "P1", same),
+            ("/here/a", "P1", other, "P2", elsewhere),
+            ("/here/a", "", "", "", same),
         ] {
+            let (is_same, is_elsewhere) = expected;
             let log = lines(letter, known);
             let case = format!("{letter} {known} {project} {pull}");
             let same = found("/here/a", "a");
@@ -449,8 +535,11 @@ mod tests {
                 project,
                 pull,
             };
-            assert_eq!(log.progress(key).posted, is_same, "{case}");
-            assert_eq!(log.written(key), is_same.then_some(5), "{case}");
+            let progress = log.progress(key);
+            let told = (progress.posted, progress.elsewhere);
+            assert_eq!(told, expected, "{case}");
+            let is_told = is_same || is_elsewhere;
+            assert_eq!(log.written(key), is_told.then_some(5), "{case}");
             // Of another text only the pull request and the file tell.
             let name = Path::new(letter).file_name().unwrap_or_default();
             let changed = Found {
@@ -464,10 +553,86 @@ mod tests {
                 found: &changed,
                 ..key
             };
-            let is_same = is_same && letter != "/gone/a";
-            assert_eq!(log.went_out_changed(key), is_same, "{case}");
+            let is_known = match letter {
+                "/gone/a" => pull == "P1" || known.is_empty() && project == me,
+                "/here/a" => true,
+                _ => is_same,
+            };
+            assert_eq!(log.went_out_changed(key), is_known, "{case}");
         }
         let _ = fs::remove_file(&*there);
+    }
+
+    /// One with a line of its own does not take over what became of another one.
+    #[test]
+    fn a_letter_with_a_history_of_its_own_is_not_the_one_that_is_gone() {
+        let line = |letter: &str, pull: &str, step, detail| Entry {
+            pull: pull.to_string(),
+            ..entry(letter, "a", step, detail)
+        };
+        let mut log = Ledger {
+            path: PathBuf::new(),
+            entries: vec![
+                line("/gone/a", "P1", Step::Posted, "sent"),
+                line("/gone/a", "P1", Step::Closed, "woken"),
+            ],
+            folders: BTreeSet::new(),
+        };
+        let same = found("/here/a", "a");
+        let key = |pull| Key {
+            found: &same,
+            project: "",
+            pull,
+        };
+        // Whether it is the same is not known, and neither is it before GitHub has told.
+        let (known, unknown) = (log.progress(key("P2")), log.progress(key("")));
+        assert!(known.closed.is_none() && known.elsewhere && known.moved);
+        assert!(unknown.closed.is_some() && !unknown.elsewhere && unknown.moved);
+        assert!(log.is_history_of(key("P2"), &log.entries[0]) && !log.knows_file(&same));
+        // The question to the owner does not settle it.
+        log.entries
+            .push(line("/here/a", "P2", Step::Told, "elsewhere"));
+        let told = log.progress(key("P2"));
+        assert!(told.elsewhere && told.moved && told.told.contains("elsewhere"));
+        log.entries.push(line("/here/a", "P2", Step::Posting, ""));
+        let own = log.progress(key("P2"));
+        assert!(own.closed.is_none() && !own.posted && !own.elsewhere && !own.moved);
+        assert!(!log.is_history_of(key("P2"), &log.entries[0]) && log.knows_file(&same));
+        // What has ended stays so when its repository leads elsewhere, until the owner sends it.
+        log.entries
+            .push(line("/here/a", "P2", Step::Closed, DROPPED));
+        assert_eq!(log.progress(key("P3")).closed.as_deref(), Some(DROPPED));
+        log.entries.push(line("/here/a", "P2", Step::Asked, "s"));
+        let asked = log.progress(key("P3"));
+        assert!(asked.closed.is_none() && asked.asked.is_none());
+    }
+
+    /// A task folder that gets another name stays in its working copy.
+    #[test]
+    fn a_letter_is_known_in_every_folder_of_its_working_copy() {
+        let log = |letter: &str| Ledger {
+            path: PathBuf::new(),
+            entries: vec![Entry {
+                project: String::new(),
+                ..entry(letter, "a", Step::Closed, DROPPED)
+            }],
+            folders: BTreeSet::new(),
+        };
+        let here = Found {
+            top: PathBuf::from("/app"),
+            ..found("/app/_docs/tasks/new/a", "a")
+        };
+        let key = Key {
+            found: &here,
+            project: "",
+            pull: "",
+        };
+        let closed = |letter: &str| {
+            let progress = log(letter).progress(key);
+            progress.closed.is_some() && !progress.moved
+        };
+        assert!(closed("/app/_docs/tasks/old/a"));
+        assert!(!closed("/app/inner/_docs/tasks/old/a") && !closed("/app-too/_docs/tasks/old/a"));
     }
 
     #[test]

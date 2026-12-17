@@ -268,7 +268,8 @@ fn first_word(line: &str) -> Option<(String, String)> {
 /// Whether `file` tells which program a process runs that was started as `started_as`, or that
 /// the system hides it. The libraries and the data of the process may be listed and its program
 /// not, as when the program has been replaced since: then nobody knows what runs. A file that is
-/// gone tells nothing but its name, and counts only when the process was started by that name.
+/// gone, or has been replaced, tells nothing but its name, and counts only when the process was
+/// started by that name.
 fn tells_program(file: &RunningFile, started_as: &str) -> bool {
     let path = file.path.to_string_lossy();
     if path.ends_with(HIDDEN) {
@@ -283,8 +284,7 @@ fn tells_program(file: &RunningFile, started_as: &str) -> bool {
     // Linux tells only of the program itself that it is gone.
     path.ends_with(DELETED)
         || PROGRAMS.contains(&name.as_str())
-        // What has been put in its place since is of the same sort.
-        || is_program(&file.path)
+        || is_program(file)
             .unwrap_or_else(|| name == started_as && !is_named_as_library(&file.path))
 }
 
@@ -302,13 +302,15 @@ fn is_named_as_library(path: &Path) -> bool {
 }
 
 /// Whether the file is a program by the way it begins, and not a library. `None` when it cannot be
-/// read or is neither, as a script is not. macOS lists all that a process has mapped to run, and
+/// read, when another file is in its place, or when it is neither, as a script is not. macOS lists all that a process has mapped to run, and
 /// tells in each file what it is. Linux lists only the program, but its libraries begin as programs
 /// do, so their names count.
-fn is_program(path: &Path) -> Option<bool> {
+fn is_program(runs: &RunningFile) -> Option<bool> {
+    let path = runs.path.as_path();
     // Opening a pipe would wait for somebody to write into it.
     fs::metadata(path).ok().filter(fs::Metadata::is_file)?;
     let file = File::open(path).ok()?;
+    file.metadata().ok().filter(|meta| runs.is(meta))?;
     let read = |at: u64| {
         let mut bytes = [0; 4];
         file.read_exact_at(&mut bytes, at).map(|()| bytes).ok()
@@ -383,6 +385,14 @@ struct RunningFile {
     path: PathBuf,
     device: Option<u64>,
     number: Option<u64>,
+}
+
+impl RunningFile {
+    /// Whether `meta` is of this very file, by its device and number. Its path is not enough:
+    /// another file may have been put there since.
+    fn is(&self, meta: &fs::Metadata) -> bool {
+        self.device == Some(meta.dev()) && self.number == Some(meta.ino())
+    }
 }
 
 /// The files the processes `pids` run, or all processes when none are named, by process number.
@@ -513,13 +523,11 @@ fn is_hook(command: &str) -> bool {
     words.get(1) == Some(&"hook") || words.get(2) == Some(&"hook")
 }
 
-/// Whether the file at `exe` is one of those the process runs, by its device and number, and
-/// has not been written since the process `started`. Its path is not enough: another file may
-/// have been put there since, each older than the process.
+/// Whether the file at `exe` is one of those the process runs, and has not been written since the
+/// process `started`.
 fn is_run(exe: &Path, runs: &[RunningFile], started: SystemTime) -> bool {
     fs::metadata(exe).is_ok_and(|meta| {
-        runs.iter()
-            .any(|file| file.device == Some(meta.dev()) && file.number == Some(meta.ino()))
+        runs.iter().any(|file| file.is(&meta))
             && meta.modified().is_ok_and(|written| written < started)
     })
 }
@@ -783,12 +791,15 @@ mod tests {
         ] {
             let path = dir.join(name);
             assert!(fs::write(&path, text).is_ok());
-            assert_eq!(is_program(&path), expected, "{name}");
+            let Ok(meta) = fs::metadata(&path) else {
+                panic!("{name} is there");
+            };
             let mut file = RunningFile {
-                number: Some(7),
-                device: None,
+                number: Some(meta.ino()),
+                device: Some(meta.dev()),
                 path,
             };
+            assert_eq!(is_program(&file), expected, "{name}");
             let tells = |file: &RunningFile, name: &str| tells_program(file, name);
             assert_eq!(
                 tells(&file, "/gone/panel"),
@@ -800,11 +811,31 @@ mod tests {
             for started_as in [format!("/gone/{name}"), format!("-{name}")] {
                 assert_eq!(tells(&file, &started_as), expected != Some(false), "{name}");
             }
+            // Another file lies there now, and only the name is left to go by.
+            let is_library = name.contains(".so") || name.ends_with(".dylib");
+            for (device, number) in [
+                (Some(meta.dev()), Some(meta.ino() + 1)),
+                (Some(meta.dev() + 1), Some(meta.ino())),
+                (None, Some(meta.ino())),
+            ] {
+                (file.device, file.number) = (device, number);
+                assert_eq!(is_program(&file), None, "{name}");
+                assert!(!tells(&file, "/gone/panel"), "{name}");
+                assert_eq!(
+                    tells(&file, &format!("/gone/{name}")),
+                    !is_library,
+                    "{name}"
+                );
+            }
             // Nobody tells which file it is.
             file.number = None;
             assert!(!tells(&file, &format!("/gone/{name}")), "{name}");
         }
-        assert_eq!(is_program(&dir), None);
+        let directory = RunningFile {
+            path: dir.clone(),
+            ..RunningFile::default()
+        };
+        assert_eq!(is_program(&directory), None);
         // Files that are gone, of a process that was started by another name or by this one.
         for (path, by_another, by_this) in [
             ("My Apps/disp", true, true),
@@ -823,7 +854,7 @@ mod tests {
                 device: None,
                 path: dir.join("gone").join(path),
             };
-            assert_eq!(is_program(&file.path), None);
+            assert_eq!(is_program(&file), None);
             assert_eq!(tells_program(&file, "panel"), by_another, "{path}");
             let name = base_name(&without_mark(&file.path).to_string_lossy());
             assert_eq!(tells_program(&file, &name), by_this, "{path}");
