@@ -1,6 +1,8 @@
 //! The projects whose letters are carried, and which sessions of disp work in them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -98,7 +100,12 @@ pub fn mailboxes(rows: &[Row], config: &Config) -> Mailboxes {
         };
         let main = main_copy(&copy);
         for place in [&main, &copy] {
-            if place.join(MAILBOX).is_dir() {
+            // One that cannot be looked into is there.
+            let is_there = match fs::metadata(place.join(MAILBOX)) {
+                Ok(meta) => meta.is_dir(),
+                Err(err) => !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+            };
+            if is_there {
                 boxes.insert(place.clone(), main.clone());
             }
         }

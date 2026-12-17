@@ -444,9 +444,13 @@ pub fn git_toplevel(cwd: &Path) -> Option<PathBuf> {
 
 /// Whether this is a real `.git`: a directory with `HEAD` or a pointer file (worktree,
 /// submodule). Git skips an empty `.git` directory left over from something and looks
-/// further up, and so does this.
+/// further up, and so does this. One that cannot be looked into is not taken for empty.
 fn is_repository(dot_git: &Path) -> bool {
-    dot_git.is_file() || dot_git.join("HEAD").is_file()
+    match fs::metadata(dot_git.join("HEAD")) {
+        Ok(head) => head.is_file(),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => dot_git.exists(),
+        Err(_) => dot_git.is_file(),
+    }
 }
 
 /// The file the agent wrote or changed with the tool of the event. `None` if the event is
@@ -954,6 +958,27 @@ mod tests {
         let output = run_with_timeout(&mut command).unwrap_or_default();
         assert_eq!(output.len(), 200_000);
         assert!(started.elapsed() < ZELLIJ_TIMEOUT);
+    }
+
+    #[test]
+    fn a_git_directory_that_cannot_be_looked_into_is_a_repository() {
+        use std::os::unix::fs::PermissionsExt;
+        let outer = env::temp_dir().join(format!("disp-shut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outer);
+        let inner = outer.join("inner");
+        for top in [&outer, &inner] {
+            assert!(fs::create_dir_all(top.join(".git")).is_ok());
+            assert!(fs::write(top.join(".git/HEAD"), "ref: refs/heads/dev\n").is_ok());
+        }
+        let set = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        assert!(set(&inner.join(".git"), 0o000).is_ok());
+        assert_eq!(git_toplevel(&inner), Some(inner.clone()));
+        assert!(set(&inner.join(".git"), 0o755).is_ok());
+        // Nobody knows whether there is one in a directory that cannot be entered.
+        assert!(set(&inner, 0o000).is_ok());
+        assert_eq!(git_toplevel(&inner), Some(outer.clone()));
+        assert!(set(&inner, 0o755).is_ok());
+        let _ = fs::remove_dir_all(&outer);
     }
 
     #[test]

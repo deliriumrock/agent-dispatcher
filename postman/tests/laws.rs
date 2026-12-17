@@ -974,6 +974,31 @@ fn letters_that_are_the_same_have_histories_of_their_own() {
     assert_eq!((since(0), since(1)), (150, 100), "{queue}");
 }
 
+/// GitHub is silent about a pull request of another repository while the identical letter here goes
+/// out. The one there is a letter of its own all the same.
+#[test]
+fn a_letter_of_another_repository_is_not_taken_for_a_copy() {
+    let sandbox = Sandbox::new("twins-silent");
+    let top = sandbox.repository("twin", "git@github.com:another/app.git");
+    let mailbox = top.join("_docs/tasks/2026-12-14-task");
+    fs::create_dir_all(&mailbox).expect("mailbox");
+    sandbox.was_in("twin");
+    sandbox.pull_in("another/app");
+    let silent = sandbox.path("github/another/app.fails");
+    fs::write(&silent, "").expect("switch");
+    let first = sandbox.letter("r1-review", "adrian", "stop", "Please decide.");
+    let there = mailbox.join(first.file_name().expect("name"));
+    fs::copy(&first, &there).expect("the same letter");
+    age_to(&there, unix_now() - 20);
+    sandbox.look();
+    assert_eq!(sandbox.comments().len(), 1);
+    assert_eq!(sandbox.queue(), [pair("r1-review", "github")]);
+    fs::remove_file(&silent).expect("switch");
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    assert_eq!(sandbox.comments_in("another/app").len(), 1);
+}
+
 /// A repository gets another name, another address and another directory. What went out stays
 /// where it went.
 #[test]
@@ -1150,6 +1175,225 @@ fn a_copy_stays_one_when_its_clone_leads_elsewhere() {
     assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (1, 1));
 }
 
+/// The copies are there before the letter is delivered, and their clones lead elsewhere right after
+/// it, or while it is half way.
+#[test]
+fn the_copies_of_a_letter_are_known_from_its_first_step() {
+    for (name, is_half_way) in [
+        ("clone", false),
+        ("clone", true),
+        ("two", false),
+        ("silent", false),
+        ("nowhere", false),
+        ("nowhere", true),
+    ] {
+        let case = format!("{name}-{is_half_way}");
+        let sandbox = Sandbox::new(&format!("twin-{case}"));
+        sandbox.pull_in("you/repo");
+        let mailbox = sandbox.clone_with_mailbox("a-clone");
+        sandbox.was_in("a-clone");
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        let copy = mailbox.join(letter.file_name().expect("name"));
+        fs::copy(&letter, &copy).expect("a copy");
+        age_to(&copy, unix_now() - 20);
+        let config = sandbox.path("a-clone/.git/config");
+        match name {
+            "two" => {
+                let more = "[remote \"upstream\"]\n\turl = https://github.com/you/repo\n";
+                let text = fs::read_to_string(&config).expect("settings of git") + more;
+                fs::write(&config, text).expect("settings of git");
+            }
+            "nowhere" => fs::write(&config, "").expect("settings of git"),
+            "silent" => {
+                sandbox.leads_to("a-clone", "https://github.com/former/repo");
+                fs::create_dir_all(sandbox.path("github/former")).expect("the former owner");
+                fs::write(sandbox.path("github/former/repo.fails"), "").expect("switch");
+            }
+            _ => {}
+        }
+        sandbox.say_ends_with(if is_half_way { 3 } else { 0 });
+        sandbox.look();
+        assert_eq!(
+            (sandbox.comments().len(), sandbox.typed().len()),
+            (1, 1),
+            "{case}"
+        );
+        sandbox.leads_to("a-clone", "https://github.com/you/repo");
+        sandbox.look();
+        assert!(sandbox.comments_in("you/repo").is_empty(), "{case}");
+        let queue = sandbox.queue();
+        let waits = match (name, is_half_way) {
+            ("two" | "silent", _) => vec![pair("r1-review", "elsewhere")],
+            (_, true) => vec![pair("r1-review", "focus"), pair("r1-review", "elsewhere")],
+            _ => Vec::new(),
+        };
+        assert_eq!(queue, waits, "{case}");
+        // Once the letter is done its copies are, too.
+        sandbox.say_ends_with(0);
+        sandbox.look();
+        let is_asked = ["two", "silent"].contains(&name);
+        assert_eq!(sandbox.queue().is_empty(), !is_asked, "{case}");
+        assert!(sandbox.comments_in("you/repo").is_empty(), "{case}");
+        assert_eq!(sandbox.comments().len(), 1, "{case}");
+    }
+}
+
+/// The letter is half way, and the clone with its copy leads elsewhere. What the owner does with the
+/// copy there is no matter of the letter.
+#[test]
+fn what_the_owner_does_with_a_copy_elsewhere_does_not_end_the_letter() {
+    for what in ["drop", "send"] {
+        // Either of the two files may be the one the log knows first.
+        for (clone, home) in [("a-clone", "repo"), ("z-clone", "repo")] {
+            let case = format!("{what}-{clone}");
+            let sandbox = Sandbox::new(&format!("split-{case}"));
+            sandbox.pull_in("you/repo");
+            let mailbox = sandbox.clone_with_mailbox(clone);
+            sandbox.was_in(clone);
+            let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+            let copy = mailbox.join(letter.file_name().expect("name"));
+            fs::copy(&letter, &copy).expect("a copy");
+            age_to(&copy, unix_now() - 60);
+            sandbox.say_ends_with(3);
+            sandbox.look();
+            assert_eq!(sandbox.queue(), [pair("r1-review", "focus")], "{case}");
+            sandbox.leads_to(clone, "https://github.com/you/repo");
+            sandbox.look();
+            assert_eq!(sandbox.queue().len(), 2, "{case}");
+            let path = copy.to_string_lossy();
+            let args = [what, &*path, AUTHOR];
+            let args = if what == "send" {
+                &args[..]
+            } else {
+                &args[..2]
+            };
+            let done = sandbox.postman(args).output().expect("postman");
+            assert_eq!(done.status.success(), what == "drop", "{case}: {done:?}");
+            let there = usize::from(what == "send");
+            assert_eq!(sandbox.comments_in("you/repo").len(), there, "{case}");
+            sandbox.look();
+            assert!(
+                sandbox.queue().contains(&pair("r1-review", "focus")),
+                "{case}"
+            );
+            // The letter is done, and the copy goes on by itself.
+            let before = sandbox.typed().len();
+            sandbox.say_ends_with(0);
+            sandbox.look();
+            assert!(sandbox.queue().is_empty(), "{case}: {:?}", sandbox.queue());
+            assert_eq!(sandbox.comments().len(), 1, "{case}");
+            assert_eq!(sandbox.comments_in("you/repo").len(), there, "{case}");
+            let typed = sandbox.typed().split_off(before);
+            let at_home = { typed.iter() }.filter(|text| text.contains(&format!("/{home}/")));
+            assert_eq!(at_home.count(), 1, "{case}: {typed:?}");
+            assert_eq!(typed.len(), 1 + there, "{case}: {typed:?}");
+        }
+    }
+}
+
+/// A copy of a letter that is half way, or one in a clone without an address, comes before the clone
+/// begins to lead elsewhere.
+#[test]
+fn a_copy_that_comes_later_is_known_before_its_clone_leads_elsewhere() {
+    for name in ["half-way", "nowhere", "two"] {
+        let sandbox = Sandbox::new(&format!("later-{name}"));
+        sandbox.pull_in("you/repo");
+        let mailbox = sandbox.clone_with_mailbox("a-clone");
+        sandbox.was_in("a-clone");
+        let config = sandbox.path("a-clone/.git/config");
+        let more = "[remote \"upstream\"]\n\turl = https://github.com/you/repo\n";
+        match name {
+            "nowhere" => fs::write(&config, "").expect("settings of git"),
+            "two" => {
+                let text = fs::read_to_string(&config).expect("settings of git") + more;
+                fs::write(&config, text).expect("settings of git");
+            }
+            _ => sandbox.say_ends_with(3),
+        }
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.look();
+        assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (1, 1));
+        let copy = mailbox.join(letter.file_name().expect("name"));
+        fs::copy(&letter, &copy).expect("a copy");
+        age_to(&copy, unix_now() - 20);
+        sandbox.look();
+        sandbox.leads_to("a-clone", "https://github.com/you/repo");
+        sandbox.look();
+        assert!(sandbox.comments_in("you/repo").is_empty(), "{name}");
+    }
+}
+
+/// The same for a postman that has done the letter itself and does not look at it any more.
+#[test]
+fn a_running_postman_notes_a_copy_of_what_it_has_done() {
+    let sandbox = Sandbox::new("later-running");
+    let mailbox = sandbox.clone_with_mailbox("a-clone");
+    sandbox.was_in("a-clone");
+    fs::write(sandbox.path("a-clone/.git/config"), "").expect("settings of git");
+    let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    let _running = Running(sandbox.postman(&["run"]).spawn().expect("postman"));
+    let until = Instant::now() + Duration::from_secs(30);
+    let wait = |done: &dyn Fn() -> bool| {
+        while !done() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let is_closed = || sandbox.steps().iter().any(|step| step == "closed:woken");
+    wait(&is_closed);
+    assert!(is_closed());
+    // While another letter waits, this one is put aside.
+    sandbox.say_ends_with(3);
+    sandbox.letter("r2-review", "adrian", "ready", "Done.");
+    let waits = || sandbox.queue() == [pair("r2-review", "focus")];
+    wait(&waits);
+    assert!(waits());
+    let copy = mailbox.join(letter.file_name().expect("name"));
+    fs::copy(&letter, &copy).expect("a copy");
+    age_to(&copy, unix_now() - 20);
+    let log = || fs::read_to_string(mailbox.join("deliveries.jsonl")).unwrap_or_default();
+    wait(&|| !log().is_empty());
+    let line: Value = serde_json::from_str(&log()).expect("one line");
+    let field = |key: &str| line[key].as_str().unwrap_or_default().to_string();
+    assert_eq!(field("step"), "seen");
+    assert_eq!(field("detail"), letter.to_string_lossy());
+}
+
+/// A whole working copy is copied, with its letters and the log beside them, and is of another
+/// repository from then on. What went out from the first one is not news there.
+#[test]
+fn a_copied_working_copy_brings_no_letters_that_went_out() {
+    for is_half_way in [false, true] {
+        let sandbox = Sandbox::new(&format!("cloned-whole-{is_half_way}"));
+        sandbox.pull_in("you/repo");
+        sandbox.say_ends_with(if is_half_way { 3 } else { 0 });
+        sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.look();
+        let done = Command::new("cp")
+            .args(["-r", "repo", "fork"])
+            .current_dir(&sandbox.dir)
+            .status();
+        assert!(done.is_ok_and(|status| status.success()));
+        for file in ["pr-7-2026-12-15-r1-review.md", "deliveries.jsonl"] {
+            let file = sandbox.path("fork/_docs/tasks/2026-12-14-task").join(file);
+            age_to(&file, unix_now() - 20);
+        }
+        sandbox.leads_to("fork", "https://github.com/you/repo");
+        sandbox.was_in("fork");
+        sandbox.say_ends_with(0);
+        sandbox.look();
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{is_half_way}");
+        assert!(sandbox.comments_in("you/repo").is_empty(), "{is_half_way}");
+        assert_eq!(sandbox.comments().len(), 1);
+        assert_eq!(sandbox.typed().len(), 1 + usize::from(is_half_way));
+        // A new letter there is one of its own.
+        let folder = sandbox.path("fork/_docs/tasks/2026-12-14-task");
+        sandbox.file_in(&folder, "r2-review", "adrian", "stop", "Wait.");
+        sandbox.look();
+        assert_eq!(sandbox.comments_in("you/repo").len(), 1);
+    }
+}
+
 /// A letter is half way when its repository leads elsewhere: what is left of it waits, until the
 /// owner tells or it leads back.
 #[test]
@@ -1258,17 +1502,17 @@ fn a_letter_with_more_than_one_address_waits_for_the_owner() {
     let other = sandbox.file_in(&fork, "r2-review", "adrian", "changes", "Please fix F2.");
     sandbox.look();
     let expected = sandbox.sentence(2, &other).replace(AUTHOR, SECOND);
-    assert_eq!(sandbox.typed(), [expected]);
-    assert_eq!(
-        (sandbox.queue(), sandbox.comments().len()),
-        (waits.to_vec(), 1)
-    );
+    let newer = [pair("r2-review", "newer")];
+    assert_eq!(sandbox.queue(), [&newer[..], &waits[..]].concat());
+    // But not while the request may be that of the same pull request, and tell who the author is.
+    assert!(sandbox.typed().is_empty() && sandbox.comments().len() == 1);
     // The owner passes one on, and leaves one address for the other.
     let path = request.to_string_lossy();
     let dropped = sandbox.postman(&["drop", &path]).status();
     assert!(dropped.is_ok_and(|status| status.success()));
     sandbox.look();
     assert_eq!(sandbox.queue(), [pair("r1-review", "addresses")]);
+    assert_eq!(sandbox.typed(), [expected]);
     let sent = sandbox.postman(&["send", &review.to_string_lossy()]);
     let sent = { sent }.output().expect("postman");
     let told = String::from_utf8_lossy(&sent.stderr).into_owned();
@@ -1347,6 +1591,40 @@ fn a_letter_in_a_linked_copy_does_not_go_where_the_main_one_leads() {
         assert_eq!(sandbox.comments_in("linked-owner/repo").len(), 1);
         assert_eq!(sandbox.comments().len(), 1);
     }
+}
+
+/// A clone of a linked working copy: the main one of that has an address of its own.
+#[test]
+fn a_clone_of_a_linked_copy_does_not_hide_where_the_main_one_leads() {
+    let sandbox = Sandbox::new("clone-of-linked");
+    sandbox.pull_in("peer/repo");
+    let linked = sandbox.copy("linked", "feat/x");
+    let origin = |url: &str| format!("[remote \"origin\"]\n\turl = {url}\n");
+    let extension =
+        "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tworktreeConfig = true\n";
+    for (file, text) in [
+        ("config", extension.to_string()),
+        ("config.worktree", origin("git@github.com:me/repo.git")),
+        (
+            "worktrees/linked/config.worktree",
+            origin("git@github.com:peer/repo.git"),
+        ),
+    ] {
+        fs::write(sandbox.path("repo/.git").join(file), text).expect("settings of git");
+    }
+    let third = sandbox.path("third");
+    let done = Command::new(real_git())
+        .args(["clone", "-q"])
+        .args([&linked, &third])
+        .status();
+    assert!(done.is_ok_and(|status| status.success()));
+    let mailbox = third.join("_docs/tasks/2026-12-14-task");
+    fs::create_dir_all(&mailbox).expect("mailbox");
+    sandbox.was_in("third");
+    sandbox.file_in(&mailbox, "r1-request", "fathom", "", "Please review.");
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-request", "addresses")]);
+    assert!(sandbox.comments().is_empty() && sandbox.comments_in("peer/repo").is_empty());
 }
 
 /// Two clones may reach one pull request by two addresses, and then each has only a part of the
@@ -1636,6 +1914,248 @@ fn a_review_is_overtaken_by_one_that_cannot_be_read() {
     }
 }
 
+/// A later review that cannot be opened is there all the same, and so is one in a folder that
+/// cannot be looked into. Nobody is woken by the earlier one, and the owner hears of it.
+#[test]
+fn what_cannot_be_opened_holds_back_what_came_before() {
+    for name in [
+        "file", "folder", "names", "clone", "hidden", "link", "beside",
+    ] {
+        let sandbox = Sandbox::new(&format!("shut-{name}"));
+        let first = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        let top = match name {
+            "clone" | "hidden" => {
+                sandbox.was_in("there");
+                sandbox.repository("there", "https://github.com/me/repo")
+            }
+            _ => sandbox.path("repo"),
+        };
+        let folder = top.join("_docs/tasks/2026-12-16-task");
+        fs::create_dir_all(&folder).expect("task folder");
+        let mut later = sandbox.file_in(&folder, "r2-review", "adrian", "stop", "Wait.");
+        if name == "beside" {
+            // Not in a task folder, where nobody looks for it.
+            let there = top
+                .join("_docs/tasks")
+                .join(later.file_name().expect("name"));
+            fs::rename(&later, &there).expect("beside the folders");
+            later = there;
+        }
+        let (shut, mode) = match name {
+            "file" => (later.clone(), 0o000),
+            "names" => (folder.clone(), 0o400),
+            "clone" => (top.join("_docs/tasks"), 0o000),
+            "hidden" => (top.join("_docs"), 0o000),
+            _ => (folder.clone(), 0o000),
+        };
+        if name == "link" {
+            let aside = sandbox.path("aside.md");
+            fs::rename(&later, &aside).expect("aside");
+            symlink(&aside, &later).expect("link");
+        } else if name != "beside" {
+            fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).expect("permissions");
+        }
+        let now = unix_now();
+        let queue = match name {
+            "file" => vec![pair("r2-review", "unread")],
+            "link" | "beside" => Vec::new(),
+            _ => vec![pair("r1-review", "unread")],
+        };
+        for at in [now, now + 5, now + 700, now + 1400] {
+            sandbox.run_at(at, &["run", "--once"]);
+            assert_eq!(sandbox.queue(), queue, "{name} {at}");
+        }
+        assert_eq!(sandbox.comments().len(), 1, "{name}");
+        assert!(sandbox.typed().is_empty(), "{name}");
+        let notes = sandbox.notes(1);
+        let what = if ["link", "beside"].contains(&name) {
+            "cannot be carried"
+        } else {
+            "cannot be read"
+        };
+        assert!(
+            notes.len() == 1 && notes[0].contains(what),
+            "{name}: {notes:?}"
+        );
+        if name == "link" {
+            // One that leads to a letter in a mailbox is that letter.
+            let there = folder.join("pr-7-2026-12-16-r1-review.md");
+            symlink(&first, &there).expect("link");
+            for at in [now + 2000, now + 2100] {
+                sandbox.run_at(at, &["run", "--once"]);
+            }
+            assert!(sandbox.queue().is_empty() && sandbox.notes(1).len() == 1);
+            continue;
+        }
+        if name == "beside" {
+            continue;
+        }
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).expect("permissions");
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}");
+        assert_eq!(sandbox.comments().len(), 2, "{name}");
+        assert!(sandbox.typed().is_empty(), "{name}");
+        assert!(sandbox.notes(2)[1].contains("Review r2 (stop)"), "{name}");
+    }
+}
+
+/// Who wrote the last response is not known while that cannot be read, and neither is it when a
+/// record of a session or the journal of disp cannot be.
+#[test]
+fn nobody_is_woken_while_the_author_cannot_be_read() {
+    for name in ["response", "malformed", "record", "records", "journal"] {
+        let sandbox = Sandbox::new(&format!("unknown-{name}"));
+        let written = unix_now() - 60;
+        sandbox.turn("claude", AUTHOR, written - 100, written + 10);
+        sandbox.letter("r1-request", "fathom", "", "Please review.");
+        let record = json!({"where": "zellij:main#35", "branch": "feat/y"});
+        sandbox.session("claude", SECOND, &record);
+        let review = sandbox.letter("r2-review", "adrian", "ready", "Done.");
+        let response = sandbox.letter("r1-response", "fathom", "", "Fixed.");
+        let good = fs::read(&response).expect("the response");
+        let shut = match name {
+            "response" => response.clone(),
+            "record" => sandbox.path(&format!("state/sessions/claude-{SECOND}.json")),
+            "records" => sandbox.path("state/sessions"),
+            _ => sandbox.path("state/events.jsonl"),
+        };
+        if name == "malformed" {
+            fs::write(&response, "nobody").expect("the response");
+            age_to(&response, unix_now() - 60);
+        } else {
+            fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).expect("permissions");
+        }
+        sandbox.look();
+        assert!(sandbox.typed().is_empty(), "{name}");
+        let reason = match name {
+            "response" | "malformed" => "unread",
+            _ => "sessions",
+        };
+        if name != "records" {
+            let waits = sandbox.queue();
+            assert!(
+                waits.contains(&pair("r2-review", reason)),
+                "{name}: {waits:?}"
+            );
+        }
+        if name == "malformed" {
+            fs::write(&response, good).expect("the response");
+            age_to(&response, unix_now() - 60);
+        } else {
+            fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).expect("permissions");
+        }
+        sandbox.look();
+        assert_eq!(
+            sandbox.typed(),
+            [sandbox.merge_sentence(2, &review)],
+            "{name}"
+        );
+    }
+}
+
+/// What came before the last response tells nothing of the author any more, and of the last review
+/// neither.
+#[test]
+fn an_earlier_letter_that_cannot_be_opened_holds_nothing_back() {
+    let sandbox = Sandbox::new("shut-earlier");
+    let written = unix_now() - 60;
+    sandbox.turn("claude", AUTHOR, written - 100, written + 10);
+    let request = sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let earlier = sandbox.letter("r1-review", "adrian", "changes", "Not yet.");
+    sandbox.letter("r1-response", "fathom", "", "Fixed.");
+    let review = sandbox.letter("r2-review", "adrian", "ready", "Done.");
+    let set = |mode| {
+        for path in [&request, &earlier] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("permissions");
+        }
+    };
+    set(0o000);
+    sandbox.look();
+    let waits = [pair("r1-request", "unread"), pair("r1-review", "unread")];
+    assert_eq!(sandbox.queue(), waits);
+    assert_eq!(sandbox.typed(), [sandbox.merge_sentence(2, &review)]);
+}
+
+/// There is another file with the name of the letter, or another letter of the same round and kind,
+/// and that cannot be opened: it may be the one that counts.
+#[test]
+fn a_letter_waits_for_one_of_the_same_round_that_cannot_be_opened() {
+    for (name, posted) in [("version", 0), ("round", 1)] {
+        let sandbox = Sandbox::new(&format!("shut-same-{name}"));
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        let mailbox = sandbox.clone_with_mailbox("there");
+        sandbox.was_in("there");
+        let other = sandbox.file_in(&mailbox, "r1-review", "adrian", "stop", "Wait.");
+        let other = if name == "round" {
+            let there = other.with_file_name("pr-7-2026-12-16-r1-review.md");
+            fs::rename(&other, &there).expect("another date");
+            there
+        } else {
+            other
+        };
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).expect("permissions");
+        sandbox.look();
+        let waits = [pair("r1-review", "unread"), pair("r1-review", "unread")];
+        assert_eq!(sandbox.queue(), waits, "{name}");
+        assert_eq!(sandbox.comments().len(), posted, "{name}");
+        assert!(sandbox.typed().is_empty(), "{name}");
+        // The owner does not want it, or chooses the one that can be read.
+        let (what, which) = match name {
+            "version" => ("send", &letter),
+            _ => ("drop", &other),
+        };
+        let done = sandbox.postman(&[what, &which.to_string_lossy()]).status();
+        assert!(done.is_ok_and(|status| status.success()), "{name}");
+        sandbox.look();
+        assert_eq!(sandbox.queue(), waits[..1 - posted], "{name}");
+        assert_eq!(
+            sandbox.typed(),
+            [sandbox.merge_sentence(1, &letter)],
+            "{name}"
+        );
+    }
+}
+
+/// A newer review has been put where the latest one is copied to, and cannot be opened.
+#[test]
+fn a_copy_that_cannot_be_opened_is_not_written_over() {
+    let sandbox = Sandbox::new("shut-copy");
+    let copy = sandbox.path("repo/_docs/___result_review.md");
+    fs::write(&copy, "a newer one").expect("the copy");
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o000)).expect("permissions");
+    sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "log")]);
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).expect("permissions");
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    assert_eq!(fs::read_to_string(&copy).expect("the copy"), "a newer one");
+    assert_eq!(sandbox.typed().len(), 1);
+}
+
+/// The owner sends a letter past a later one that is there. One that comes after that, while the
+/// author is busy, the owner knew nothing of.
+#[test]
+fn what_comes_after_the_owner_has_sent_a_letter_overtakes_it() {
+    for is_later in [true, false] {
+        let sandbox = Sandbox::new(&format!("sent-{is_later}"));
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        let later = sandbox.letter("r2-review", "adrian", "stop", "Wait.");
+        sandbox.say_ends_with(3);
+        let sent = sandbox.postman(&["send", &letter.to_string_lossy()]);
+        assert!(!{ sent }.status().is_ok_and(|status| status.success()));
+        if is_later {
+            age_to(&later, unix_now() + 1);
+        }
+        sandbox.say_ends_with(0);
+        let before = sandbox.typed().len();
+        sandbox.run_at(unix_now() + 60, &["run", "--once"]);
+        assert!(sandbox.queue().is_empty(), "{is_later}");
+        assert_eq!(sandbox.comments().len(), 2, "{is_later}");
+        assert_eq!(sandbox.typed().len() - before, usize::from(!is_later));
+    }
+}
+
 /// After GitHub it is git that is asked, and that may take its time as well.
 #[test]
 fn a_newer_review_that_comes_while_git_is_asked_is_seen_too() {
@@ -1676,6 +2196,7 @@ fn a_letter_waits_while_a_later_one_may_be_of_the_same_pull_request() {
         ("two", "https://github.com/me/repo", "addresses"),
         ("silent", "https://github.com/former/repo", "github"),
         ("untold", "https://github.com/me/repo", "repository"),
+        ("shut", "https://github.com/me/repo", "repository"),
     ] {
         let sandbox = Sandbox::new(&format!("newer-{name}"));
         let top = sandbox.repository("there", origin);
@@ -1692,6 +2213,10 @@ fn a_letter_waits_while_a_later_one_may_be_of_the_same_pull_request() {
             "silent" => {
                 fs::create_dir_all(sandbox.path("github/former")).expect("the former owner");
                 fs::write(sandbox.path("github/former/repo.fails"), "").expect("switch");
+            }
+            "shut" => {
+                let shut = fs::Permissions::from_mode(0o000);
+                fs::set_permissions(top.join(".git"), shut).expect("permissions");
             }
             _ => fs::write(&config, "[remote").expect("settings of git"),
         }
@@ -1710,7 +2235,7 @@ fn a_letter_waits_while_a_later_one_may_be_of_the_same_pull_request() {
         assert_eq!(sandbox.comments().len(), 1, "{name}");
         assert!(sandbox.typed().is_empty(), "{name}");
         let notes = sandbox.notes(2);
-        let names = |note: &&String| note.contains("is a later letter of the same pull request");
+        let names = |note: &&String| note.contains("belongs to the same pull request");
         assert_eq!(
             (notes.len(), notes.iter().filter(names).count()),
             (2, 1),
@@ -1724,6 +2249,8 @@ fn a_letter_waits_while_a_later_one_may_be_of_the_same_pull_request() {
             fs::remove_file(&later).expect("the later one");
             sandbox.look();
         }
+        let open = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(top.join(".git"), open).expect("permissions");
         assert_eq!(sandbox.typed(), [sandbox.merge_sentence(1, &first)]);
     }
     // One of another repository, one that was carried by hand long ago, or one the settings leave
@@ -1780,11 +2307,172 @@ fn a_letter_waits_while_a_later_one_may_be_of_the_same_pull_request() {
     );
 }
 
-/// Who gets the letter, and whether it may be typed, is settled after the last answer of GitHub.
+/// What GitHub told of another mailbox once does not tell the two apart now: its address may lead to
+/// the same pull request since. While GitHub does not tell that, the earlier letter wakes nobody.
+#[test]
+fn what_github_told_of_another_mailbox_once_does_not_count() {
+    for name in ["silent", "answers", "running"] {
+        let sandbox = Sandbox::new(&format!("once-told-{name}"));
+        sandbox.pull_in("former/repo");
+        let top = sandbox.repository("there", "https://github.com/former/repo");
+        let mailbox = top.join("_docs/tasks/2026-12-14-task");
+        fs::create_dir_all(&mailbox).expect("mailbox");
+        sandbox.was_in("there");
+        sandbox.file_in(&mailbox, "r1-request", "fathom", "", "Please review.");
+        let leads_here = || {
+            // GitHub has another pull request there now: that of the project.
+            fs::write(sandbox.path("github/former/repo.now"), "me/repo").expect("the new one");
+        };
+        let is_silent = name != "answers";
+        let fails = sandbox.path("github/former/repo.fails");
+        if name == "running" {
+            let _running = Running(sandbox.postman(&["run"]).spawn().expect("postman"));
+            let until = Instant::now() + Duration::from_secs(60);
+            let wait = |done: &dyn Fn() -> bool| {
+                while !done() && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                assert!(done());
+            };
+            wait(&|| sandbox.comments_in("former/repo").len() == 1);
+            wait(&|| sandbox.notes(1).len() == 1);
+            leads_here();
+            // As GitHub has it, the former address is asked first.
+            sandbox.file_in(&mailbox, "r2-review", "adrian", "stop", "Wait.");
+            sandbox.letter("r1-review", "adrian", "ready", "Done.");
+            wait(&|| sandbox.queue().len() == 2);
+            thread::sleep(Duration::from_secs(1));
+            assert!(sandbox.typed().is_empty());
+            continue;
+        }
+        sandbox.look();
+        assert_eq!(sandbox.comments_in("former/repo").len(), 1);
+        assert_eq!(sandbox.notes(1).len(), 1);
+        if is_silent {
+            fs::write(&fails, "").expect("switch");
+        } else {
+            leads_here();
+        }
+        sandbox.file_in(&mailbox, "r2-review", "adrian", "stop", "Wait.");
+        sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        let sorted = || {
+            let mut queue = sandbox.queue();
+            queue.sort();
+            queue
+        };
+        let both =
+            |first: &str, second: &str| [pair("r1-review", first), pair("r2-review", second)];
+        for _ in 0..2 {
+            sandbox.look();
+            let waits = if is_silent {
+                both("newer", "github")
+            } else {
+                both("addresses", "addresses")
+            };
+            assert_eq!(sorted(), waits, "{name}");
+            assert!(sandbox.typed().is_empty(), "{name}");
+        }
+        let _ = fs::remove_file(&fails);
+        leads_here();
+        sandbox.look();
+        assert_eq!(sorted(), both("addresses", "addresses"), "{name}");
+        assert!(sandbox.typed().is_empty(), "{name}");
+    }
+}
+
+/// The address of the other mailbox begins to lead to the same pull request right before the typing.
+#[test]
+fn two_mailboxes_are_told_apart_right_before_the_typing() {
+    for (name, what, reason) in [
+        (
+            "same",
+            "echo me/repo >github/former/repo.now\n",
+            "addresses",
+        ),
+        ("silent", ": >github/former/repo.fails\n", "newer"),
+    ] {
+        let sandbox = Sandbox::new(&format!("apart-{name}"));
+        sandbox.pull_in("former/repo");
+        let top = sandbox.repository("there", "https://github.com/former/repo");
+        let mailbox = top.join("_docs/tasks/2026-12-14-task");
+        fs::create_dir_all(&mailbox).expect("mailbox");
+        sandbox.was_in("there");
+        sandbox.file_in(&mailbox, "r2-review", "adrian", "stop", "Wait.");
+        sandbox.look();
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        // Which one it is, whether the other is another one, what is on it, and the other again.
+        sandbox.at_view(4, what);
+        sandbox.look();
+        assert!(!sandbox.path("gh-meanwhile-view").exists(), "{name}");
+        assert_eq!(sandbox.comments().len(), 1, "{name}");
+        assert!(sandbox.typed().is_empty(), "{name}");
+        assert_eq!(sandbox.queue(), [pair("r1-review", reason)], "{name}");
+        // Another one again, it holds nothing back.
+        let _ = fs::remove_file(sandbox.path("github/former/repo.now"));
+        let _ = fs::remove_file(sandbox.path("github/former/repo.fails"));
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}");
+        assert_eq!(
+            sandbox.typed(),
+            [sandbox.merge_sentence(1, &letter)],
+            "{name}"
+        );
+    }
+}
+
+/// The last response lies in a mailbox of which nobody knows the pull request: who the author is
+/// now is not known either.
+#[test]
+fn a_letter_waits_while_the_last_response_may_lie_elsewhere() {
+    let sandbox = Sandbox::new("response-elsewhere");
+    let written = unix_now() - 60;
+    sandbox.turn("claude", AUTHOR, written - 100, written + 10);
+    sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let there = sandbox.clone_with_mailbox("there");
+    let top = sandbox.path("there");
+    sandbox.was_in("there");
+    let config = top.join(".git/config");
+    let one = fs::read_to_string(&config).expect("settings of git");
+    let more = "[remote \"upstream\"]\n\turl = https://github.com/parent/repo\n";
+    fs::write(&config, one.clone() + more).expect("settings of git");
+    let record = json!({"where": "zellij:main#35", "branch": "feat/y"});
+    sandbox.session("claude", SECOND, &record);
+    let response = sandbox.file_in(&there, "r1-response", "fathom", "", "Fixed.");
+    let at = written - 500;
+    age_to(&response, at);
+    sandbox.turn("claude", SECOND, at - 10, at + 10);
+    let stop = sandbox.letter("r2-review", "adrian", "stop", "Wait.");
+    sandbox.look();
+    // What is for the owner does not wait for that.
+    assert!(
+        sandbox
+            .notes(3)
+            .iter()
+            .any(|note| note.contains("Review r2 (stop)"))
+    );
+    fs::remove_file(&stop).expect("the letter");
+    let review = sandbox.letter("r2-review", "adrian", "changes", "Please fix F2.");
+    fs::rename(
+        &review,
+        review.with_file_name("pr-7-2026-12-16-r2-review.md"),
+    )
+    .expect("name");
+    sandbox.look();
+    assert!(sandbox.typed().is_empty());
+    assert!(sandbox.queue().contains(&pair("r2-review", "newer")));
+}
+
+/// Who gets the letter, and whether it may be typed, is settled after the last answer of GitHub,
+/// and whether an old program runs after that of git.
 #[test]
 fn what_was_true_before_the_last_answer_of_github_wakes_nobody() {
-    for (name, reason) in [("address", "several"), ("program", "old"), ("turn", "busy")] {
-        let sandbox = Sandbox::new(&format!("settled-{name}"));
+    for (name, reason) in [
+        ("address", "several"),
+        ("program", "old"),
+        ("program with git", "old"),
+        ("turn", "busy"),
+    ] {
+        let sandbox = Sandbox::new(&format!("settled-{}", name.replace(' ', "-")));
         // The request was written in a clone.
         let there = sandbox.repository("there", "https://github.com/me/repo");
         let record = json!({"where": "zellij:main#35", "cwd": there});
@@ -1798,7 +2486,7 @@ fn what_was_true_before_the_last_answer_of_github_wakes_nobody() {
                 let more = "[remote \\\"upstream\\\"]\\n\\turl = https://github.com/parent/repo\\n";
                 format!("printf \"{more}\" >>'{}/.git/config'\n", there.display())
             }
-            "program" => {
+            "program" | "program with git" => {
                 let dir = sandbox.path("process");
                 fs::create_dir_all(&dir).expect("process");
                 let exe = dir.join("disp");
@@ -1807,7 +2495,13 @@ fn what_was_true_before_the_last_answer_of_github_wakes_nobody() {
                 symlink(&exe, dir.join("exe")).expect("exe");
                 fs::write(dir.join("cmdline"), "disp\0watch\0").expect("cmdline");
                 // The link leads to the file where it was made, so that stays.
-                "mkdir proc/101 && cp -P process/exe process/cmdline proc/101\n".to_string()
+                let starts = "mkdir proc/101 && cp -P process/exe process/cmdline proc/101\n";
+                if name == "program" {
+                    starts.to_string()
+                } else {
+                    fs::write(sandbox.path("with-git"), starts).expect("what happens");
+                    "mv with-git git-meanwhile-there\n".to_string()
+                }
             }
             _ => {
                 let file = format!("state/sessions/claude-{SECOND}.json");
@@ -2038,6 +2732,25 @@ fn letters_older_than_the_first_start_are_left_alone() {
     assert_eq!(sandbox.comments().len(), 1);
 }
 
+/// They leave no trace in the log, with their copies, while a new one goes out.
+#[test]
+fn the_copies_of_letters_from_before_the_first_start_are_not_noted() {
+    let sandbox = Sandbox::unstarted("since-copies");
+    let old = sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let mailbox = sandbox.clone_with_mailbox("there");
+    sandbox.was_in("there");
+    let copy = mailbox.join(old.file_name().expect("name"));
+    fs::copy(&old, &copy).expect("a copy");
+    age_to(&copy, unix_now() - 60);
+    sandbox.look();
+    let new = sandbox.letter("r1-review", "adrian", "stop", "Please decide.");
+    age_to(&new, unix_now() + 1);
+    sandbox.run_at(unix_now() + 60, &["run", "--once"]);
+    assert_eq!(sandbox.comments().len(), 1);
+    assert!(sandbox.queue().is_empty() && !sandbox.steps().is_empty());
+    assert!(!mailbox.join("deliveries.jsonl").exists());
+}
+
 #[test]
 fn a_letter_is_read_once_its_writer_has_finished_the_turn() {
     let sandbox = Sandbox::new("turn");
@@ -2072,6 +2785,8 @@ fn the_end_of_another_turn_does_not_release_a_letter() {
     sandbox.session("codex", REVIEWER, &at_work);
     sandbox.look();
     assert_eq!(sandbox.queue(), [pair("r1-review", "writing")]);
+    // Until then GitHub is asked for nothing but which pull request that is.
+    assert_eq!(sandbox.read("gh.log").lines().count(), 1);
     // A person adds something while it works: a new turn by the record, but it has not stopped.
     sandbox.turn("codex", REVIEWER, written - 200, now + 1000);
     let added = json!({"status": "working", "where": "zellij:main#32", "done_at": null,
@@ -2218,6 +2933,65 @@ fn a_letter_that_came_during_a_look_waits_for_its_writer() {
     sandbox.look();
     assert_eq!(sandbox.queue(), [pair("r1-review", "writing")]);
     assert!(sandbox.comments_in("me/zoo").is_empty() && sandbox.typed().is_empty());
+}
+
+/// The record of the writer's session comes while GitHub is asked: before the letter is posted, and
+/// before it is typed. The same when git is asked after that.
+#[test]
+fn a_writer_that_is_seen_at_work_meanwhile_holds_the_letter() {
+    for (name, time, posted) in [
+        ("post", 2, 0),
+        ("type", 3, 1),
+        ("git", 3, 1),
+        ("journal", 2, 0),
+    ] {
+        let sandbox = Sandbox::new(&format!("writer-{name}"));
+        let now = unix_now();
+        let there = sandbox.repository("there", "https://github.com/me/repo");
+        let record = json!({"where": "zellij:main#35", "cwd": there, "branch": "feat/y"});
+        sandbox.session("claude", SECOND, &record);
+        fs::write(there.join(".git/HEAD"), "ref: refs/heads/feat/y\n").expect("HEAD");
+        sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        // Once a person has added something, only the journal tells that the turn began earlier.
+        let is_added = name == "journal";
+        let began = if is_added { now - 10 } else { now - 200 };
+        let at_work = json!({"status": "working", "where": "zellij:main#32", "done_at": null,
+                             "turn_started": began, "updated": now});
+        sandbox.session("codex", REVIEWER, &at_work);
+        let record = format!("state/sessions/codex-{REVIEWER}.json");
+        fs::rename(sandbox.path(&record), sandbox.path("record")).expect("the record to come");
+        let mut comes = format!("mv record '{record}'\n");
+        if is_added {
+            let journal = sandbox.path("state/events.jsonl");
+            let before = fs::read(&journal).unwrap_or_default();
+            sandbox.turn("codex", REVIEWER, now - 200, now + 1000);
+            fs::rename(&journal, sandbox.path("journal")).expect("the journal to come");
+            fs::write(&journal, before).expect("the journal");
+            comes += "mv journal state/events.jsonl\n";
+        }
+        if name == "git" {
+            fs::write(sandbox.path("with-git"), comes).expect("what happens");
+            sandbox.at_view(time, "mv with-git git-meanwhile-there\n");
+        } else {
+            sandbox.at_view(time, &comes);
+        }
+        sandbox.look();
+        assert!(!sandbox.path("record").exists(), "{name}");
+        let reason = if name == "git" { "changed" } else { "writing" };
+        assert_eq!(sandbox.queue(), [pair("r1-review", reason)], "{name}");
+        assert_eq!(sandbox.comments().len(), posted, "{name}");
+        sandbox.look();
+        assert_eq!(sandbox.queue(), [pair("r1-review", "writing")], "{name}");
+        assert!(sandbox.typed().is_empty(), "{name}");
+        sandbox.session("codex", REVIEWER, &json!({"where": "zellij:main#32"}));
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}");
+        assert_eq!(
+            (sandbox.comments().len(), sandbox.typed().len()),
+            (1, 1),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -2646,6 +3420,24 @@ fn a_pause_in_the_middle_of_a_look_stops_the_next_step() {
     assert_eq!(sandbox.typed().len(), 1);
     let notes = sandbox.notes(1);
     assert!(notes.len() == 1 && notes[0].contains("unsent"), "{notes:?}");
+}
+
+/// The same when there is nothing to tell but that the letter waits.
+#[test]
+fn a_pause_in_the_middle_of_a_look_keeps_the_owner_undisturbed() {
+    let sandbox = Sandbox::new("pause-waits");
+    sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    fs::write(sandbox.path("pause-after-say"), "").expect("switch");
+    sandbox.say_ends_with(3);
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "focus")]);
+    assert!(sandbox.notes(0).is_empty());
+    fs::remove_file(sandbox.path("pause-after-say")).expect("switch");
+    let resumed = sandbox.postman(&["resume"]).status().expect("postman");
+    assert!(resumed.success());
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "focus")]);
+    assert_eq!(sandbox.notes(1).len(), 1);
 }
 
 #[test]
@@ -3480,7 +4272,7 @@ fn a_postman_killed_after_it_typed_goes_on_from_there() {
         sandbox.look();
         assert_eq!(sandbox.queue(), [pair("r1-review", "log")]);
         assert_eq!(sandbox.typed().len(), 1);
-        fs::write(&file, note).expect("the note");
+        fs::write(&file, &note).expect("the note");
         if is_logged {
             let log = sandbox.path("state/postman/deliveries.jsonl");
             let mut text = fs::read_to_string(&log).expect("log");
@@ -3488,6 +4280,7 @@ fn a_postman_killed_after_it_typed_goes_on_from_there() {
             let mut woken: Value = serde_json::from_str(last).expect("a line of the log");
             woken["n"] = json!(woken["n"].as_i64().expect("number") + 1);
             woken["step"] = json!("woken");
+            woken["ts"] = json!(unix_now());
             text.push_str(&format!("{woken}\n"));
             fs::write(&log, text).expect("log");
         }
@@ -3498,6 +4291,13 @@ fn a_postman_killed_after_it_typed_goes_on_from_there() {
         let told = usize::from(!is_logged);
         assert_eq!((notes(), sandbox.notes(told).len()), (0, told));
         assert_eq!(sandbox.typed().len(), 1);
+        // Where it could not be taken away it tells nothing new.
+        let steps = sandbox.steps();
+        let is_open = |step: &String| step.starts_with("typing:");
+        assert_eq!(steps.iter().any(is_open), !is_logged, "{steps:?}");
+        fs::write(&file, &note).expect("the note");
+        sandbox.look();
+        assert_eq!((notes(), sandbox.steps()), (0, steps));
     }
 }
 
@@ -3537,6 +4337,86 @@ fn what_may_have_been_typed_is_known_wherever_the_repository_leads() {
             "{name}: {notes:?}"
         );
     }
+}
+
+/// An identical letter of another pull request does not use up what is known of the typing, while
+/// the folder of the first one is away.
+#[test]
+fn the_typing_of_one_letter_is_not_taken_for_that_of_another() {
+    for name in ["other", "other-silent", "fork"] {
+        let sandbox = Sandbox::new(&format!("killed-twin-{name}"));
+        sandbox.pull_in("another/repo");
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.killed_while_typing();
+        let top = sandbox.repository("twin", "git@github.com:another/repo.git");
+        let mailbox = top.join("_docs/tasks/2026-12-14-task");
+        fs::create_dir_all(&mailbox).expect("mailbox");
+        let there = mailbox.join(letter.file_name().expect("name"));
+        fs::copy(&letter, &there).expect("the same letter");
+        age_to(&there, unix_now() - 20);
+        if name == "fork" {
+            let log = "deliveries.jsonl";
+            let from = letter.with_file_name(log);
+            fs::copy(from, mailbox.join(log)).expect("the log");
+        }
+        let record = json!({"where": "zellij:main#35", "cwd": top});
+        sandbox.session("claude", SECOND, &record);
+        let (task, aside) = (letter.parent().expect("folder"), sandbox.path("aside"));
+        fs::rename(task, &aside).expect("away");
+        let silent = sandbox.path("github/another/repo.fails");
+        if name == "other-silent" {
+            fs::write(&silent, "").expect("switch");
+        }
+        sandbox.look();
+        sandbox.look();
+        let waits = match name {
+            "other" => vec![pair("r1-review", "elsewhere")],
+            "other-silent" => vec![pair("r1-review", "github")],
+            // It is the same letter: the log beside it tells.
+            _ => Vec::new(),
+        };
+        assert_eq!(sandbox.queue(), waits, "{name}");
+        assert_eq!(sandbox.typed().len(), 1, "{name}");
+        fs::rename(&aside, task).expect("back");
+        let _ = fs::remove_file(&silent);
+        sandbox.look();
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}");
+        assert_eq!(sandbox.comments().len(), 1, "{name}");
+        // The first one is the owner's, and the other goes its own way.
+        let notes = sandbox.notes(1);
+        assert!(
+            notes.iter().any(|note| note.contains("may wait")),
+            "{notes:?}"
+        );
+        let mut typed = vec![sandbox.merge_sentence(1, &letter)];
+        if name != "fork" {
+            typed.push(sandbox.merge_sentence(1, &there).replace(AUTHOR, SECOND));
+        }
+        assert_eq!(sandbox.typed(), typed, "{name}");
+    }
+}
+
+/// The owner sends a letter while it is not known yet what came of its typing.
+#[test]
+fn a_letter_that_may_have_been_typed_is_sent_only_when_the_owner_knows() {
+    let sandbox = Sandbox::new("killed-sent");
+    let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    sandbox.killed_while_typing();
+    let send = || {
+        let sent = sandbox.postman(&["send", &letter.to_string_lossy()]);
+        { sent }.output().expect("postman")
+    };
+    let first = send();
+    assert!(!first.status.success());
+    let told = String::from_utf8_lossy(&first.stderr).into_owned();
+    assert!(told.contains("may wait"), "{told}");
+    assert_eq!(sandbox.typed().len(), 1);
+    let second = send();
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(sandbox.typed().len(), 2);
+    sandbox.look();
+    assert!(sandbox.queue().is_empty() && sandbox.typed().len() == 2);
 }
 
 // j) Not beside an old disp.

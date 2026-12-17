@@ -6,9 +6,10 @@
 //! letter goes nowhere but to the pull request.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Write as _};
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -258,6 +259,22 @@ pub fn is_marked(comment: &str, sha256: &str) -> bool {
     comment.trim().lines().next_back() == Some(&mark(sha256))
 }
 
+/// Why a file that is named as a letter is not carried as one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Wrong {
+    /// It cannot be opened now, and nobody knows what it says.
+    Unread(String),
+    /// What is in it, or where it lies, is not in order.
+    Malformed(String),
+}
+
+impl fmt::Display for Wrong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (Wrong::Unread(why) | Wrong::Malformed(why)) = self;
+        f.write_str(why)
+    }
+}
+
 /// A file in a mailbox that is named as a letter.
 #[derive(Clone, Debug)]
 pub struct Found {
@@ -271,31 +288,99 @@ pub struct Found {
     pub name: Name,
     /// What was in it.
     pub text: Vec<u8>,
-    /// The digest of that, the key of the letter in the delivery log.
+    /// The digest of that, the key of the letter in the delivery log. Of one that was not opened it
+    /// is that of its path.
     pub sha256: String,
     /// When the letter was written: when its file was last written, or the earliest of its
     /// copies.
     pub written: SystemTime,
     /// The letter, or what is wrong with it.
-    pub letter: Result<Letter, String>,
+    pub letter: Result<Letter, Wrong>,
 }
 
-/// The letters in the working copies `tops`. Only plain files right in a task folder count.
-pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Vec<Found> {
-    tops.into_iter()
-        .flat_map(|top| {
-            entries(&top.join(MAILBOX))
-                .into_iter()
-                .map(move |folder| (top, folder))
-        })
-        .filter(|(_, folder)| folder.is_dir())
-        .flat_map(|(top, folder)| {
-            entries(&folder)
-                .into_iter()
-                .filter_map(|path| read(top, path))
-                .collect::<Vec<_>>()
-        })
-        .collect()
+impl Found {
+    /// Whether nobody knows what it says.
+    pub fn is_unread(&self) -> bool {
+        matches!(self.letter, Err(Wrong::Unread(_)))
+    }
+}
+
+/// A directory of a mailbox that cannot be looked into: there may be letters in it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Shut {
+    /// The root of the working copy it is in.
+    pub top: PathBuf,
+    /// The directory.
+    pub dir: PathBuf,
+    /// Why it cannot be looked into.
+    pub why: String,
+}
+
+/// What lies in mailboxes.
+#[derive(Debug, Default)]
+pub struct Mail {
+    /// The files that are named as letters.
+    pub letters: Vec<Found>,
+    /// The directories that cannot be looked into.
+    pub shut: Vec<Shut>,
+}
+
+/// What lies in the mailboxes of the working copies `tops`. Only plain files right in a task folder
+/// are read. What else is named as a letter is no letter, but it is there, and so is what cannot be
+/// opened: a letter is overtaken by its name.
+pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Mail {
+    let mut mail = Mail::default();
+    let mut links = Vec::new();
+    for top in tops {
+        let mut look = |dir: &Path| {
+            entries(dir).unwrap_or_else(|err| {
+                mail.shut.push(Shut {
+                    top: top.clone(),
+                    dir: dir.to_path_buf(),
+                    why: err.to_string(),
+                });
+                Vec::new()
+            })
+        };
+        let mut files = Vec::new();
+        for folder in look(&top.join(MAILBOX)) {
+            let is_link = folder.is_symlink();
+            files.extend(look(&folder).into_iter().map(|path| (path, is_link)));
+            // It may be a letter that lies beside the folders.
+            files.push((folder, is_link));
+        }
+        for (path, is_behind_link) in files {
+            if is_behind_link || path.is_symlink() {
+                links.push((top, path));
+                continue;
+            }
+            match read(top, path.clone()) {
+                Ok(found) => mail.letters.extend(found),
+                Err(err) => mail.shut.push(Shut {
+                    top: top.clone(),
+                    dir: path.parent().unwrap_or(&path).to_path_buf(),
+                    why: err.to_string(),
+                }),
+            }
+        }
+    }
+    mail.shut.sort();
+    mail.shut.dedup_by(|a, b| a.dir == b.dir);
+    if !links.is_empty() {
+        // One that leads to a letter in a mailbox is that letter.
+        let known: HashSet<PathBuf> = { mail.letters.iter() }
+            .filter_map(|found| fs::canonicalize(&found.path).ok())
+            .collect();
+        let is_known = |path: &Path| fs::canonicalize(path).is_ok_and(|it| known.contains(&it));
+        links.retain(|(_, path)| !is_known(path));
+        let linked = links.into_iter().filter_map(|(top, path)| {
+            let written = fs::symlink_metadata(&path).and_then(|meta| meta.modified());
+            let wrong = Wrong::Malformed("it lies behind a symbolic link".to_string());
+            unopened(top, path, written.ok()?, wrong)
+        });
+        mail.letters.extend(linked);
+    }
+    mail
 }
 
 /// Puts the letters of one project in the order they came: by pull request, round, kind and the
@@ -323,48 +408,85 @@ pub fn sort(letters: &mut [Found]) {
     });
 }
 
-/// The entries of a directory that are not symbolic links.
-fn entries(dir: &Path) -> Vec<PathBuf> {
-    fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_symlink()))
-                .map(|entry| entry.path())
-                .collect()
-        })
-        .unwrap_or_default()
+/// The entries of the directory, none when there is no such one, or it is something else.
+fn entries(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let is_none =
+        |err: &io::Error| matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    match fs::read_dir(dir) {
+        Ok(entries) => entries.map(|entry| Ok(entry?.path())).collect(),
+        Err(err) if is_none(&err) => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
 }
 
-/// Reads the file `path` in the working copy `top` if it is named as a letter.
-fn read(top: &Path, path: PathBuf) -> Option<Found> {
-    let file = path.file_name()?.to_str()?.to_string();
-    let name = Name::parse(&file)?;
-    let written = fs::metadata(&path)
-        .ok()
-        .filter(|meta| meta.is_file())?
-        .modified()
-        .ok()?;
-    let bytes = fs::read(&path).ok()?;
-    let folder = path.parent()?.file_name()?.to_str();
-    let letter = if folder.is_some_and(is_task_folder) {
-        match std::str::from_utf8(&bytes) {
+/// Reads the file `path` in the working copy `top` if it is named as a letter. An error when nothing
+/// is known of it but its name.
+fn read(top: &Path, path: PathBuf) -> io::Result<Option<Found>> {
+    let Some(name) = name_of(&path) else {
+        return Ok(None);
+    };
+    let is_gone = |err: &io::Error| err.kind() == ErrorKind::NotFound;
+    let meta = match fs::symlink_metadata(&path) {
+        Err(err) if is_gone(&err) => return Ok(None),
+        meta => meta?,
+    };
+    let written = meta.modified()?;
+    if !meta.is_file() {
+        let wrong = Wrong::Malformed("it is not a plain file".to_string());
+        return Ok(unopened(top, path, written, wrong));
+    }
+    let text = match fs::read(&path) {
+        Ok(text) => text,
+        Err(err) if is_gone(&err) => return Ok(None),
+        Err(err) => return Ok(unopened(top, path, written, Wrong::Unread(err.to_string()))),
+    };
+    let folder = path.parent().and_then(Path::file_name);
+    let letter = if folder
+        .and_then(|it| it.to_str())
+        .is_some_and(is_task_folder)
+    {
+        match std::str::from_utf8(&text) {
             Ok(text) => Letter::parse(name, &text.replace("\r\n", "\n")),
             Err(_) => Err("not a text".to_string()),
         }
     } else {
         Err("its folder is not named <date>-<slug>".to_string())
     };
+    Ok(Some(Found {
+        top: top.to_path_buf(),
+        file: file_name(&path),
+        path,
+        name,
+        sha256: digest(&text),
+        text,
+        written,
+        letter: letter.map_err(Wrong::Malformed),
+    }))
+}
+
+/// A file that is named as a letter and was not opened. `None` for any other.
+fn unopened(top: &Path, path: PathBuf, written: SystemTime, wrong: Wrong) -> Option<Found> {
     Some(Found {
         top: top.to_path_buf(),
+        file: file_name(&path),
+        name: name_of(&path)?,
+        sha256: digest(format!("{} was not opened", path.display()).as_bytes()),
         path,
-        file,
-        name,
-        sha256: digest(&bytes),
-        text: bytes,
+        text: Vec::new(),
         written,
-        letter,
+        letter: Err(wrong),
     })
+}
+
+/// The name of the file without the directory.
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+/// What the name of the file tells, if it is that of a letter.
+fn name_of(path: &Path) -> Option<Name> {
+    Name::parse(path.file_name()?.to_str()?)
 }
 
 /// The digest of a file that holds `text`, in hexadecimal digits.

@@ -5,6 +5,7 @@
 
 use std::cmp::Ordering;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::{self, Paths, Settings};
@@ -596,14 +597,18 @@ impl Board {
 
     /// All sessions in the order of file names; quiet ones settled by their processes.
     pub fn rows(&self) -> Vec<Row> {
-        let mut rows: Vec<Row> = self
-            .store
-            .all()
+        self.records().0
+    }
+
+    /// The same, and what is there and cannot be read ([`Store::records`]).
+    pub fn records(&self) -> (Vec<Row>, Vec<PathBuf>) {
+        let (sessions, unread) = self.store.records();
+        let mut rows: Vec<Row> = sessions
             .into_iter()
             .map(|(path, session)| self.row(path, session))
             .collect();
         settle_quiet(&mut rows, self.now);
-        rows
+        (rows, unread)
     }
 
     /// The board rows sorted by status: on top what needs a person, then the working ones,
@@ -757,13 +762,21 @@ pub fn repair_roots(board: &Board) -> usize {
 
 /// The last `limit` entries of the journal of status changes, oldest first.
 pub fn journal(paths: &Paths, limit: usize) -> Vec<JournalEvent> {
-    let bytes = fs::read(paths.events()).unwrap_or_default();
+    read_journal(paths, limit).unwrap_or_default()
+}
+
+/// The same, or why the journal cannot be read. One that is not there is empty.
+pub fn read_journal(paths: &Paths, limit: usize) -> io::Result<Vec<JournalEvent>> {
+    let bytes = match fs::read(paths.events()) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        bytes => bytes?,
+    };
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
-    lines[lines.len().saturating_sub(limit)..]
+    Ok(lines[lines.len().saturating_sub(limit)..]
         .iter()
         .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
+        .collect())
 }
 
 /// The name of a journal status as a person sees it.

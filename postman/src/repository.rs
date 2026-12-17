@@ -11,7 +11,7 @@
 //! guess shows a letter to strangers.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,8 +23,9 @@ use disp::detect;
 /// How long git may take to answer.
 const GIT_WAIT: Duration = Duration::from_secs(3);
 
-/// How many clones of clones are followed.
-const CLONES: usize = 8;
+/// How many places are asked about for one repository: those it was cloned from, and the main working
+/// copies of all.
+const PLACES: usize = 16;
 
 /// The question for the git directory that all working copies of a repository share, and whether
 /// its history was cut off when it was cloned.
@@ -186,29 +187,42 @@ impl Repositories {
         self.answers.borrow_mut().clear();
     }
 
-    /// The repository of the working copy with the root `top`. `None` when git does not tell.
+    /// The repository of the working copy with the root `top`. `None` when git does not tell all of
+    /// it: an address nobody has seen may be another one.
     pub fn of(&self, top: &Path) -> Option<Repository> {
         let mut found = Repository {
             copies: Vec::new(),
             addresses: Vec::new(),
         };
-        // A linked working copy may have settings of its own, so those of the main one count too.
+        let mut known = HashSet::from([top.to_path_buf()]);
         let mut next = VecDeque::from([top.to_path_buf()]);
-        next.extend(Some(main_settings(self.copy(top)?.directory)).filter(|main| main != top));
+        // The git directories that lie apart from a main working copy nobody knows the place of.
+        let mut apart = HashSet::new();
         while let Some(at) = next.pop_front() {
-            found.copies.push(self.copy(&at)?);
+            if found.copies.len() == PLACES {
+                return None;
+            }
+            let copy = self.copy(&at)?;
+            // A linked working copy may have settings of its own, so those of the main one count too,
+            // here and wherever a clone was made from.
+            let main = main_settings(copy.directory.clone());
+            if main == copy.directory && main != at {
+                apart.insert(main.clone());
+            }
+            if known.insert(main.clone()) {
+                next.push_back(main);
+            }
+            found.copies.push(copy);
             let mut remotes = Vec::new();
             for (name, url) in addresses(&self.git(&at, REMOTES)?) {
                 match on_this_machine(&url) {
                     // A clone of something on this machine: what that is a clone of counts.
                     Some(path) if name == "origin" => {
-                        let source = self.source(&at.join(path)).filter(|source| {
-                            let known = |it: &Copy| it.directory == source.directory;
-                            !found.copies.iter().any(known)
-                                && !next.contains(&source.at)
-                                && found.copies.len() < CLONES
-                        });
-                        next.extend(source.map(|source| source.at));
+                        if path.is_relative() && apart.contains(&at) {
+                            return None;
+                        }
+                        let source = self.source(&at.join(path))?;
+                        next.extend(source.filter(|source| known.insert(source.clone())));
                     }
                     Some(_) => {}
                     None => remotes.extend(Address::parse(&url).map(|address| (name, address))),
@@ -265,16 +279,24 @@ impl Repositories {
         })
     }
 
-    /// The repository on this machine that has the address `path`, which git also takes
-    /// without `.git` at its end.
-    fn source(&self, path: &Path) -> Option<Copy> {
+    /// Where the repository on this machine is that has the address `path`, which git also takes
+    /// without `.git` at its end. `Some(None)` when there is nothing any more, and `None` when git
+    /// does not tell of what is there.
+    fn source(&self, path: &Path) -> Option<Option<PathBuf>> {
         let mut longer = path.as_os_str().to_owned();
         longer.push(".git");
-        [path.to_path_buf(), PathBuf::from(longer)]
+        let there: Vec<PathBuf> = [path.to_path_buf(), PathBuf::from(longer)]
             .iter()
             .filter_map(|path| fs::canonicalize(path).ok())
             .filter(|path| path.is_dir())
-            .find_map(|path| self.copy(&path))
+            .collect();
+        if there.is_empty() {
+            return Some(None);
+        }
+        there
+            .into_iter()
+            .find(|path| self.copy(path).is_some())
+            .map(Some)
     }
 
     /// The repositories `gh` was told to take the pull requests of in the directory `at` (`gh repo
@@ -719,6 +741,93 @@ mod tests {
         all.forget();
         assert_eq!(found("linked").1, [theirs, ours]);
         assert_eq!(found("main").1, [ours]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Whatever a clone was made from has a main working copy too, and all of them count. An address
+    /// nobody could look for is not taken for none.
+    #[test]
+    fn no_address_on_the_way_to_the_first_repository_is_passed_over() {
+        let dir = scratch("chain");
+        let extension = "[extensions]\n\tworktreeConfig = true\n";
+        let main = repository(dir.join("main"), "", "app");
+        git(&main, &["worktree", "add", "-q", "--detach", "../linked"]);
+        let settings = "[core]\n\trepositoryformatversion = 0\n".to_string() + extension;
+        let own = |url: &str| from(&format!("git@github.com:{url}.git"));
+        for (file, text) in [
+            ("config", settings),
+            ("config.worktree", own("me/app")),
+            ("worktrees/linked/config.worktree", own("peer/app")),
+        ] {
+            assert!(fs::write(main.join(".git").join(file), text).is_ok());
+        }
+        // A clone of the linked one, and a clone of that.
+        git(&dir, &["clone", "-q", "linked", "first"]);
+        git(&dir, &["clone", "-q", "first", "second"]);
+        let all = Repositories::default();
+        for name in ["linked", "first", "second"] {
+            let found = all.of(&dir.join(name));
+            assert!(found.as_ref().is_some_and(|it| it.id().is_none()), "{name}");
+            let mut addresses = found.map(|it| it.addresses()).unwrap_or_default();
+            addresses.sort();
+            assert_eq!(addresses, ["github.com/me/app", "github.com/peer/app"]);
+        }
+        // What it was made from is there, and git does not tell of it.
+        let broken = repository(dir.join("broken"), &own("me/app"), "app");
+        let clone = repository(dir.join("clone"), &from("../broken"), "app");
+        let is_known = |top: &Path| Repositories::default().of(top).is_some();
+        assert!(is_known(&clone));
+        assert!(fs::write(broken.join(".git/config"), "[remote").is_ok());
+        assert!(!is_known(&clone));
+        // It is gone, and there is nothing to ask about.
+        assert!(fs::remove_dir_all(&broken).is_ok());
+        assert!(is_known(&clone));
+        // Where a path begins that is written in settings whose working copy nobody can find.
+        let apart = dir.join("apart").to_string_lossy().into_owned();
+        git(&dir, &["init", "-q", "--separate-git-dir", &apart, "moved"]);
+        let moved = dir.join("moved");
+        git(&moved, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&moved, &["worktree", "add", "-q", "--detach", "../beside"]);
+        git(&moved, &["remote", "add", "origin", "../somewhere"]);
+        assert!(!is_known(&dir.join("beside")));
+        let there = dir.join("somewhere").to_string_lossy().into_owned();
+        git(&moved, &["remote", "set-url", "origin", &there]);
+        assert!(is_known(&dir.join("beside")));
+        // Clones that go in a circle come to an end, and a long row of them is not cut off.
+        let circle = repository(dir.join("circle"), &from("../round"), "app");
+        repository(dir.join("round"), &from("../circle"), "app");
+        assert!(is_known(&circle));
+        for at in 0..=PLACES {
+            let next = format!("../row-{}", at + 1);
+            repository(dir.join(format!("row-{at}")), &from(&next), "");
+        }
+        assert!(!is_known(&dir.join("row-0")) && is_known(&dir.join("row-3")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Left to itself, git goes up from a repository it cannot open to the one around it.
+    #[test]
+    fn the_repository_around_one_that_cannot_be_opened_is_not_taken_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("around");
+        let outer = repository(dir.join("outer"), &from("git@github.com:me/outer.git"), "a");
+        let inner = repository(outer.join("in"), &from("git@github.com:me/inner.git"), "b");
+        let clone = repository(dir.join("clone"), &from("../outer/in"), "b");
+        let address = |top: &Path| {
+            let found = Repositories::default().of(top);
+            found.map(|it| it.addresses()).unwrap_or_default()
+        };
+        for part in ["", "HEAD", "objects"] {
+            let shut = inner.join(".git").join(part);
+            let set = |mode| fs::set_permissions(&shut, fs::Permissions::from_mode(mode));
+            assert_eq!(address(&inner), ["github.com/me/inner"], "{part}");
+            assert_eq!(address(&clone), ["github.com/me/inner"], "{part}");
+            assert!(set(0o000).is_ok());
+            let found = [&inner, &clone].map(|top| Repositories::default().of(top).is_some());
+            assert!(set(0o755).is_ok());
+            assert_eq!(found, [false, false], "{part}");
+        }
+        assert_eq!(address(&outer), ["github.com/me/outer"]);
         let _ = fs::remove_dir_all(&dir);
     }
 

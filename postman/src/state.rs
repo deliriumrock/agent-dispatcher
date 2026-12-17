@@ -104,7 +104,8 @@ impl State {
 
     /// Whether the owner has stopped the postman.
     pub fn paused(&self) -> bool {
-        self.home.join("paused").exists()
+        // What cannot be told holds everything.
+        self.home.join("paused").try_exists().unwrap_or(true)
     }
 
     /// Stops the postman, or lets it go on.
