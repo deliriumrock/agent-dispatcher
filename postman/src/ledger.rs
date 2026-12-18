@@ -11,11 +11,10 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Display;
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -35,7 +34,7 @@ pub const NOT_CHOSEN: &str = "not chosen";
 pub const OVERTAKEN: &str = "overtaken";
 
 /// What was done with a letter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
     /// The letter lies in this file as well, whatever becomes of the repository there. Detail: the
@@ -68,7 +67,7 @@ pub enum Step {
 }
 
 /// One line of the log.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 pub struct Entry {
     /// The number of the line, higher than those of all lines before it, about whatever letter.
     pub n: u64,
@@ -114,6 +113,17 @@ impl Entry {
         }
     }
 
+    /// Whether the line tells what the owner has decided about the letter.
+    fn is_theirs(&self) -> bool {
+        self.step == Step::Asked || self.step == Step::Closed && self.detail == DROPPED
+    }
+
+    /// Whether the owner has decided that while GitHub was silent. The address may have led to another
+    /// pull request then than it does now.
+    fn is_said_in_silence(&self) -> bool {
+        self.is_theirs() && self.pull.is_empty()
+    }
+
     /// Whether the line is about the same file, with the same in it.
     fn is_of_file(&self, other: &Entry) -> bool {
         (&self.sha256, &self.letter) == (&other.sha256, &other.letter)
@@ -140,7 +150,8 @@ enum Stand {
     Same,
     /// It is about another one.
     Other,
-    /// GitHub had not told when the line was written, and the address is another one.
+    /// GitHub had not told when the line was written. Where its address leads now, or has led before,
+    /// tells nothing of that moment.
     Unknown,
 }
 
@@ -149,28 +160,20 @@ enum Stand {
 pub struct Later<'a> {
     /// How the letter ends for that. `None`: it goes on.
     pub ends: Option<&'static str>,
-    /// What would end it if it is of the same pull request, and was not dropped there.
-    pub unsure: Vec<Unsure<'a>>,
-}
-
-/// A letter the owner has sent, or dropped after that, while nobody knew its pull request.
-#[derive(Clone, Copy, Debug)]
-pub struct Unsure<'a> {
-    /// The line that tells that they have sent it.
-    pub sent: &'a Entry,
-    /// The line that tells that they have dropped it, if nobody knows for which one.
-    pub dropped: Option<&'a Entry>,
+    /// The line about one that would end it, if nobody knows for which pull request the owner has
+    /// sent that one, or dropped it since.
+    pub unsure: Option<&'a Entry>,
 }
 
 /// Whether the owner has dropped a letter after something was done with it.
-#[derive(Clone, Copy, Debug)]
-enum Dropped<'a> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dropped {
     /// They have not, or only at another pull request.
     No,
     /// For the pull request that is asked about.
     Here,
-    /// This line tells so, and not for which pull request.
-    Unsure(&'a Entry),
+    /// They have, and nobody knows for which pull request.
+    Unsure,
 }
 
 /// A letter as the log alone knows it.
@@ -182,8 +185,9 @@ pub struct Known<'a> {
     pub entry: &'a Entry,
     /// Whether there is one after the owner has sent the letter it is compared with, if they have.
     pub is_since: bool,
-    /// The line that tells that they have dropped it, if nobody knows for which pull request.
-    pub dropped: Option<&'a Entry>,
+    /// Whether it is of the pull request for certain. Else the owner has sent it, or dropped it since,
+    /// and nobody knows for which one.
+    pub is_sure: bool,
 }
 
 /// A letter as it is looked up in the log.
@@ -221,13 +225,16 @@ impl Key<'_> {
             let pull = files.get(file);
             pull.is_some_and(|pull| pull.is_none_or(|it| entry.pull.is_empty() || entry.pull == it))
         };
-        entry.sha256 == self.found.sha256 && (self.is_pull_of(entry) || is_there() || is_beside())
+        let is_same = || self.is_pull_of(entry) && !entry.is_said_in_silence();
+        entry.sha256 == self.found.sha256 && (is_same() || is_there() || is_beside())
     }
 
-    /// Whether the line is about a letter that is the same and whose file is gone. It may have been
-    /// moved here, or be one of another pull request.
+    /// Whether the line is about a letter that is the same and whose file is gone, or of which the
+    /// owner has decided while GitHub was silent. It may have been moved here, or be one of another
+    /// pull request.
     fn may_have_been(&self, entry: &Entry) -> bool {
-        entry.sha256 == self.found.sha256 && !Path::new(&entry.letter).exists()
+        let is_gone = || !Path::new(&entry.letter).exists();
+        entry.sha256 == self.found.sha256 && (entry.is_said_in_silence() || is_gone())
     }
 
     /// Whether the line is known to be about another pull request. Without what GitHub knows that
@@ -269,6 +276,8 @@ pub struct Progress {
     pub closed: Option<String>,
     /// That was at another pull request, where its address led then.
     pub closed_elsewhere: bool,
+    /// Nobody knows at which one that was: GitHub had not told then.
+    pub closed_untold: bool,
     /// It went to another pull request, or may have done so.
     pub elsewhere: bool,
     /// All this is told of a letter that is the same and whose file is gone.
@@ -279,71 +288,75 @@ pub struct Progress {
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
     path: PathBuf,
+    /// What is in the log of the state, as it was read and added to.
+    text: Vec<u8>,
+    /// The lines of that log in the order they were added, then those of the task folders.
     entries: Vec<Entry>,
-    /// How many of them are from the log of the state, which has them in the order they were added.
+    /// How many of them are from the log of the state.
     own: usize,
     /// The task folders whose logs have been read. Such a log goes with its folder.
     folders: BTreeMap<PathBuf, FolderLog>,
-    /// How many times one that tells something was read.
+    /// How many times one of these has told something, or something else than before.
     read: usize,
 }
 
-/// What is known of the log in a task folder.
-#[derive(Clone, Debug)]
+/// The log in a task folder.
+#[derive(Clone, Debug, Default)]
 struct FolderLog {
-    /// How it was left.
-    stamp: Option<Stamp>,
-    /// The letters it tells of: the digest and the file.
-    letters: BTreeSet<(String, PathBuf)>,
-}
-
-/// The length of a file, and when it was written.
-type Stamp = (u64, SystemTime);
-
-/// What tells whether somebody else has written to the file. `None` when there is none.
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+    /// What is in it, as it was read and added to. Neither its length nor its time tells whether
+    /// somebody has put another one in its place.
+    text: Vec<u8>,
+    /// Its lines, as they were read. What was added since is among those of the state.
+    entries: Vec<Entry>,
 }
 
 impl Ledger {
     /// Reads the log kept with the state; empty when there is none.
     pub fn read(path: &Path) -> io::Result<Ledger> {
-        let entries = entries(path)?;
+        let text = text(path)?;
+        let entries = entries(path, &text)?;
         Ok(Ledger {
             path: path.to_path_buf(),
+            text,
             own: entries.len(),
             entries,
-            folders: BTreeMap::new(),
-            read: 0,
+            ..Ledger::default()
         })
     }
 
-    /// Reads the log of a task folder as well, unless it is as it was left.
+    /// Reads the log of a task folder as well. What it has told before counts no more when there is
+    /// something else now.
     pub fn include(&mut self, folder: &Path) -> io::Result<()> {
-        let log = folder.join(FILE);
-        // What is written to it from now on is read the next time.
-        let stamp = stamp(&log);
-        if { self.folders.get(folder) }.is_some_and(|known| known.stamp == stamp) {
-            return Ok(());
-        }
-        let lines = entries(&log)?;
-        let letters = lines.iter().map(|entry| {
-            let file = PathBuf::from(&entry.letter);
-            (entry.sha256.clone(), file)
-        });
-        let letters = letters.collect();
-        self.folders
-            .insert(folder.to_path_buf(), FolderLog { stamp, letters });
-        self.read += usize::from(!lines.is_empty());
-        self.entries.extend(lines);
+        let path = folder.join(FILE);
+        let text = text(&path)?;
+        let is_known = match self.folders.get(folder) {
+            Some(known) if known.text == text => return Ok(()),
+            known => known.is_some(),
+        };
+        let entries = entries(&path, &text)?;
+        self.read += usize::from(is_known || !entries.is_empty());
+        let log = FolderLog { text, entries };
+        self.folders.insert(folder.to_path_buf(), log);
+        self.entries.truncate(self.own);
+        let beside = self.folders.values().flat_map(|log| &log.entries);
+        self.entries.extend(beside.cloned());
         Ok(())
     }
 
+    /// The task folders whose logs have been read.
+    pub fn folders(&self) -> Vec<PathBuf> {
+        self.folders.keys().cloned().collect()
+    }
+
     /// How many times the log of a task folder has told something: it may come while a letter is
-    /// looked at.
+    /// looked at, or another one in its place.
     pub fn read_beside(&self) -> usize {
         self.read
+    }
+
+    /// Whether the log of the state is as it was read and added to.
+    pub fn is_as_left(&self) -> bool {
+        text(&self.path).is_ok_and(|text| text == self.text)
     }
 
     /// The files of the letters that have not ended, as the log of the state tells: it knows them also
@@ -376,9 +389,9 @@ impl Ledger {
     fn files<'a>(&'a self, found: &'a Found) -> BTreeMap<&'a Path, Option<&'a str>> {
         let beside = found.path.parent().and_then(|it| self.folders.get(it));
         let mut files: BTreeMap<&Path, Option<&str>> = { beside.into_iter() }
-            .flat_map(|it| &it.letters)
-            .filter(|(sha256, _)| *sha256 == found.sha256)
-            .map(|(_, file)| (file.as_path(), None))
+            .flat_map(|it| &it.entries)
+            .filter(|entry| entry.sha256 == found.sha256)
+            .map(|entry| (Path::new(&entry.letter), None))
             .collect();
         files.insert(&found.path, None);
         let same = || { self.entries.iter() }.filter(|entry| entry.sha256 == found.sha256);
@@ -455,7 +468,7 @@ impl Ledger {
             ..Progress::default()
         };
         for entry in history {
-            if key.is_elsewhere(entry) {
+            if key.is_elsewhere(entry) || moved && entry.is_said_in_silence() {
                 match entry.step {
                     Step::Seen | Step::Posting | Step::Posted | Step::Copied | Step::Woken => {
                         progress.elsewhere = true;
@@ -506,37 +519,29 @@ impl Ledger {
                     progress.typing = false;
                     progress.closed = Some(entry.detail.clone());
                     progress.closed_elsewhere = false;
+                    progress.closed_untold = entry.pull.is_empty();
                 }
             }
         }
         progress
     }
 
-    /// Whether the line is about the pull request of the letter. When GitHub had not told of that
-    /// yet, what the postman did with the file for that line tells, and else the address.
+    /// Whether the line is about the pull request of the letter, which is known. When GitHub had not
+    /// told of that yet, what the postman did with the file for that line tells, and nothing else does.
     fn stand(&self, key: Key, entry: &Entry) -> Stand {
         let told = |line: &&Entry| !line.pull.is_empty();
-        // What the owner did with the file after that is a matter of its own.
-        let is_theirs = |line: &&Entry| {
-            line.step == Step::Asked || line.step == Step::Closed && line.detail == DROPPED
-        };
         let told = Some(entry).filter(told).or_else(|| {
             { self.entries.iter() }
                 .filter(|line| line.is_of_file(entry) && self.is_after(line, entry))
-                .filter(|line| told(line) || is_theirs(line))
+                .filter(|line| told(line) || line.is_theirs())
                 .min_by_key(|line| line.n)
-                .filter(|line| !is_theirs(line))
+                // What the owner did with the file after that is a matter of its own.
+                .filter(|line| !line.is_theirs())
         });
         match told {
-            Some(line) if !key.pull.is_empty() => {
-                if line.pull == key.pull {
-                    Stand::Same
-                } else {
-                    Stand::Other
-                }
-            }
-            _ if !key.project.is_empty() && key.project == entry.project => Stand::Same,
-            _ => Stand::Unknown,
+            Some(line) if line.pull == key.pull => Stand::Same,
+            Some(_) => Stand::Other,
+            None => Stand::Unknown,
         }
     }
 
@@ -577,16 +582,17 @@ impl Ledger {
 
     /// The line that tells that the owner has sent the letter, the last one.
     fn asked<'a>(&'a self, key: Key<'a>) -> Option<&'a Entry> {
-        let (history, _) = self.history(key);
+        let (history, is_moved) = self.history(key);
         { history.into_iter() }
-            .filter(|entry| entry.step == Step::Asked && !key.is_elsewhere(entry))
+            .filter(|entry| entry.step == Step::Asked)
+            .filter(|entry| !key.is_elsewhere(entry) && !(is_moved && entry.is_said_in_silence()))
             .max_by_key(|entry| (entry.n, entry.ts))
     }
 
     /// Whether the owner has dropped the letter of the line `entry` after that, for the pull request
     /// of the letter `key`. While GitHub was silent the line has only the address or the file, and
     /// that may have led to another one by then.
-    fn dropped_after(&self, key: Key, entry: &Entry) -> Dropped<'_> {
+    fn dropped_after(&self, key: Key, entry: &Entry) -> Dropped {
         let drops = || {
             self.entries.iter().filter(|line| {
                 (line.step, line.detail.as_str()) == (Step::Closed, DROPPED)
@@ -594,38 +600,35 @@ impl Ledger {
                     && self.is_after(line, entry)
             })
         };
-        let is_untold = |line: &&Entry| {
+        let is_untold = |line: &Entry| {
             let at = [entry.project.as_str(), key.project];
             let is_there = !line.project.is_empty() && at.contains(&line.project.as_str());
             line.pull.is_empty() && (is_there || line.is_of_file(entry))
         };
         if drops().any(|line| !line.pull.is_empty() && line.pull == key.pull) {
             Dropped::Here
+        } else if drops().any(is_untold) {
+            Dropped::Unsure
         } else {
-            { drops().filter(is_untold).max_by_key(|line| line.n) }
-                .map_or(Dropped::No, Dropped::Unsure)
+            Dropped::No
         }
     }
 
     /// How a letter ends that the owner has sent, when they have sent another one of its pull
     /// request after it that comes later, or another version of it. Where that one lies, and
-    /// whether it is still there, does not matter. One they have dropped since does not count.
-    pub fn overruled<'a>(&'a self, key: Key<'a>) -> Later<'a> {
+    /// whether it is still there, does not matter. One they have dropped since does not count. What
+    /// was sent in a place that `is_apart` from that of the letter is another one.
+    pub fn overruled<'a>(&'a self, key: Key<'a>, is_apart: impl Fn(&Entry) -> bool) -> Later<'a> {
         let asked = self.asked(key);
-        let (mut order, mut unsure) = (None, Vec::new());
+        let (mut order, mut unsure) = (None, None);
         for (sent, how) in self.sent(key.found.name, asked) {
-            let stand = self.stand(key, sent);
-            let dropped = match self.dropped_after(key, sent) {
-                Dropped::Here => continue,
-                Dropped::Unsure(line) => Some(line),
-                Dropped::No => None,
-            };
-            match stand {
-                Stand::Other => {}
+            match (self.stand(key, sent), self.dropped_after(key, sent)) {
+                (Stand::Other, _) | (_, Dropped::Here) => {}
                 // Without their word on this one it is judged as any other.
-                Stand::Same if dropped.is_none() => order = order.max(asked.map(|_| how)),
+                (Stand::Same, Dropped::No) => order = order.max(asked.map(|_| how)),
                 _ if sent.sha256 == key.found.sha256 => {}
-                _ => unsure.push(Unsure { sent, dropped }),
+                (Stand::Unknown, _) if is_apart(sent) => {}
+                _ => unsure = unsure.or(Some(sent)),
             }
         }
         let ends = order.map(|order| match order {
@@ -635,42 +638,61 @@ impl Ledger {
         Later { ends, unsure }
     }
 
-    /// The letters of the pull request that went out, or were about to, or that the owner has sent,
-    /// but for those they have dropped since: each is on the pull request, or may be, whatever has
-    /// become of its file.
-    pub fn out<'a>(&'a self, key: Key<'a>) -> Vec<Known<'a>> {
+    /// The digests of the letters that were about to be posted to the pull request, and of which
+    /// nobody knows whether they were.
+    pub fn attempts(&self, key: Key) -> BTreeSet<&str> {
+        let digests = |step: Step| -> BTreeSet<&str> {
+            { self.entries.iter() }
+                .filter(|entry| entry.step == step && entry.pull == key.pull)
+                .map(|entry| entry.sha256.as_str())
+                .collect()
+        };
+        &digests(Step::Posting) - &digests(Step::Posted)
+    }
+
+    /// The letters of the pull request that went out, or that the owner has sent, but for those they
+    /// have dropped since: each is on the pull request, or may be, whatever has become of its file. One
+    /// that was about to be posted is when a comment with it `is_there`, by its name and digest. What
+    /// was sent in a place that `is_apart` from that of the letter is another one.
+    pub fn out<'a>(
+        &'a self,
+        key: Key<'a>,
+        is_there: impl Fn(Name, &str) -> bool,
+        is_apart: impl Fn(&Entry) -> bool,
+    ) -> Vec<Known<'a>> {
         use Step::{Asked, Copied, Posted, Posting, Typing, Woken};
         let asked = self.asked(key);
         let mut known: BTreeMap<(&str, &str), Known> = BTreeMap::new();
-        let lines = { self.entries.iter() }
-            .filter(|entry| {
-                matches!(
-                    entry.step,
-                    Asked | Copied | Posted | Posting | Typing | Woken
-                )
-            })
-            .filter(|entry| self.stand(key, entry) == Stand::Same);
-        for entry in lines {
-            let dropped = match self.dropped_after(key, entry) {
-                Dropped::Here => continue,
-                Dropped::Unsure(line) => Some(line),
-                Dropped::No => None,
-            };
+        for entry in &self.entries {
             let file = Path::new(&entry.letter).file_name();
             let name = file.and_then(|it| it.to_str()).and_then(Name::parse);
             let Some(name) = name.filter(|name| name.pr == key.found.name.pr) else {
                 continue;
             };
+            let is_out = match entry.step {
+                Asked | Copied | Posted | Typing | Woken => true,
+                Posting => is_there(name, &entry.sha256),
+                _ => false,
+            };
+            if !is_out {
+                continue;
+            }
+            let is_sure = match (self.stand(key, entry), self.dropped_after(key, entry)) {
+                (Stand::Other, _) | (_, Dropped::Here) => continue,
+                (Stand::Unknown, _) if is_apart(entry) => continue,
+                (stand, dropped) => (stand, dropped) == (Stand::Same, Dropped::No),
+            };
             let letter = { known.entry((&entry.letter, &entry.sha256)) }.or_insert(Known {
                 name,
                 entry,
                 is_since: false,
-                dropped: None,
+                is_sure,
             });
             letter.is_since |= asked.is_none_or(|asked| self.is_after(entry, asked));
-            // The last line about it counts: it may have been sent again after that.
+            // It may have been sent again after they had dropped it.
+            letter.is_sure |= is_sure;
             if !self.is_after(letter.entry, entry) {
-                (letter.entry, letter.dropped) = (entry, dropped);
+                letter.entry = entry;
             }
         }
         known.into_values().collect()
@@ -717,12 +739,19 @@ impl Ledger {
         known.max().unwrap_or_default() + 1
     }
 
-    /// How many lines there are about letters with the digest `sha256`, of any pull request.
-    pub fn lines(&self, sha256: &str) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| entry.sha256 == sha256)
-            .count()
+    /// Whether there is a line about a letter with the digest `sha256`, of any pull request.
+    pub fn knows(&self, sha256: &str) -> bool {
+        self.entries.iter().any(|entry| entry.sha256 == sha256)
+    }
+
+    /// What all lines about letters with the digest `sha256` tell, as a number: while it is the same,
+    /// they are.
+    pub fn told(&self, sha256: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        for entry in self.entries.iter().filter(|entry| entry.sha256 == sha256) {
+            entry.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// Whether the pull request `number` of the repository with the address `project` was once the one
@@ -783,40 +812,49 @@ impl Ledger {
         entry.n = self.next();
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
-        self.entries.push(entry);
-        add(&self.path, &line)?;
+        self.entries.insert(self.own, entry);
+        self.own += 1;
+        // What somebody else has put there since is still to be read.
+        let (before, after) = add(&self.path, &line)?;
+        if before == self.text {
+            self.text = after;
+        }
         let Some(folder) = folder else {
             return Ok(());
         };
-        let log = folder.join(FILE);
-        // What somebody else has written there since is still to be read.
-        let known = { self.folders.get_mut(folder) }.filter(|known| known.stamp == stamp(&log));
-        add(&log, &line)?;
-        if let Some(known) = known {
-            known.stamp = stamp(&log);
+        let (before, after) = add(&folder.join(FILE), &line)?;
+        if let Some(log) = { self.folders.get_mut(folder) }.filter(|log| log.text == before) {
+            log.text = after;
         }
         Ok(())
     }
 }
 
-/// The lines of a log, none when there is no such file. What was cut off at its end, by a full disk
-/// or with the power, is passed over: a step is taken only once the line before it is there. Any
+/// What is in the log, nothing when there is no such file.
+fn text(path: &Path) -> io::Result<Vec<u8>> {
+    match fs::read(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => {
+            let wrong = format!("{}: {err}", path.display());
+            Err(io::Error::new(err.kind(), wrong))
+        }
+        Ok(text) => Ok(text),
+    }
+}
+
+/// The lines of the log in the file `path` that holds `text`. What was cut off at its end, by a full
+/// disk or with the power, is passed over: a step is taken only once the line before it is there. Any
 /// other line that does not read may tell that a letter went out, or that the owner does not want it
 /// to, so a log with one is not read in part.
-fn entries(path: &Path) -> io::Result<Vec<Entry>> {
-    let wrong = |err: &dyn Display| format!("{}: {err}", path.display());
-    let bytes = match fs::read(path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
-        bytes => bytes.map_err(|err| io::Error::new(err.kind(), wrong(&err)))?,
-    };
-    bytes[..end_of_lines(&bytes)]
+fn entries(path: &Path, text: &[u8]) -> io::Result<Vec<Entry>> {
+    text[..end_of_lines(text)]
         .split(|byte| *byte == b'\n')
         .enumerate()
         .filter(|(_, line)| !line.trim_ascii().is_empty())
         .map(|(at, line)| {
             serde_json::from_slice(line).map_err(|_| {
-                let what = format!("line {} is not an entry", at + 1);
-                io::Error::new(ErrorKind::InvalidData, wrong(&what))
+                let wrong = format!("{}: line {} is not an entry", path.display(), at + 1);
+                io::Error::new(ErrorKind::InvalidData, wrong)
             })
         })
         .collect()
@@ -834,24 +872,27 @@ fn end_of_lines(bytes: &[u8]) -> usize {
     if is_cut { last } else { bytes.len() }
 }
 
-/// Adds a line to the file, in the place of one that was cut off.
-fn add(path: &Path, line: &str) -> io::Result<()> {
-    let bytes = match fs::read(path) {
-        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
-        bytes => bytes?,
-    };
-    let end = end_of_lines(&bytes);
+/// Adds a line to the file, in the place of one that was cut off. Returns what was in it before, and
+/// what is now.
+fn add(path: &Path, line: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let before = text(path)?;
+    let end = end_of_lines(&before);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    if end < bytes.len() {
+    if end < before.len() {
         file.set_len(u64::try_from(end).map_err(io::Error::other)?)?;
     }
-    let is_open = bytes[..end].last().is_some_and(|last| *last != b'\n');
-    file.write_all(format!("{}{line}", if is_open { "\n" } else { "" }).as_bytes())?;
-    file.sync_data()
+    let is_open = before[..end].last().is_some_and(|last| *last != b'\n');
+    let line = format!("{}{line}", if is_open { "\n" } else { "" });
+    file.write_all(line.as_bytes())?;
+    file.sync_data()?;
+    let after = [&before[..end], line.as_bytes()].concat();
+    Ok((before, after))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
     use crate::letter::{Kind, Wrong};
 
@@ -956,6 +997,66 @@ mod tests {
     /// What the owner has sent for another number, while nobody knew the pull request, is no later
     /// letter of this one.
     #[test]
+    fn who_signed_a_letter_that_is_gone_the_last_line_tells() {
+        let line = |n, step, from: &str| Entry {
+            n,
+            pull: "P7".to_string(),
+            from: from.to_string(),
+            ..entry("/a/pr-7-2026-12-15-r1-response.md", "later", step, "")
+        };
+        // An earlier postman did not tell that.
+        let earlier = line(1, Step::Posted, "");
+        for entries in [
+            vec![earlier.clone(), line(2, Step::Asked, "hugo")],
+            vec![line(2, Step::Asked, "hugo"), earlier],
+        ] {
+            let log = Ledger {
+                entries,
+                ..Ledger::default()
+            };
+            let found = Found {
+                name: Name::parse("pr-7-2026-12-15-r2-review.md").expect("a name"),
+                ..found("/a/pr-7-2026-12-15-r2-review.md", "review")
+            };
+            let key = Key {
+                pull: "P7",
+                ..key(&found)
+            };
+            let out = log.out(key, |_, _| false, |_| false);
+            let from: Vec<&str> = out.iter().map(|it| it.entry.from.as_str()).collect();
+            assert_eq!(from, ["hugo"]);
+        }
+    }
+
+    #[test]
+    fn a_word_in_silence_is_not_about_a_letter_that_is_the_same() {
+        let asked = |n, letter: &str, sha256: &str, pull: &str| Entry {
+            n,
+            pull: pull.to_string(),
+            project: "github.com/me/repo".to_string(),
+            ..entry(letter, sha256, Step::Asked, "")
+        };
+        let later = "/a/pr-7-2026-12-15-r2-review.md";
+        for (pull, ends) in [("P7", Some(OVERTAKEN)), ("", None)] {
+            let sent = asked(1, "/gone/pr-7-2026-12-15-r1-review.md", "same", pull);
+            let log = Ledger {
+                entries: vec![sent, asked(2, later, "later", "P7")],
+                ..Ledger::default()
+            };
+            let found = Found {
+                name: Name::parse("pr-7-2026-12-15-r1-review.md").expect("a name"),
+                ..found("/b/pr-7-2026-12-15-r1-review.md", "same")
+            };
+            let key = Key {
+                project: "github.com/me/repo",
+                pull: "P7",
+                ..key(&found)
+            };
+            assert_eq!(log.overruled(key, |_| false).ends, ends, "{pull}");
+        }
+    }
+
+    #[test]
     fn the_last_word_of_the_owner_is_about_one_number() {
         let asked = |n, letter: &str, pull: &str| Entry {
             n,
@@ -971,11 +1072,8 @@ mod tests {
             ("/a/notes.md", None),
         ] {
             let log = Ledger {
-                path: PathBuf::new(),
-                own: 0,
-                entries: vec![asked(1, first, "P7"), asked(2, later, "")],
-                folders: BTreeMap::new(),
-                read: 0,
+                entries: vec![asked(1, first, "P7"), asked(2, later, "P7")],
+                ..Ledger::default()
             };
             let found = Found {
                 name: Name::parse("pr-7-2026-12-15-r1-review.md").expect("a name"),
@@ -985,14 +1083,16 @@ mod tests {
                 pull: "P7",
                 ..key(&found)
             };
-            assert_eq!(log.overruled(key).ends, how, "{later}");
-            assert!(log.overruled(key).unsure.is_empty(), "{later}");
-            // Sent where nobody knew the address either, it may be about another one.
+            assert_eq!(log.overruled(key, |_| false).ends, how, "{later}");
+            assert!(log.overruled(key, |_| false).unsure.is_none(), "{later}");
+            // Sent while GitHub was silent, it may be about another one, whatever its address is.
             let mut log = log;
-            log.entries[1].project.clear();
-            let unsure = log.overruled(key);
+            log.entries[1].pull.clear();
+            let unsure = log.overruled(key, |_| false);
             assert_eq!(unsure.ends, None, "{later}");
-            assert_eq!(unsure.unsure.len(), usize::from(how.is_some()), "{later}");
+            assert_eq!(unsure.unsure.is_some(), how.is_some(), "{later}");
+            // One in another repository is no matter of this pull request.
+            assert!(log.overruled(key, |_| true).unsure.is_none(), "{later}");
         }
     }
 
@@ -1013,22 +1113,34 @@ mod tests {
         let dropped = |letter, project, pull| line(letter, Closed, DROPPED, project, pull);
         let posted = |project, pull| line(later, Posted, "sent", project, pull);
         for (lines, ends, unsure) in [
-            (vec![sent(other, "P7")], true, 0),
-            (vec![sent(me, "P8")], false, 0),
-            (vec![sent(me, "")], true, 0),
-            (vec![sent(other, "")], false, 1),
-            (vec![sent("", "")], false, 1),
+            (vec![sent(other, "P7")], true, false),
+            (vec![sent(me, "P8")], false, false),
+            (vec![sent(me, "")], false, true),
+            (vec![sent(other, "")], false, true),
+            (vec![sent("", "")], false, true),
             // It was dropped for the same one, whatever file that was, or for another one.
-            (vec![sent(other, "P7"), dropped(copy, me, "P7")], false, 0),
+            (
+                vec![sent(other, "P7"), dropped(copy, me, "P7")],
+                false,
+                false,
+            ),
             (
                 vec![sent(other, "P7"), dropped(later, other, "P8")],
                 true,
-                0,
+                false,
             ),
-            (vec![sent(other, "P7"), dropped(later, other, "")], false, 1),
-            (vec![sent(other, "P7"), dropped(copy, other, "")], false, 1),
-            (vec![sent(other, "P7"), dropped(copy, me, "")], false, 1),
-            (vec![sent("", "P7"), dropped(copy, "", "")], true, 0),
+            (
+                vec![sent(other, "P7"), dropped(later, other, "")],
+                false,
+                true,
+            ),
+            (
+                vec![sent(other, "P7"), dropped(copy, other, "")],
+                false,
+                true,
+            ),
+            (vec![sent(other, "P7"), dropped(copy, me, "")], false, true),
+            (vec![sent("", "P7"), dropped(copy, "", "")], true, false),
             (
                 vec![
                     sent(other, "P7"),
@@ -1036,28 +1148,28 @@ mod tests {
                     dropped(later, me, "P7"),
                 ],
                 false,
-                0,
+                false,
             ),
-            (vec![sent(me, ""), dropped(later, me, "P8")], true, 0),
-            (vec![sent(other, ""), dropped(copy, me, "P7")], false, 0),
+            (vec![sent(me, ""), dropped(later, me, "P8")], false, true),
+            (vec![sent(other, ""), dropped(copy, me, "P7")], false, false),
             // Nobody knows for which.
-            (vec![sent(other, "P7"), dropped(later, "", "")], false, 1),
-            (vec![sent(other, "P7"), dropped(copy, "", "")], true, 0),
-            (vec![sent("", ""), dropped(copy, "", "")], false, 1),
-            (vec![sent(me, "P8"), dropped(later, "", "")], false, 0),
+            (vec![sent(other, "P7"), dropped(later, "", "")], false, true),
+            (vec![sent(other, "P7"), dropped(copy, "", "")], true, false),
+            (vec![sent("", ""), dropped(copy, "", "")], false, true),
+            (vec![sent(me, "P8"), dropped(later, "", "")], false, false),
             // What the postman did for it tells which one it was, and not what the owner did then.
-            (vec![sent(other, ""), posted(other, "P7")], true, 0),
-            (vec![sent(other, ""), posted(other, "P8")], false, 0),
+            (vec![sent(other, ""), posted(other, "P7")], true, false),
+            (vec![sent(other, ""), posted(other, "P8")], false, false),
             (
                 vec![sent(other, ""), dropped(later, "", ""), posted(other, "P8")],
                 false,
-                1,
+                true,
             ),
             // What became of another file does not tell that.
             (
                 vec![sent(other, ""), line(copy, Posted, "sent", me, "P7")],
                 false,
-                1,
+                true,
             ),
             // The same letter in another place is no later one.
             (
@@ -1066,7 +1178,7 @@ mod tests {
                     ..sent(other, "")
                 }],
                 false,
-                0,
+                false,
             ),
             // Nor does dropping another letter take it back.
             (
@@ -1078,7 +1190,7 @@ mod tests {
                     },
                 ],
                 true,
-                0,
+                false,
             ),
             (
                 vec![
@@ -1087,9 +1199,9 @@ mod tests {
                     posted(other, "P8"),
                 ],
                 false,
-                1,
+                true,
             ),
-            (vec![dropped(later, me, "P7"), sent(me, "P7")], true, 0),
+            (vec![dropped(later, me, "P7"), sent(me, "P7")], true, false),
         ] {
             let first = "/a/pr-7-2026-12-15-r1-review.md";
             let asked = Entry {
@@ -1101,29 +1213,28 @@ mod tests {
                 entry.n = n;
             }
             let log = Ledger {
-                path: PathBuf::new(),
-                own: 0,
                 entries,
-                folders: BTreeMap::new(),
-                read: 0,
+                ..Ledger::default()
             };
             let found = Found {
                 name: Name::parse("pr-7-2026-12-15-r1-review.md").expect("a name"),
                 ..found(first, "first")
             };
-            let told = log.overruled(Key {
+            let it = Key {
                 pull: "P7",
                 ..key(&found)
-            });
-            let told = (told.ends, told.unsure.len());
+            };
+            let told = log.overruled(it, |_| false);
+            let told = (told.ends, told.unsure.is_some());
             let expected = (ends.then_some(OVERTAKEN), unsure);
             assert_eq!(told, expected, "{:?}", &log.entries[1..]);
             // Two projects without an address need not be the same.
-            let nowhere = log.overruled(Key {
+            let nowhere = Key {
                 pull: "P7",
                 project: "",
                 ..key(&found)
-            });
+            };
+            let nowhere = log.overruled(nowhere, |_| false);
             let is_known = log.entries[1..].iter().any(|line| !line.pull.is_empty());
             assert!(is_known || nowhere.ends.is_none(), "{:?}", log.entries);
         }
@@ -1138,8 +1249,7 @@ mod tests {
             path: folder.join("own"),
             own: 0,
             entries: Vec::new(),
-            folders: BTreeMap::new(),
-            read: 0,
+            ..Ledger::default()
         };
         let mut steps = Vec::new();
         for (theirs, ours, read) in [
@@ -1157,7 +1267,7 @@ mod tests {
             assert!(log.append(own, Some(&folder)).is_ok());
             assert!(log.include(&folder).is_ok());
             steps.push(log.read_beside() == read);
-            assert!(theirs.is_none_or(|theirs| log.lines(theirs) > 0));
+            assert!(theirs.is_none_or(|theirs| log.knows(theirs)));
         }
         let _ = fs::remove_dir_all(&folder);
         assert_eq!(steps, [true; 4]);
@@ -1178,14 +1288,36 @@ mod tests {
             sha256: "first".to_string(),
             ..line("/a/pr-7-2026-12-15-r1-review.md", step, "", "P7")
         };
-        // Whether it is there, since the first one was sent, and dropped for nobody knows which.
+        // Whether it is there, since the first one was sent, and for certain.
         for (lines, expected) in [
-            (vec![line(later, Asked, "", "P7")], Some((true, false))),
-            (vec![line(later, Posting, "", "P7")], Some((true, false))),
-            (vec![line(later, Posted, "", "P7")], Some((true, false))),
-            (vec![line(later, Copied, "", "P7")], Some((true, false))),
-            (vec![line(later, Typing, "", "P7")], Some((true, false))),
-            (vec![line(later, Woken, "", "P7")], Some((true, false))),
+            (vec![line(later, Asked, "", "P7")], Some((true, true))),
+            (vec![line(later, Posting, "", "P7")], None),
+            (vec![line(later, Posting, "", "P8")], None),
+            (
+                vec![
+                    line(later, Posting, "", "P7"),
+                    line(later, Posted, "", "P7"),
+                ],
+                Some((true, true)),
+            ),
+            (vec![line(later, Asked, "", "")], Some((true, false))),
+            (
+                vec![line(later, Asked, "", ""), line(later, Posted, "", "P7")],
+                Some((true, true)),
+            ),
+            (
+                vec![line(later, Posted, "", "P7"), line(later, Asked, "", "")],
+                Some((true, true)),
+            ),
+            (
+                vec![line(later, Asked, "", ""), drop("")],
+                Some((true, false)),
+            ),
+            (vec![line(later, Asked, "", ""), drop("P7")], None),
+            (vec![line(later, Posted, "", "P7")], Some((true, true))),
+            (vec![line(later, Copied, "", "P7")], Some((true, true))),
+            (vec![line(later, Typing, "", "P7")], Some((true, true))),
+            (vec![line(later, Woken, "", "P7")], Some((true, true))),
             (vec![line(later, Seen, "", "P7")], None),
             (vec![line(later, Told, "", "P7")], None),
             (vec![line(later, Posted, "", "P8")], None),
@@ -1196,11 +1328,11 @@ mod tests {
             ),
             (
                 vec![line(later, Posted, "", "P7"), first(Asked)],
-                Some((false, false)),
+                Some((false, true)),
             ),
             (
                 vec![first(Asked), line(later, Posted, "", "P7")],
-                Some((true, false)),
+                Some((true, true)),
             ),
             (
                 vec![
@@ -1208,16 +1340,16 @@ mod tests {
                     first(Asked),
                     line(later, Copied, "", "P7"),
                 ],
-                Some((true, false)),
+                Some((true, true)),
             ),
             (vec![line(later, Posted, "", "P7"), drop("P7")], None),
             (
                 vec![line(later, Posted, "", "P7"), drop("P8")],
-                Some((true, false)),
+                Some((true, true)),
             ),
             (
                 vec![line(later, Posted, "", "P7"), drop("")],
-                Some((true, true)),
+                Some((true, false)),
             ),
             (
                 vec![
@@ -1225,7 +1357,7 @@ mod tests {
                     drop(""),
                     line(later, Asked, "", "P7"),
                 ],
-                Some((true, false)),
+                Some((true, true)),
             ),
         ] {
             let mut entries = lines;
@@ -1233,26 +1365,39 @@ mod tests {
                 entry.n = n;
             }
             let log = Ledger {
-                path: PathBuf::new(),
-                own: 0,
                 entries,
-                folders: BTreeMap::new(),
-                read: 0,
+                ..Ledger::default()
             };
             let found = Found {
                 name: Name::parse("pr-7-2026-12-15-r1-review.md").expect("a name"),
                 ..found("/a/pr-7-2026-12-15-r1-review.md", "first")
             };
-            let out = log.out(Key {
+            let key = Key {
                 pull: "P7",
                 ..key(&found)
-            });
-            let told: Vec<(bool, bool)> = { out.iter() }
-                .filter(|known| known.entry.sha256 == "later")
-                .map(|known| (known.is_since, known.dropped.is_some()))
-                .collect();
+            };
+            let out = |is_there: bool, is_apart: bool| -> Vec<(bool, bool)> {
+                { log.out(key, |_, _| is_there, |_| is_apart).into_iter() }
+                    .filter(|known| known.entry.sha256 == "later")
+                    .map(|known| (known.is_since, known.is_sure))
+                    .collect()
+            };
             let expected: Vec<(bool, bool)> = expected.into_iter().collect();
-            assert_eq!(told, expected, "{:?}", log.entries);
+            assert_eq!(out(false, false), expected, "{:?}", log.entries);
+            // What was about to be posted is out when the comment is there, and only then.
+            let is_try = |entry: &Entry| (entry.step, entry.pull.as_str()) == (Posting, "P7");
+            let is_tried = log.entries.iter().all(is_try);
+            assert_eq!(log.attempts(key).contains("later"), is_tried);
+            let there = if is_tried {
+                vec![(true, true)]
+            } else {
+                expected.clone()
+            };
+            assert_eq!(out(true, false), there, "{:?}", log.entries);
+            // In another repository only what GitHub has told of counts.
+            let is_told = { log.entries.iter() }.any(|entry| !entry.pull.is_empty());
+            let apart = if is_told { expected } else { Vec::new() };
+            assert_eq!(out(false, true), apart, "{:?}", log.entries);
         }
     }
 
@@ -1329,8 +1474,7 @@ mod tests {
                 path: PathBuf::new(),
                 own: lines.len(),
                 entries: lines,
-                folders: BTreeMap::new(),
-                read: 0,
+                ..Ledger::default()
             };
             let open: Vec<PathBuf> = open.into_iter().map(PathBuf::from).collect();
             assert_eq!(log.open(), open, "{:?}", log.entries);
@@ -1386,15 +1530,12 @@ mod tests {
         assert!(fs::write(&there, "").is_ok());
         let there = there.to_string_lossy();
         let lines = |letter: &str, pull: &str| Ledger {
-            path: PathBuf::new(),
-            own: 0,
             entries: vec![Entry {
                 pull: pull.to_string(),
                 written: 5,
                 ..entry(letter, "a", Step::Posted, "sent")
             }],
-            folders: BTreeMap::new(),
-            read: 0,
+            ..Ledger::default()
         };
         let (me, other) = ("github.com/me/p", "github.com/other/p");
         // Whether the line is about the letter, and whether it is known to have gone elsewhere.
@@ -1466,14 +1607,11 @@ mod tests {
             ..entry(letter, "a", step, detail)
         };
         let mut log = Ledger {
-            path: PathBuf::new(),
-            own: 0,
             entries: vec![
                 line("/gone/a", "P1", Step::Posted, "sent"),
                 line("/gone/a", "P1", Step::Closed, "woken"),
             ],
-            folders: BTreeMap::new(),
-            read: 0,
+            ..Ledger::default()
         };
         let same = found("/here/a", "a");
         let key = |pull| Key {
@@ -1516,16 +1654,13 @@ mod tests {
             ..entry(letter, "a", step, detail)
         };
         let mut log = Ledger {
-            path: PathBuf::new(),
-            own: 0,
             entries: vec![
                 line("/one/a", "P1", Step::Seen, "/two/a"),
                 line("/three/a", "P1", Step::Seen, "/one/a"),
                 line("/four/a", "P1", Step::Seen, ""),
                 line("/two/a", "P1", Step::Posted, "sent"),
             ],
-            folders: BTreeMap::new(),
-            read: 0,
+            ..Ledger::default()
         };
         let progress = |log: &Ledger, letter: &str, pull| {
             let same = found(letter, "a");
@@ -1571,10 +1706,10 @@ mod tests {
         // The log beside a letter tells where that letter was, and nothing of where another one was
         // whose file holds the same by now.
         for (sha256, is_own) in [("a", true), ("b", false)] {
-            let before = (sha256.to_string(), PathBuf::from("/two/a"));
+            let before = entry("/two/a", sha256, Step::Posted, "sent");
             let beside = FolderLog {
-                stamp: None,
-                letters: BTreeSet::from([before]),
+                entries: vec![before],
+                ..FolderLog::default()
             };
             log.folders = BTreeMap::from([(PathBuf::from("/five"), beside)]);
             let there = progress(&log, "/five/a", "P3");
@@ -1586,14 +1721,11 @@ mod tests {
     #[test]
     fn a_letter_is_known_in_every_folder_of_its_working_copy() {
         let log = |letter: &str| Ledger {
-            path: PathBuf::new(),
-            own: 0,
             entries: vec![Entry {
                 project: String::new(),
                 ..entry(letter, "a", Step::Closed, DROPPED)
             }],
-            folders: BTreeMap::new(),
-            read: 0,
+            ..Ledger::default()
         };
         let here = Found {
             top: PathBuf::from("/app"),
@@ -1619,20 +1751,21 @@ mod tests {
             ..entry("/a", sha256, Step::Told, "")
         };
         let log = Ledger {
-            path: PathBuf::new(),
-            own: 0,
             entries: vec![
                 written(9, "a"),
                 written(0, "a"),
                 written(7, "a"),
                 written(5, "b"),
             ],
-            folders: BTreeMap::new(),
-            read: 0,
+            ..Ledger::default()
         };
         let at = |sha256| log.written(key(&found("/a", sha256)));
         assert_eq!((at("a"), at("b"), at("c")), (Some(7), Some(5), None));
-        assert_eq!((log.lines("a"), log.lines("c")), (3, 0));
+        assert!(log.knows("a") && !log.knows("c"));
+        // The same number of lines may tell something else.
+        let mut other = log.clone();
+        other.entries[1].step = Step::Closed;
+        assert!(other.told("a") != log.told("a") && other.told("b") == log.told("b"));
     }
 
     #[test]
@@ -1642,8 +1775,6 @@ mod tests {
             ..entry(letter, "a", Step::Posted, "sent")
         };
         let log = Ledger {
-            path: PathBuf::new(),
-            own: 0,
             entries: vec![
                 line("/a/pr-7-2026-12-15-r1-request.md", "P1"),
                 line("/b/pr-7-2026-12-16-r1-review.md", "P2"),
@@ -1651,8 +1782,7 @@ mod tests {
                 line("/a/pr-8-2026-12-15-r1-request.md", ""),
                 line("/a/notes.md", "P3"),
             ],
-            folders: BTreeMap::new(),
-            read: 0,
+            ..Ledger::default()
         };
         let was = |project: &str, number, pull: &str| log.was_pull(project, number, pull);
         let here = "github.com/me/p";

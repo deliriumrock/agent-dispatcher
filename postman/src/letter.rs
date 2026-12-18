@@ -229,17 +229,12 @@ impl Letter {
     /// text but for blanks: there may be two letters of one kind, round and commit.
     pub fn is_comment(&self, comment: &str, sha256: &str) -> bool {
         let comment = comment.trim();
-        let last = comment.lines().next_back().unwrap_or_default();
-        if last.starts_with(MARK) {
-            return is_marked(comment, sha256);
-        }
         let (first, text) = comment.split_once('\n').unwrap_or((comment, ""));
-        first.starts_with(&format!(
-            "**{} r{} ·",
-            self.name.kind.title(),
-            self.name.round
-        )) && first.contains(&format!("`{}`", self.short_commit()))
-            && text.split_whitespace().eq(self.body.split_whitespace())
+        let is_same = || {
+            first.contains(&format!("`{}`", self.short_commit()))
+                && text.split_whitespace().eq(self.body.split_whitespace())
+        };
+        is_comment_of(comment, self.name, sha256) && (is_marked(comment, sha256) || is_same())
     }
 
     /// The first digits of the commit, as a person reads it.
@@ -259,6 +254,17 @@ fn mark(sha256: &str) -> String {
 /// Whether the postman has posted the comment for the letter with the digest `sha256`.
 pub fn is_marked(comment: &str, sha256: &str) -> bool {
     comment.trim().lines().next_back() == Some(&mark(sha256))
+}
+
+/// Whether the comment is a letter with the name `name` whose file had the digest `sha256`, as far as
+/// it tells without that file: by its mark, or, if it has none, by what it begins with.
+pub fn is_comment_of(comment: &str, name: Name, sha256: &str) -> bool {
+    let comment = comment.trim();
+    let last = comment.lines().next_back().unwrap_or_default();
+    if last.starts_with(MARK) {
+        return is_marked(comment, sha256);
+    }
+    comment.starts_with(&format!("**{} r{} ·", name.kind.title(), name.round))
 }
 
 /// Why a file that is named as a letter is not carried as one.
