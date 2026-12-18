@@ -1653,11 +1653,12 @@ if command -v flock >/dev/null; then
   # A hook that runs while disp is being replaced goes on with the old version, which the
   # new one may not see: the installation is over only when that hook is gone. A hook may
   # call disp by a link with any name, in a directory with a blank in its name.
+  SELF="$(readlink -f "$DISP")"
   ROOT="$(dirname "$(readlink -f "$0")")"
-  if command -v make >/dev/null && [ -f "$ROOT/drain.sh" ]; then
-    mkdir -p "$T/Application Support"
-    ln -s "$(readlink -f "$DISP")" "$T/Application Support/disp"
-    ln -s "$(readlink -f "$DISP")" "$T/Application Support/dispatch hooks"
+  mkdir -p "$T/Application Support"
+  ln -s "$SELF" "$T/Application Support/disp"
+  ln -s "$SELF" "$T/Application Support/dispatch hooks"
+  if command -v make >/dev/null && [ -f "$ROOT/Makefile" ]; then
     flock "$DISP_STATE_DIR/lock" sleep 2 &
     locker=$!
     sleep 0.1
@@ -1665,109 +1666,113 @@ if command -v flock >/dev/null; then
     hook=$!
     sleep 0.2
     before="$(field "claude-$SY" .status)"
-    make -s -C "$ROOT" drain >/dev/null 2>&1
+    make -s -C "$ROOT" drain BIN="$SELF" >/dev/null 2>&1
     drained=$?
     check "установка ждёт хук, который уже работал" "done/0/working" \
       "$before/$drained/$(field "claude-$SY" .status)"
     wait "$locker" "$hook"
     sy 33058 Stop
-    # A hook whose agent has not written the event yet does not end by itself. One that came
-    # after the program was replaced runs the new version and is not waited for.
-    mkfifo "$T/event"
-    flock "$DISP_STATE_DIR/lock" sleep 2 &
-    locker=$!
-    sleep 0.1
-    sy 33058 UserPromptSubmit &
-    hook=$!
-    sleep 0.2
-    (sh "$ROOT/drain.sh" 5 >/dev/null 2>&1; echo $? >"$T/drained") &
-    drain=$!
-    sleep 0.5
-    "$DISP" hook somebody Stop <"$T/event" &
-    late=$!
-    exec 8>"$T/event"
-    wait "$locker" "$hook" "$drain"
-    check "установка не ждёт хук, пришедший после замены" "0/working" \
-      "$(cat "$T/drained")/$(field "claude-$SY" .status)"
-    sy 33058 Stop
-    stays() { # stays <description> <pid of a hook that waits for its event>
-      drain_out="$(sh "$ROOT/drain.sh" 1 2>&1)"
-      check "установка не дождалась хука ($1) — ошибка" "1" "$?"
-      # Hooks of other agents on this machine may be in the list too.
-      has "и называет его процесс ($1)" " $2 " "$(printf '%s\n' "$drain_out" | grep 'processes:') "
-    }
-    stays "неизвестный агент, событие в аргументе" "$late"
-    exec 8>&-
-    wait "$late"
-    for link in disp "dispatch hooks"; do
-      "$T/Application Support/$link" hook claude <"$T/event" &
+  fi
+  # A hook whose agent has not written the event yet does not end by itself. One that came
+  # after the program was replaced runs the new version and is not waited for.
+  mkfifo "$T/event"
+  flock "$DISP_STATE_DIR/lock" sleep 2 &
+  locker=$!
+  sleep 0.1
+  sy 33058 UserPromptSubmit &
+  hook=$!
+  sleep 0.2
+  ("$DISP" drain 5 >/dev/null 2>&1; echo $? >"$T/drained") &
+  drain=$!
+  sleep 0.5
+  "$DISP" hook somebody Stop <"$T/event" &
+  late=$!
+  exec 8>"$T/event"
+  wait "$locker" "$hook" "$drain"
+  check "установка не ждёт хук, пришедший после замены" "0/working" \
+    "$(cat "$T/drained")/$(field "claude-$SY" .status)"
+  sy 33058 Stop
+  stays() { # stays <description> <pid of a hook that waits for its event>
+    drain_out="$("$DISP" drain 1 2>&1)"
+    check "установка не дождалась хука ($1) — ошибка" "1" "$?"
+    # Hooks of other agents on this machine may be in the list too.
+    has "и называет его процесс ($1)" " $2 " "$(printf '%s\n' "$drain_out" | grep 'процессы:') "
+  }
+  stays "событие в аргументе" "$late"
+  exec 8>&-
+  wait "$late"
+  # A hook is told by its program and by the word "hook", not by the name it was started by
+  # or by the agent.
+  for link in disp "dispatch hooks"; do
+    for agent in claude somebody; do
+      "$T/Application Support/$link" hook "$agent" <"$T/event" &
       hook=$!
       exec 8>"$T/event"
-      stays "$link" "$hook"
+      stays "$link hook $agent" "$hook"
       exec 8>&-
       wait "$hook"
     done
-    "$DISP" hook claude <"$T/event" &
-    hook=$!
-    exec 8>"$T/event"
-    # ps that is missing or does not list the processes is not "no hooks".
-    PS="$T/ps"
-    mkdir -p "$PS"
-    for broken in "exit 1" "exit 0" "echo '1 0 init'"; do
-      printf '#!/bin/sh\n%s\n' "$broken" >"$PS/ps"
-      chmod +x "$PS/ps"
-      drain_out="$(PATH="$PS:$PATH" sh "$ROOT/drain.sh" 1 2>&1)"
-      check "установка не может узнать о хуках (ps: $broken) — ошибка" "1" "$?"
-      has "и говорит об этом (ps: $broken)" "cannot tell" "$drain_out"
+  done
+  # Where there is no /proc, ps tells the processes. One that is missing or does not list
+  # them is not "no hooks".
+  PS="$T/ps"
+  mkdir -p "$PS"
+  for broken in "exit 1" "exit 0" "echo '1 0 init'"; do
+    printf '#!/bin/sh\n%s\n' "$broken" >"$PS/ps"
+    chmod +x "$PS/ps"
+    drain_out="$(DISP_PROC="$T/no-proc" PATH="$PS:$PATH" "$DISP" drain 1 2>&1)"
+    check "установка не может узнать о хуках (ps: $broken) — ошибка" "1" "$?"
+    has "и говорит об этом (ps: $broken)" "не узнать" "$drain_out"
+  done
+  check "disp drain: непонятное время — код 2" "2" "$("$DISP" drain soon >/dev/null 2>&1; echo $?)"
+  # A panel, a tray icon or a window is not waited for, but named with its version: by its
+  # executable, since a link it was started by may have any name, also once that is replaced.
+  # The old version here is this one with another number in it.
+  if [ -L /proc/self/exe ] && script --version 2>/dev/null | grep -q util-linux; then
+    mkdir -p "$T/old"
+    version="$("$DISP" --version | cut -d' ' -f2)"
+    LC_ALL=C sed "s/$version/0.8.041/g" "$SELF" >"$T/old/disp"
+    chmod +x "$T/old/disp"
+    check "у прежней версии свой номер" "disp 0.8.041" "$("$T/old/disp" --version)"
+    ln -s "$T/old/disp" "$T/Application Support/dispatch panel"
+    DISP_STATE_DIR="$T/old/state" script -qfc \
+      "echo \$\$ >'$T/old/pid'; exec '$T/Application Support/dispatch panel' watch" /dev/null \
+      >/dev/null 2>&1 </dev/null &
+    terminal=$!
+    for _ in $(seq 50); do
+      panel="$(cat "$T/old/pid" 2>/dev/null)"
+      [ "$(readlink "/proc/${panel:-none}/exe")" = "$T/old/disp" ] && break
+      sleep 0.1
     done
-    exec 8>&-
-    wait "$hook"
-    # A panel, a tray icon or a window is not waited for, but named: by its executable,
-    # since a link it was started by may have any name, also once that is replaced.
-    if [ -L /proc/self/exe ] && script --version 2>/dev/null | grep -q util-linux; then
-      mkdir -p "$T/old"
-      cp "$DISP" "$T/old/disp"
-      ln -s "$T/old/disp" "$T/Application Support/dispatch panel"
-      DISP_STATE_DIR="$T/old/state" script -qfc \
-        "echo \$\$ >'$T/old/pid'; exec '$T/Application Support/dispatch panel' watch" /dev/null \
-        >/dev/null 2>&1 </dev/null &
-      terminal=$!
-      for _ in $(seq 50); do
-        panel="$(cat "$T/old/pid" 2>/dev/null)"
-        [ "$(readlink "/proc/${panel:-none}/exe")" = "$T/old/disp" ] && break
-        sleep 0.1
-      done
-      cp "$DISP" "$T/old/disp.new"
-      mv -f "$T/old/disp.new" "$T/old/disp"
-      drain_out="$(sh "$ROOT/drain.sh" 5 2>&1)"
-      check "панель старой версии, запущенная по ссылке с другим именем, установку не держит" "0" "$?"
-      has "но названа, чтобы её перезапустили" "disp ($panel)" "$drain_out"
-      hasnt "и оговорки про другие имена нет" "another name" "$drain_out"
-      kill "$panel"
-      wait "$terminal" 2>/dev/null
-    fi
-    # Where the system does not tell the executable, the name from ps has to do, with its
-    # path on macOS, and the rest is left to the user. The stand-in gives such a name to
-    # one of two processes here.
-    sleep 30 &
-    window=$!
-    sleep 30 &
-    other=$!
-    cat >"$PS/ps" <<EOF
+    cp "$SELF" "$T/old/disp.new"
+    mv -f "$T/old/disp.new" "$T/old/disp"
+    drain_out="$("$DISP" drain 5 2>&1)"
+    check "панель старой версии, запущенная по ссылке с другим именем, установку не держит" "0" "$?"
+    has "но названа с её версией, чтобы её перезапустили" "disp 0.8.041 ($panel)" "$drain_out"
+    has "и до этого не велено пользоваться disp say" "до этого не пользуйся disp say" "$drain_out"
+    kill "$panel"
+    wait "$terminal" 2>/dev/null
+    hasnt "закрытая панель больше не названа" "($panel)" "$("$DISP" drain 5 2>&1)"
+  fi
+  # By ps a program goes by the path it was started by. The stand-in gives one to one of two
+  # processes here.
+  sleep 30 &
+  window=$!
+  sleep 30 &
+  other=$!
+  cat >"$PS/ps" <<EOF
 #!/bin/sh
 case "\$*" in
-  *comm=*) "$(command -v ps)" "\$@" | sed -e "s|^\( *$window  *[0-9][0-9]* \).*|\1/Users/u/My Apps/disp-gui|" -e "s|^\( *$other  *[0-9][0-9]* \).*|\1display|" ;;
+  *comm=*) "$(command -v ps)" "\$@" | sed -e "s|^\( *$window  *[0-9:-]* \).*|\1/Users/u/My Apps/disp-gui|" -e "s|^\( *$other  *[0-9:-]* \).*|\1display|" ;;
   *) exec "$(command -v ps)" "\$@" ;;
 esac
 EOF
-    drain_out="$(PATH="$PS:$PATH" sh "$ROOT/drain.sh" 5 "$T/no-proc" 2>&1)"
-    check "окно старой версии установку не держит" "0" "$?"
-    has "но названо, чтобы его перезапустили" "disp-gui ($window)" "$drain_out"
-    hasnt "а посторонняя программа не названа" "($other)" "$drain_out"
-    has "и сказано, что имя могло быть другим" "another name" "$drain_out"
-    kill "$window" "$other"
-    wait "$window" "$other" 2>/dev/null
-  fi
+  drain_out="$(DISP_PROC="$T/no-proc" PATH="$PS:$PATH" "$DISP" drain 5 2>&1)"
+  check "окно старой версии установку не держит" "0" "$?"
+  has "но названо, чтобы его перезапустили" "disp-gui ? ($window)" "$drain_out"
+  hasnt "а посторонняя программа не названа" "($other)" "$drain_out"
+  kill "$window" "$other"
+  wait "$window" "$other" 2>/dev/null
   # A hook that can neither take the lock nor show that it writes without it writes
   # nothing: nobody would know that the record is about to change.
   flock "$DISP_STATE_DIR/lock" sleep 5 &

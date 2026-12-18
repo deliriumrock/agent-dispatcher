@@ -48,7 +48,7 @@ impl Quiet {
 }
 
 /// A journal entry: a status change of a session.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEvent {
     /// The time of the event.
     #[serde(default)]
@@ -115,10 +115,30 @@ impl Store {
 
     /// All readable sessions with the paths to their files. Broken files are skipped.
     pub fn all(&self) -> Vec<(PathBuf, Session)> {
-        self.files()
-            .into_iter()
-            .filter_map(|path| read_session(&path).map(|session| (path, session)))
-            .collect()
+        self.records().0
+    }
+
+    /// The same, and what is there and cannot be read: files of sessions, or their directory.
+    /// Nobody knows which sessions those are.
+    pub fn records(&self) -> (Vec<(PathBuf, Session)>, Vec<PathBuf>) {
+        let is_there = |path: &Path| match File::open(path) {
+            Ok(_) => true,
+            Err(err) => err.kind() != io::ErrorKind::NotFound,
+        };
+        let mut sessions = Vec::new();
+        let mut unread = Vec::new();
+        if fs::read_dir(&self.paths.sessions).is_err() && is_there(&self.paths.sessions) {
+            unread.push(self.paths.sessions.clone());
+        }
+        for path in self.files() {
+            match read_session(&path) {
+                Some(session) => sessions.push((path, session)),
+                // It may have been taken away since the directory was read.
+                None if is_there(&path) => unread.push(path),
+                None => {}
+            }
+        }
+        (sessions, unread)
     }
 
     /// The right to change the records. Takes the lock of the state; if that fails within
@@ -333,7 +353,7 @@ fn open_lock(path: &Path) -> Option<File> {
 }
 
 /// Takes the lock file `path` at once. `Ok(None)`: another process holds it.
-fn try_lock_file(path: &Path) -> Result<Option<File>> {
+pub fn try_lock_file(path: &Path) -> Result<Option<File>> {
     let file = open_lock_file(path)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
@@ -384,6 +404,25 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_not_one_that_is_gone() {
+        let scratch = Scratch::new("unread");
+        let store = scratch.store();
+        let file = |name: &str| scratch.0.join("sessions").join(name);
+        assert!(fs::write(file("a.json"), r#"{"session_id":"a"}"#).is_ok());
+        assert!(fs::write(file("b.json"), "{").is_ok());
+        assert!(std::os::unix::fs::symlink("/nowhere", file("c.json")).is_ok());
+        assert!(fs::write(file("d.txt"), "{").is_ok());
+        let (sessions, unread) = store.records();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(unread, [file("b.json")]);
+        assert_eq!(store.all().len(), 1);
+        assert!(fs::remove_dir_all(file("")).is_ok());
+        assert_eq!(store.records().1, Vec::<PathBuf>::new());
+        assert!(fs::write(scratch.0.join("sessions"), "").is_ok());
+        assert_eq!(store.records().1, [scratch.0.join("sessions")]);
     }
 
     /// Waits up to two seconds for `condition`. Another test that starts a process holds

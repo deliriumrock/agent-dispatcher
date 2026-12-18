@@ -1,25 +1,27 @@
 # Build, check and install disp.
 #
 #   make           build
-#   make test      unit tests and the test.sh acceptance suite
+#   make test      tests of disp and of the postman, and the test.sh acceptance suite
 #   make install   build and install to ~/.local/bin/disp
 #   make gui           build the graphical shell disp-gui
 #   make install-gui   build it and install to ~/.local/bin/disp-gui
 #   make tray          build the tray icon disp-tray (Linux, macOS)
 #   make install-tray  build it and install to ~/.local/bin/disp-tray
+#   make postman           build the postman, which carries letters between agents
+#   make install-postman   build it and install to ~/.local/bin/postman
 #   make bump      raise the build number: 0.8.001 → 0.8.002
 
 PREFIX ?= $(HOME)/.local
 BIN := $(PREFIX)/bin/disp
 BUILT := target/release/disp
 
-.PHONY: build test install drain gui install-gui tray install-tray bump
+.PHONY: build test install drain gui install-gui tray install-tray postman install-postman bump
 
 build:
 	cargo build --release
 
 test: build
-	cargo test --release
+	cargo test --release -p disp -p postman
 	bash test.sh $(BUILT)
 
 # Agent hooks call disp all the time, so the file is replaced by a rename, not
@@ -31,9 +33,9 @@ install: build
 	@$(BIN) --version
 
 # Waits for the hooks that run now, which go on with the old version, and names the panels,
-# tray icons and windows that do the same until they are restarted (see drain.sh).
+# tray icons and windows that do the same until they are restarted (see src/running.rs).
 drain:
-	@sh drain.sh
+	@$(BIN) drain
 
 # The graphical shell is a separate package with heavy dependencies: it takes about two
 # minutes to build.
@@ -55,6 +57,16 @@ install-tray: tray
 	install -m 755 target/release/disp-tray $(PREFIX)/bin/disp-tray.new
 	mv -f $(PREFIX)/bin/disp-tray.new $(PREFIX)/bin/disp-tray
 	@$(PREFIX)/bin/disp-tray --version
+
+# The postman is a separate package too: disp works without it. A running one goes on with
+# the old version until it is restarted.
+postman:
+	cargo build --release -p postman
+
+install-postman: postman
+	install -m 755 target/release/postman $(PREFIX)/bin/postman.new
+	mv -f $(PREFIX)/bin/postman.new $(PREFIX)/bin/postman
+	@$(PREFIX)/bin/postman --version
 
 # The build number is the third number of the version in the first `version = "…"` line
 # of Cargo.toml (the [workspace.package] section: disp and disp-gui share the version). It

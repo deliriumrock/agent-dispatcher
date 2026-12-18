@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         "label" => cli::label(),
         "unlabel" => cli::unlabel(),
         "repair" => cli::repair(),
+        "drain" => cli::drain(rest),
         "gui" => cli::gui(rest),
         "tray" => cli::tray(rest),
         "config" => install::config(rest),

@@ -10,14 +10,14 @@ publish = false
 # `disp`, which agent hooks run on every event. `cargo build` in the root builds only
 # `disp`; the shell is built with `cargo build -p disp-gui`.
 [workspace]
-members = [".", "gui", "tray"]
+members = [".", "gui", "postman", "tray"]
 default-members = ["."]
 
 # `disp` and `disp-gui` share the version.
 [workspace.package]
 # The third number is the build number, shown with three digits: 0.8.1 is "0.8.001".
 # `make bump` raises it before every build that goes into use.
-version = "0.8.42"
+version = "0.8.43"
 # Apache 2.0 with the Commons Clause condition: this combination has no SPDX identifier,
 # so a file is given instead of the `license` field.
 license-file = "LICENSE"

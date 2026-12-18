@@ -46,6 +46,14 @@ disp tray             # only the icon; runs in the background, apart from the te
 disp tray --autostart # show it at login (--no-autostart to stop)
 ```
 
+The postman is for repositories where one agent reviews the work of another and
+they write to each other in letters (see “The postman” below):
+
+```sh
+make install-postman  # ~/.local/bin/postman
+postman run --dry-run # only tell what it would do
+```
+
 `disp watch` and `disp gui` show the icon themselves if it is not there yet. There
 is one icon for everything, and it stays when the panel is closed. It is not shown
 with `DISP_TRAY=0` in the settings, in an SSH session or without a desktop. Errors
@@ -171,6 +179,55 @@ When a session starts to wait for you, or its turn fails, `disp watch` moves the
 selection to it and scrolls the list back to the top, so the row is never hidden
 above the screen. You can still move away from it; right after a key, or while you
 type a title, the selection stays where you put it.
+
+## The postman
+
+Agents that review each other's pull requests write letters: a request, a review, a
+response, each a file `_docs/tasks/<date>-<slug>/pr-<N>-<date>-r<K>-<kind>.md` with a
+header that names the pull request, the round, the sender, the commit and the verdict.
+`postman` carries them, so that you do not have to. Once the writer has finished its
+turn, the letter is posted to the pull request with `gh`, a review is copied to
+`_docs/___result_review.md`, and then:
+
+- a review with the verdict `changes` wakes the author to answer it, and one with `ready`
+  to merge: one fixed sentence with the path of the letter is typed into its zellij pane
+  with `disp say`;
+- `stop` and a review of the last round that is not `ready` go to you as a notification;
+- a request or a response is a notification too, with the agent that should review.
+
+Nothing is typed into a pane that is in focus or whose agent has not finished: the
+letter waits and goes later. The postman never merges, pushes or answers a permission
+request. Every letter goes once, and every step is in `deliveries.jsonl` next to the
+letter. Letters written before the first start are left alone.
+
+The postman works for repositories with one address on GitHub, the same in all their
+clones on this machine. Where `git remote -v` shows another one, such as the `upstream` of
+a fork, it does not guess where the letter belongs: the letter waits, and you are told once.
+
+```sh
+postman run                      # carry letters until stopped (Ctrl+C)
+postman run --dry-run            # only tell what it would do
+postman status                   # whether it runs, and which letters wait for what
+postman pause                    # do nothing; resume goes on
+postman send <letter> [session]  # deliver this one, to this session
+postman drop <letter>            # leave this one alone
+```
+
+```toml
+# ~/.config/disp/postman.toml; everything in it is optional
+rounds = 5                        # after so many reviews you decide
+skip = ["trading-system"]         # projects to leave alone, by directory name
+projects = ["/home/me/work/app"]  # projects no session of disp has run in
+
+[reviewers]                       # author = reviewer
+claude = "codex"
+
+[project.app.reviewers]           # for one project
+claude = "gemini"
+
+[names]                           # how agents sign = which agent it is
+fathom = "claude"
+```
 
 ## Documents
 

@@ -29,6 +29,7 @@ pub mod notify;
 pub mod observe;
 pub mod panes;
 pub mod procs;
+pub mod running;
 pub mod store;
 pub mod text;
 pub mod timeline;

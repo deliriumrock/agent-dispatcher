@@ -1,0 +1,15 @@
+[package]
+name = "postman"
+version.workspace = true
+edition = "2024"
+description = "Carries the letters of the agent protocol between AI agents"
+license-file.workspace = true
+publish = false
+
+[dependencies]
+ctrlc = { version = "3", features = ["termination"] }
+disp = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+toml = "1"

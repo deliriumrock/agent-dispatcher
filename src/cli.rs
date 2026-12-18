@@ -8,7 +8,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use serde_json::Value;
@@ -21,6 +21,7 @@ use crate::detect::{self, which};
 use crate::model::{Session, Status};
 use crate::observe;
 use crate::panes;
+use crate::running;
 use crate::store::{self, Held, Store};
 use crate::text::{age, clip, emit, local_time, pad, warn};
 use crate::{t, tr};
@@ -1063,6 +1064,102 @@ pub fn gc(args: &[String]) -> u8 {
         "удалено записей: {removed} (убранные и пустые старше {days} дн.)\n",
         "видалено записів: {removed} (прибрані й порожні, старші за {days} дн.)\n"
     ));
+    0
+}
+
+/// How long `disp drain` waits for the hooks unless told otherwise.
+const DRAIN_WAIT: Duration = Duration::from_secs(10);
+
+/// `disp drain [seconds]`: the last step of an installation. Waits until every hook that runs
+/// now is gone, as one that started before the program was replaced goes on with the old
+/// version (`crate::running`). Ends with 1 when a hook stays, and when the system does not
+/// tell which programs run.
+///
+/// A panel, a tray icon or a window runs until its user closes it: those of an earlier
+/// version are named, not waited for.
+pub fn drain(args: &[String]) -> u8 {
+    let wait = match args {
+        [] => Some(DRAIN_WAIT),
+        [seconds] => seconds.parse().ok().map(Duration::from_secs),
+        _ => None,
+    };
+    let Some(wait) = wait else {
+        warn(t!(
+            "usage: disp drain [seconds]",
+            "использование: disp drain [секунды]",
+            "використання: disp drain [секунди]"
+        ));
+        return 2;
+    };
+    let hooks = || -> crate::error::Result<Vec<u32>> {
+        Ok(running::programs()?
+            .into_iter()
+            .filter(|program| program.hook)
+            .map(|program| program.pid)
+            .collect())
+    };
+    let gone = || -> crate::error::Result<Vec<u32>> {
+        let until = Instant::now() + wait;
+        let mut left = hooks()?;
+        while !left.is_empty() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(100));
+            // A hook that came since runs the new version.
+            let now = hooks()?;
+            left.retain(|pid| now.contains(pid));
+        }
+        Ok(left)
+    };
+    let old = || running::older_than(running::Build::current().unwrap_or(running::ANNOUNCES));
+    let (left, old) = match gone().and_then(|left| Ok((left, old()?))) {
+        Ok(found) => found,
+        Err(err) => {
+            warn(&tr!(
+                "cannot tell whether hooks of the previous version still run: {err}
+do not use disp say until they are gone; a hook lives for a few seconds",
+                "не узнать, работают ли ещё хуки прежней версии: {err}
+до их завершения не пользуйся disp say; хук живёт несколько секунд",
+                "не дізнатися, чи працюють ще хуки попередньої версії: {err}
+доки вони не завершаться, не користуйся disp say; хук живе кілька секунд"
+            ));
+            return 1;
+        }
+    };
+    if !left.is_empty() {
+        let left = left
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ");
+        warn(&tr!(
+            "hooks of the previous version still run, processes: {left}
+do not use disp say until they are gone",
+            "ещё работают хуки прежней версии, процессы: {left}
+до их завершения не пользуйся disp say",
+            "ще працюють хуки попередньої версії, процеси: {left}
+доки вони не завершаться, не користуйся disp say"
+        ));
+        return 1;
+    }
+    let old: Vec<_> = old.into_iter().filter(|(program, _)| !program.hook).collect();
+    if !old.is_empty() {
+        let silent = old
+            .iter()
+            .any(|(_, build)| build.is_none_or(|build| build < running::ANNOUNCES));
+        let old = running::list(&old);
+        warn(&tr!(
+            "still running an earlier version, restart them: {old}",
+            "ещё работают с прежней версией, перезапусти: {old}",
+            "ще працюють із попередньою версією, перезапусти: {old}"
+        ));
+        if silent {
+            let first = running::ANNOUNCES;
+            warn(&tr!(
+                "until then do not use disp say: one before {first} may close a session while it types",
+                "до этого не пользуйся disp say: версия до {first} может закрыть сессию, пока в неё печатают",
+                "доти не користуйся disp say: версія до {first} може закрити сесію, поки в неї друкують"
+            ));
+        }
+    }
     0
 }
 

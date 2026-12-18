@@ -408,7 +408,7 @@ All of this is checked twice, right before the paste and right before the Enter 
 
 Not every change of a record makes a new revision: when Claude Code sends a conversation to the background, the sweep closes the old session (`src/handover.rs`) and leaves `rev` as it was, while the pane, with the same program in front, now shows the new one. So both checks ask anew whether the session, as its record is now, may be typed into (`sayable_session`). The record can also be behind: the sweep runs only while something shows the list, and it leaves an accepted session alone. So both checks read the end of the transcript as well (`handover::moved`), first and once more after zellij has answered, as the lock does not hold it, and a conversation that has moved gets nothing: code 1 before the paste, 5 after it.
 
-A hook of 0.8.041 or earlier does not show that it waits, and one that runs while the file is replaced goes on with the old version. So `make install` ends only when the hooks that were running are gone (`drain.sh`, ten seconds at most, then an error). It finds them by their command line, `<program> hook <agent>`, whatever the name and the directory of the program, since a hook may call disp by a link. When `ps` does not list the processes, it ends with an error too: no list is not "no hooks". The panel, the tray icon and the window of the old version go on until they are restarted, and their sweep can close a session without the lock of the state, after waiting three seconds for it. The installation does not wait for them but names them, by their executable in `/proc`, since a link may have any name. Where there is no `/proc`, on macOS, it goes by the name `ps` gives and says that one started by a link with another name is not among them. The order of an upgrade is: install, restart the panel, the tray icon and the window, and only then send messages. The postman must check by itself that no process of 0.8.041 or earlier is left before it sends anything.
+A hook of 0.8.041 or earlier does not show that it waits, and one that runs while the file is replaced goes on with the old version. So `make install` ends only when the hooks that were running are gone (`disp drain`, ten seconds at most, then an error). Since 0.8.043 disp itself looks for them (`src/running.rs`; before that a script did, and it missed a hook of an agent it did not know that was started by a link with another name). A hook is a process whose executable is `disp` and whose first argument is `hook`, whatever it was started as and whatever the agent. On Linux the executable is read from `/proc/<pid>/exe`, also once its file is replaced; elsewhere `ps` gives the path the program was started by, and a link is followed. When the system does not list the processes, the command ends with an error too: no list is not "no hooks". The panel, the tray icon and the window of an earlier version go on until they are restarted, and their sweep can close a session without the lock of the state, after waiting three seconds for it. The installation does not wait for them but names them with their versions, which each tells itself: on Linux the very program that runs is asked (`/proc/<pid>/exe --version`), elsewhere `lsof` tells the file each process runs, and so the name of the program too, whatever link it was started by and whether that link is still there. The file tells the version only if it has the device and the number `lsof` gives and has not been written since the process started: another file may have been put in its place. When `lsof` does not list the calling process itself, nothing is known, and nothing is typed. The libraries of a process do not tell its program: on macOS `lsof` lists them too, and once the program has been replaced they may be all it lists. So among the files of a process there must be a program: one that begins as a program does and not as a library (`MH_EXECUTE`), or one of disp. Its beginning is read only from the file with the device and the number `lsof` gives: another one may lie at that path by now. A file that is gone or replaced, or is neither of the two, counts only when the process was started by that very name and it is not called as a library is nor lies in a framework or a bundle. An agent that updates itself and removes the version that still runs may therefore hold the letters back on macOS until it is restarted: the postman would rather wait than take an old `disp` for something else. Processes for which there is none are asked about once more; one that still runs and whose file stays untold may be any program, so it counts as an old one, under the name it was started by, unless neither the file at that path nor a link on the way to it has changed since the start: then the path tells the program. A process whose file the system hides from its own user (`ssh-agent`) is passed over, as in `/proc`. One that does not tell its version counts as old. The order of an upgrade is: install, restart the panel, the tray icon and the window, and only then send messages. The postman checks by itself that no process of 0.8.041 or earlier is left before it types anything.
 
 One message at a time goes into a pane: `disp say` holds `typing.<place>.lock` in the state directory from the first check to the end (`Store::typing_lock`; the place is written as it is, only `/` and `%` by their codes, so two places never share a lock), and a second call for the same pane ends with code 4 and types nothing. Without this, two calls could both paste in the 300 ms when the lock of the state is free, and the agent got one prompt of two messages and an empty Enter. After the Enter the pane is kept until the agent's hook changes the record, for two seconds at most: until then the session still looks done, and the next message would go to an agent already at work.
 
@@ -423,6 +423,25 @@ The exit code tells the caller what to do:
 - 5 typed or maybe typed, not known to be sent: zellij did not confirm the paste or the Enter, or the check before the Enter failed (the focus, the session, the program in the pane, the agent's report); the text may wait in the prompt, and calling again could add it twice.
 
 Section 19 of the acceptance suite checks each case with a stand-in zellij that runs a step of the test at a chosen moment: a prompt submitted while the zellij session is looked up, a hook waiting for the lock while the panes are read, a hook that had waited behind another holder, a zellij slow under the lock; with the paste, a prompt, a focus, another program, a held pane, a request of the agent, a hook of another session; a paste and an Enter that fail; two messages at once for one pane, for two, and for panes of two zellij sessions with names alike, and one right after another. A live check typed through `disp say` into Claude Code 2.1.346, Codex 0.177.4 and agy 1.5.30, each done and out of focus, and each took the line as one prompt; while Claude Code ran a command, `disp say` refused with code 4. A draft left in the agent's prompt is not looked at: the text is added to it and goes out with it, as the owner accepted.
+
+**The postman, build 0.8.043.** A program of its own (`postman/`, a member of the workspace on top of the library; `disp` works without it) that carries the letters of the agent protocol. It does not follow the event journal. Every three seconds it compares the mailboxes, `_docs/tasks/*/` of the projects in which disp knows sessions and of those in which a letter waits, with the delivery log, and takes the next step of every letter that is not done (`carrier.rs`). So it does not matter which events it saw, or whether it was running when the letter came, and the journal, which `disp gc` cuts, needs no position. All working copies on this machine that have the same address are one project with one mailbox: they have the same pull requests. The postman carries letters only for a repository that has one address away from this machine. Which of several `gh` would take depends on its order of remotes, on `gh repo set-default` and on settings that a linked working copy (`git worktree`) may have of its own, and a wrong guess shows the letter to strangers. So every address counts that `git remote -v` tells, those only pushed to included, and the one `gh` was told to use: in the working copy the letter lies in, in those on this machine it was cloned from, and in the main working copy of each of them. Git does not tell where the main one is when its git directory lies apart (`git init --separate-git-dir`), but in that directory itself the same settings hold, so git is asked there. When git does not answer for one of them, the address of the repository is not known, and the letter waits (`repository`). One whose `.git` cannot be opened is such a repository, and not a part of the one around it. With a second address the letter waits (`addresses` in the queue) and the owner is told once; they leave one of them, or pass the letter on and drop it. The same holds when two mailboxes have different addresses and GitHub tells that both lead to one pull request, as with an alias of `ssh` or a former name: each of them has only a part of the letters. That it was so once, as the log tells, is only a reason to ask: GitHub is asked again for every letter, before the owner is told, and for one that waits again and again, also where its own address leads. `gh` runs where the address is, which for a clone of a directory on this machine is the repository it was cloned from. A repository without any address has no pull requests: a letter there that lies elsewhere too is a copy, and any other waits for the owner. Projects that only run in a container are named in `postman.toml`.
+
+An instruction to merge must not go out past a `stop`, so what nobody knows holds a letter back (`Carrier::doubt`): it is posted, and goes to nobody. Such is a later letter with the same number in a mailbox that may be of the same repository while nobody knows its pull request (several addresses, none, GitHub or git silent; `newer` in the queue). What GitHub told of the address of that mailbox once, to this postman or an earlier one, does not count: it is asked again for this letter, and once more right before the typing. Such is also a letter that cannot be opened (`unread`). A task folder that cannot be looked into, and a log in one that cannot be read, hold more: they may tell that the owner has dropped this very letter, or the one that would end it. Until they can be read the letter is not even posted, and it does not end for another one, also when the owner has sent it past them: that was for it to go out. The same holds for a request or a response later than the one that tells who the author is. After ten minutes the owner is told, once for a letter, and `postman drop` of what is in doubt lets the other one go. A record of a session that is there and cannot be read, or does not tell whose it is, holds everything (`sessions`): it may be that of the writer or the author. So does the event journal of disp when it cannot be read or a line in it is not a whole entry (`board::read_journal`): nobody knows which session that line was about, so the owner puts it right or removes it. `disp log` still passes over such lines. The delivery log holds its letters in the same way (`log`), since the line may tell that a letter went out or was dropped; only an entry that breaks off at its very end was cut off, and is passed over and written over, as a step is taken only once the line before it is there. One that is whole and not in order holds the letters, with or without the end of its line. These are told once for all letters, after ten minutes, as is a record that cannot be read while no letter waits: the project of one that has come may not be known. `postman status` names them too. A letter that the owner has sent and that waits is in the queue before the command ends, one that has just come is there while its file settles (`writing`), and the files of letters that have not ended by the log lead to their projects too. A letter that waits stays in the queue also when the session that led to its project is not known any more, until its file is known to be gone or what it says now has been dealt with: while the file has just been touched, or cannot be read, the entry stays as it was. The queue may be all that tells where the letter lies, so a `queue.json` that cannot be read holds everything too (`log`).
+
+A letter is a plain file right in a task folder, with the exact name of the protocol and a header that agrees with it (`letter.rs`); anything else named like one is brought to the owner once, a symbolic link included unless it leads to a letter in a mailbox. It is read when it has been left alone for five seconds and the turn it was written in is over: every session of the signing agent that was in a turn then may be the writer, so all of them must have ended it, but for those at work in another repository. A clone is the same repository (reviews are done in fresh clones) when it has that one address and no other. Git itself is asked for the remotes (`repository.rs`), so its whole syntax, `include` and `insteadOf` count, and for the git directory, wherever it lies; its answers are used for one letter and then asked for anew, since no file tells when they have changed; of an address the host, the path and an unusual port or `ssh` user count, the rest does not. Another repository is one that has neither the name of a remote nor a first commit in common with the project: the same name on another host may be an alias of `ssh`, another name that of a renamed repository, and the same history that of a fork. A history that was cut off when it was cloned (`--is-shallow-repository`) tells nothing, and replaced parents (`git replace`) do not count. A session that works outside of any repository, in one that tells too little, or in a directory that is gone may be the writer too. The path of a directory in a container tells nothing; `docker inspect` (or `podman inspect`) tells which directory of this machine is shown there (`container.rs`), and without an answer the session may be the writer. While git does not tell which repository the letter itself is in, the letter waits. What a person adds while the agent works does not end a turn. Letters older than the first start are left alone: they have been carried by hand.
+
+The steps, each in the log before the next:
+1. The comment on the pull request, `gh pr comment --body-file`, with a signature line made of the header. The comment ends with a mark that GitHub does not show, the digest of the letter. First the comments from the owner's account are read, since GitHub may take a comment without confirming it and agents may post by themselves. One with a mark is this letter if the digest is the same; one without must have the same kind, round and commit and the same text.
+2. A review is copied to `_docs/___result_review.md`, unless a newer file is there, or one that cannot be opened. A letter there is as old as the log tells, whenever it was copied.
+3. A letter that a later one of the same pull request has overtaken ends here; of two of one kind and round the one written later counts, of two written at the same moment the one with the later date in its name (`letter::rank`, the one order for all that asks which letter is later), and one the owner has dropped does not count at all. The folder a letter lies in tells nothing. One of a later round or kind counts by its name alone, also when its header is not in order, it is only half written or it cannot be opened: what it says is not known, and it may be a `stop`. A copy is as old as the earliest file with the same digest, also when that file is gone: the log keeps when each letter was written. A letter is the same one by the name of its file and its pull request, in whatever folder or clone. Until it is posted it may be written anew. GitHub takes its time, so right before every step everything a letter is judged by is looked up as if for the first time (`Carrier::go_on`): which mailboxes there are, what addresses they have, the letters of the pull request in all of them, and the sessions. The time of each file belongs to that, since it tells which letter is the last one, and so do the logs in the task folders. When anything differs from what was read before, nothing is done (`changed` in the queue), and the next look takes it all as it is then. An end is such a step too (`Carrier::end`): a letter does not end as overtaken by one that went away while GitHub was asked. Whether the writer's turn is over is asked again too, and since git is asked where the sessions work, their records and the event journal are compared once more after that. Changed after it was posted, it goes to the owner, whatever the times of the files and whatever copies of the posted one there are. While files of one name hold different things and none of them has been posted, the owner chooses (`postman send <letter>`) or removes the others: the times of the files do not tell which one counts, since a copy may be newer than what it was made of. Once the owner has sent one, the others they were asked about end without another word. Nothing ends a letter by what GitHub told at an earlier look: that its address still leads to this pull request, and whether that one is open, is asked first (`Carrier::confirm`). Only what the log alone tells needs no such question: the last word of the owner, and a typing that was cut off. A later letter that went out, or that the owner has sent, has overtaken this one also when its file is gone: the log tells of it (`Ledger::out`). A line `posting` alone does not tell that it went out: GitHub may have refused the comment. Then the comments on the pull request, asked for at that look, tell whether it is there, and one that is not has overtaken nothing. A comment of the postman tells by its mark. One without a mark, posted by an agent, is the letter only with the same kind, round, commit and text but for blanks, so the line keeps the commit and the digest of the text (`gist`) for the time when the file is gone. An earlier build did not keep that: then a comment of that kind and round leaves it open, and the earlier letter waits (`newer`). So does one that was written anew after such an attempt, for the owner to choose (`versions`). The comment goes to the address GitHub gave for the pull request it was looked for on, not to a number in whatever repository the settings lead to by then. `changes` before the last round wakes the author with `disp say`, to answer, and `ready` in any round, to merge; everything else is a notification, which names the verdict. Right before the typing GitHub is asked anew, since a letter may have waited for hours: nobody is woken for a pull request that is closed. Whom the letter is typed to, and whether nothing old of `disp` runs, is settled only after that answer, by the branch the pull request has then; the programs are looked at last, after git. The sentence for `ready` names the reviewed commit and section 7 of the protocol. Whether the head is that commit the postman does not check: the author fixes the small findings of such a review (P3) without another round, so the head may rightly be ahead, and only the author knows with what.
+
+A letter is known by the SHA-256 of its file and by its pull request. GitHub tells which pull request that is before anything else is done with the letter: by an identifier that stays the same when the repository is renamed or moves to another owner, and that the log keeps. So nothing goes out a second time because the address has another form now, and two letters that are the same to the last byte, in the repositories of two owners, go out one to each. A file that was carried stays so whatever becomes of the address of its repository, and so do its copies. Before the first step of a letter, and whenever another copy has come, GitHub is asked where the copies lead at that moment, and each gets a line of its own (`seen`) that names the file it is a copy of, and from then on they share what became of the letter. A copy in a clone of which nobody knows the pull request only may be one, and gets a line without that name: when it leads to another pull request later, the owner is asked. The log that lies in a task folder goes with it, so the letters of a working copy that was copied as a whole are known, too. What the owner does with a copy at another pull request is a matter of that copy alone. One that was half way when its repository began to lead to another pull request waits (`elsewhere`) until it leads back or the owner tells where the letter belongs. The log is asked by the pull request, so what became of one letter says nothing of another that is the same. When GitHub was asked anew about an address and did not answer, what it told before does not count: the pull request is not known, so nothing becomes a copy by it, and a letter that only may be one keeps its own address in the log and goes out by itself once GitHub tells that it is another. What lay in a file while that was about another pull request is another letter, not an earlier version of this one. Only when nothing has been done with a letter yet and the file of one that is the same is gone may it be that one, moved: with the same pull request it is, with another one the owner is asked. The log is kept twice, with the state of the postman and as `deliveries.jsonl` in the task folder, and both are read, so a copy of a letter is known again, and either log may be lost or behind. That of a task folder is read also when no letter lies beside it any more, since it may tell of one that is gone, and before each step it is compared with what was read, by all that is in it and not by its length or time, as is the log of the state; one that cannot be read holds the letters of its project (`unread`, and `log` for those in the same folder): the lines are numbered, those of all letters together, and read in that order. Around `disp say` a note stands in the state with what the letter was known by then and the number its next line in the log would get. That number tells this attempt from an earlier one. A note without a number, and times in seconds, are from the first builds of the postman, and are read as what they were. The next postman turns the note of one that was killed while it typed into a line of the log (`typing`), under the file and the pull request the letter had, before it looks at any letter. So that letter is taken as typed and unconfirmed, as with exit code 5, and left to the owner, before GitHub is asked anything and wherever the repository leads by then, and no other letter that is the same uses that up. A line `posting` stands in the log before the comment, for the same reason. Exit codes 3 and 4 mean another try, in five seconds at first and in thirty once the letter has waited for long, with one notification for the letter. A notification counts as sent only once a program took it (`notify::deliver`), and Telegram only when its server did not refuse it (`curl --fail`); until then the letter stays in the queue. After a crash in between it may come twice.
+
+The author is the open session that wrote the latest request or response, by the same order of letters, also when the file of that one is gone: the log keeps who signed each letter (`from`), and one that an earlier build logged without that holds the letter until the owner sends it (`unread`). So does one that the owner has sent or dropped while GitHub was silent (`newer`): it may be the last one, or not. It is the one of the signing agent that, by the event journal, was in a turn when the file was written, or the one its conversation has moved to. A session in a clone counts as one in the project; when one of those at work then is a session of which nobody knows where it works, and none is on the branch of the pull request, the owner is asked. Who it is is settled before whether it can be typed to: while it works, has failed, or its pane shows another session, the letter waits for it and goes to nobody else. A session may make a pull request from one branch and go on with another, so the head branch (that of the record, or the one the working copy has now) decides only when the journal does not: it does not reach back that far, the session is closed, or several were at work. With several left, or when one of those at work is closed and another is open on a different branch, the owner chooses (`postman send <letter> <session>`), and the choice holds while the session is busy. When two agents have signed the latest one, with the same time and the same name of the file, neither is taken for the author, and the branch decides. An agent is never woken by its own review, and the settings may not name an agent as its own reviewer.
+
+`postman send` is an act of the owner: it also works while the postman is paused, after the last round, for a letter that ended without the author and past whatever the letter is judged by at that moment: a later letter of the pull request, another version, one nobody knows the pull request of, a folder that cannot be looked into. What lies in a mailbox of another pull request, or of another repository, is not part of it. The log keeps what that was (`past` in the line `asked`), each letter by the name of its file and its digest. While the letter still waits, anything else that comes holds it or overtakes it as it would any other letter, be it a letter that came in the same second, one written anew, or one in a mailbox that GitHub told to be about another pull request at that moment. The last word counts: sending a letter takes back an earlier one of the pull request, or another version, that the owner has sent and that has not been delivered yet. The log alone tells that (`Ledger::overruled`), so it holds in whatever mailbox the two lie, by whatever address, and also once the file of the later one is gone, until the owner drops that one. Both words count for the pull request the letter was about at that moment: what they send or drop at another one, also of a letter that is the same to the last byte, changes nothing here. When GitHub had not told that pull request, only what the postman did with the letter next tells it. The address does not, be it the very one of the earlier letter: wherever it leads now and has led before, it may have led elsewhere at that moment. So the earlier letter waits (`newer`) until the owner sends it once more, or drops the later one again, and `postman drop` says so in such a moment. Sending the later one again settles it too: once that has gone out, it has overtaken the earlier one, whether the owner had sent that one or it waited by itself. One that is the same as a letter dropped then, and comes into another clone with that address, is asked about (`elsewhere`), unless GitHub tells that it is a copy of the one that is still there. It is not taken for done while GitHub is silent. A mailbox without an address tells of no pull request at all, so there a drop is about the file, and lets the other letter go. It does not type into a pane in focus all the same. `--dry-run` only reads, from disp and from GitHub, and keeps its own state, so nothing it would have done counts as done.
+
+The laws are checked by `postman/tests/laws.rs` with stand-ins for `gh`, `git`, `disp`, `zellij` and the list of processes (`DISP_PROC`). Every stand-in fails on a call the postman has no business with, and each test ends by checking that there was none.
 
 **Hooks after an update: `disp install` repairs instead of adding, builds 0.8.028, 0.8.029 and 0.8.030.** A hook holds the canonical path of the program, and `disp install` used to recognise its own hook only by that exact command. Under Nix and Homebrew the path changes with every update, so a second `disp install` added a second set of hooks: while the old program was still there every event was handled twice, Telegram notifications included, and once it was collected every event ran a hook that failed with 127 (PR #24). Now `disp install` reads the command the way a shell would and takes it for its own when it is a plain call `[NAME=value …] <program> hook <agent>`, redirections allowed, whose program is disp. Such a hook gets the current path in place: only the program word changes, so the matcher, the timeout, other keys and the position stay. Disp hooks that repeat one another — the same matcher and the same command apart from the program path, as a run of earlier installs leaves them — are reduced to one. Hooks under different matchers, or with a different `NAME=value` prefix or redirection, are separate on purpose and all stay (in 0.8.028 any second disp hook under a matcher went, so of two hooks writing to different `DISP_STATE_DIR` one was lost). Of the repeats, the most durable one stays: a stable name of this program, then its versioned path, then an earlier install. In 0.8.028 the first one stayed, so a path of an earlier install standing before a stable link was repaired and the link removed; in 0.8.029 the versioned path of the current version standing before the link still won. In both cases the next update left a hook that failed with 127. This is done for every event in the file, not only the ones this version subscribes to. A hook that already reaches this program by a stable name — a link kept by the package manager, the bare name in `PATH`, a path with `~` or `$HOME` — is current and is not touched. A command that only has a disp path among its arguments, several commands in one line, wrappers and commands with substitutions are foreign: they are never changed, and the disp hook is added next to them. The path is quoted when the shell needs it. Two more things in the same place. A settings file that is a symbolic link (stow, a dotfiles repository) stays a link and the text goes to the file behind it; before, the link became a regular file with the mode of its target. When the target cannot be written, as in home-manager's read-only store, nothing changes and the message says where the link leads. And the copy made before a change no longer overwrites the only earlier one: the five most recent copies are kept, `<file>.bak-disp` being the newest and `<file>.1.bak-disp` … `<file>.4.bak-disp` the older ones.
 
@@ -3035,11 +3054,12 @@ if command -v flock >/dev/null; then
   # A hook that runs while disp is being replaced goes on with the old version, which the
   # new one may not see: the installation is over only when that hook is gone. A hook may
   # call disp by a link with any name, in a directory with a blank in its name.
+  SELF="$(readlink -f "$DISP")"
   ROOT="$(dirname "$(readlink -f "$0")")"
-  if command -v make >/dev/null && [ -f "$ROOT/drain.sh" ]; then
-    mkdir -p "$T/Application Support"
-    ln -s "$(readlink -f "$DISP")" "$T/Application Support/disp"
-    ln -s "$(readlink -f "$DISP")" "$T/Application Support/dispatch hooks"
+  mkdir -p "$T/Application Support"
+  ln -s "$SELF" "$T/Application Support/disp"
+  ln -s "$SELF" "$T/Application Support/dispatch hooks"
+  if command -v make >/dev/null && [ -f "$ROOT/Makefile" ]; then
     flock "$DISP_STATE_DIR/lock" sleep 2 &
     locker=$!
     sleep 0.1
@@ -3047,109 +3067,113 @@ if command -v flock >/dev/null; then
     hook=$!
     sleep 0.2
     before="$(field "claude-$SY" .status)"
-    make -s -C "$ROOT" drain >/dev/null 2>&1
+    make -s -C "$ROOT" drain BIN="$SELF" >/dev/null 2>&1
     drained=$?
     check "установка ждёт хук, который уже работал" "done/0/working" \
       "$before/$drained/$(field "claude-$SY" .status)"
     wait "$locker" "$hook"
     sy 33058 Stop
-    # A hook whose agent has not written the event yet does not end by itself. One that came
-    # after the program was replaced runs the new version and is not waited for.
-    mkfifo "$T/event"
-    flock "$DISP_STATE_DIR/lock" sleep 2 &
-    locker=$!
-    sleep 0.1
-    sy 33058 UserPromptSubmit &
-    hook=$!
-    sleep 0.2
-    (sh "$ROOT/drain.sh" 5 >/dev/null 2>&1; echo $? >"$T/drained") &
-    drain=$!
-    sleep 0.5
-    "$DISP" hook somebody Stop <"$T/event" &
-    late=$!
-    exec 8>"$T/event"
-    wait "$locker" "$hook" "$drain"
-    check "установка не ждёт хук, пришедший после замены" "0/working" \
-      "$(cat "$T/drained")/$(field "claude-$SY" .status)"
-    sy 33058 Stop
-    stays() { # stays <description> <pid of a hook that waits for its event>
-      drain_out="$(sh "$ROOT/drain.sh" 1 2>&1)"
-      check "установка не дождалась хука ($1) — ошибка" "1" "$?"
-      # Hooks of other agents on this machine may be in the list too.
-      has "и называет его процесс ($1)" " $2 " "$(printf '%s\n' "$drain_out" | grep 'processes:') "
-    }
-    stays "неизвестный агент, событие в аргументе" "$late"
-    exec 8>&-
-    wait "$late"
-    for link in disp "dispatch hooks"; do
-      "$T/Application Support/$link" hook claude <"$T/event" &
+  fi
+  # A hook whose agent has not written the event yet does not end by itself. One that came
+  # after the program was replaced runs the new version and is not waited for.
+  mkfifo "$T/event"
+  flock "$DISP_STATE_DIR/lock" sleep 2 &
+  locker=$!
+  sleep 0.1
+  sy 33058 UserPromptSubmit &
+  hook=$!
+  sleep 0.2
+  ("$DISP" drain 5 >/dev/null 2>&1; echo $? >"$T/drained") &
+  drain=$!
+  sleep 0.5
+  "$DISP" hook somebody Stop <"$T/event" &
+  late=$!
+  exec 8>"$T/event"
+  wait "$locker" "$hook" "$drain"
+  check "установка не ждёт хук, пришедший после замены" "0/working" \
+    "$(cat "$T/drained")/$(field "claude-$SY" .status)"
+  sy 33058 Stop
+  stays() { # stays <description> <pid of a hook that waits for its event>
+    drain_out="$("$DISP" drain 1 2>&1)"
+    check "установка не дождалась хука ($1) — ошибка" "1" "$?"
+    # Hooks of other agents on this machine may be in the list too.
+    has "и называет его процесс ($1)" " $2 " "$(printf '%s\n' "$drain_out" | grep 'процессы:') "
+  }
+  stays "событие в аргументе" "$late"
+  exec 8>&-
+  wait "$late"
+  # A hook is told by its program and by the word "hook", not by the name it was started by
+  # or by the agent.
+  for link in disp "dispatch hooks"; do
+    for agent in claude somebody; do
+      "$T/Application Support/$link" hook "$agent" <"$T/event" &
       hook=$!
       exec 8>"$T/event"
-      stays "$link" "$hook"
+      stays "$link hook $agent" "$hook"
       exec 8>&-
       wait "$hook"
     done
-    "$DISP" hook claude <"$T/event" &
-    hook=$!
-    exec 8>"$T/event"
-    # ps that is missing or does not list the processes is not "no hooks".
-    PS="$T/ps"
-    mkdir -p "$PS"
-    for broken in "exit 1" "exit 0" "echo '1 0 init'"; do
-      printf '#!/bin/sh\n%s\n' "$broken" >"$PS/ps"
-      chmod +x "$PS/ps"
-      drain_out="$(PATH="$PS:$PATH" sh "$ROOT/drain.sh" 1 2>&1)"
-      check "установка не может узнать о хуках (ps: $broken) — ошибка" "1" "$?"
-      has "и говорит об этом (ps: $broken)" "cannot tell" "$drain_out"
+  done
+  # Where there is no /proc, ps tells the processes. One that is missing or does not list
+  # them is not "no hooks".
+  PS="$T/ps"
+  mkdir -p "$PS"
+  for broken in "exit 1" "exit 0" "echo '1 0 init'"; do
+    printf '#!/bin/sh\n%s\n' "$broken" >"$PS/ps"
+    chmod +x "$PS/ps"
+    drain_out="$(DISP_PROC="$T/no-proc" PATH="$PS:$PATH" "$DISP" drain 1 2>&1)"
+    check "установка не может узнать о хуках (ps: $broken) — ошибка" "1" "$?"
+    has "и говорит об этом (ps: $broken)" "не узнать" "$drain_out"
+  done
+  check "disp drain: непонятное время — код 2" "2" "$("$DISP" drain soon >/dev/null 2>&1; echo $?)"
+  # A panel, a tray icon or a window is not waited for, but named with its version: by its
+  # executable, since a link it was started by may have any name, also once that is replaced.
+  # The old version here is this one with another number in it.
+  if [ -L /proc/self/exe ] && script --version 2>/dev/null | grep -q util-linux; then
+    mkdir -p "$T/old"
+    version="$("$DISP" --version | cut -d' ' -f2)"
+    LC_ALL=C sed "s/$version/0.8.041/g" "$SELF" >"$T/old/disp"
+    chmod +x "$T/old/disp"
+    check "у прежней версии свой номер" "disp 0.8.041" "$("$T/old/disp" --version)"
+    ln -s "$T/old/disp" "$T/Application Support/dispatch panel"
+    DISP_STATE_DIR="$T/old/state" script -qfc \
+      "echo \$\$ >'$T/old/pid'; exec '$T/Application Support/dispatch panel' watch" /dev/null \
+      >/dev/null 2>&1 </dev/null &
+    terminal=$!
+    for _ in $(seq 50); do
+      panel="$(cat "$T/old/pid" 2>/dev/null)"
+      [ "$(readlink "/proc/${panel:-none}/exe")" = "$T/old/disp" ] && break
+      sleep 0.1
     done
-    exec 8>&-
-    wait "$hook"
-    # A panel, a tray icon or a window is not waited for, but named: by its executable,
-    # since a link it was started by may have any name, also once that is replaced.
-    if [ -L /proc/self/exe ] && script --version 2>/dev/null | grep -q util-linux; then
-      mkdir -p "$T/old"
-      cp "$DISP" "$T/old/disp"
-      ln -s "$T/old/disp" "$T/Application Support/dispatch panel"
-      DISP_STATE_DIR="$T/old/state" script -qfc \
-        "echo \$\$ >'$T/old/pid'; exec '$T/Application Support/dispatch panel' watch" /dev/null \
-        >/dev/null 2>&1 </dev/null &
-      terminal=$!
-      for _ in $(seq 50); do
-        panel="$(cat "$T/old/pid" 2>/dev/null)"
-        [ "$(readlink "/proc/${panel:-none}/exe")" = "$T/old/disp" ] && break
-        sleep 0.1
-      done
-      cp "$DISP" "$T/old/disp.new"
-      mv -f "$T/old/disp.new" "$T/old/disp"
-      drain_out="$(sh "$ROOT/drain.sh" 5 2>&1)"
-      check "панель старой версии, запущенная по ссылке с другим именем, установку не держит" "0" "$?"
-      has "но названа, чтобы её перезапустили" "disp ($panel)" "$drain_out"
-      hasnt "и оговорки про другие имена нет" "another name" "$drain_out"
-      kill "$panel"
-      wait "$terminal" 2>/dev/null
-    fi
-    # Where the system does not tell the executable, the name from ps has to do, with its
-    # path on macOS, and the rest is left to the user. The stand-in gives such a name to
-    # one of two processes here.
-    sleep 30 &
-    window=$!
-    sleep 30 &
-    other=$!
-    cat >"$PS/ps" <<EOF
+    cp "$SELF" "$T/old/disp.new"
+    mv -f "$T/old/disp.new" "$T/old/disp"
+    drain_out="$("$DISP" drain 5 2>&1)"
+    check "панель старой версии, запущенная по ссылке с другим именем, установку не держит" "0" "$?"
+    has "но названа с её версией, чтобы её перезапустили" "disp 0.8.041 ($panel)" "$drain_out"
+    has "и до этого не велено пользоваться disp say" "до этого не пользуйся disp say" "$drain_out"
+    kill "$panel"
+    wait "$terminal" 2>/dev/null
+    hasnt "закрытая панель больше не названа" "($panel)" "$("$DISP" drain 5 2>&1)"
+  fi
+  # By ps a program goes by the path it was started by. The stand-in gives one to one of two
+  # processes here.
+  sleep 30 &
+  window=$!
+  sleep 30 &
+  other=$!
+  cat >"$PS/ps" <<EOF
 #!/bin/sh
 case "\$*" in
-  *comm=*) "$(command -v ps)" "\$@" | sed -e "s|^\( *$window  *[0-9][0-9]* \).*|\1/Users/u/My Apps/disp-gui|" -e "s|^\( *$other  *[0-9][0-9]* \).*|\1display|" ;;
+  *comm=*) "$(command -v ps)" "\$@" | sed -e "s|^\( *$window  *[0-9:-]* \).*|\1/Users/u/My Apps/disp-gui|" -e "s|^\( *$other  *[0-9:-]* \).*|\1display|" ;;
   *) exec "$(command -v ps)" "\$@" ;;
 esac
 EOF
-    drain_out="$(PATH="$PS:$PATH" sh "$ROOT/drain.sh" 5 "$T/no-proc" 2>&1)"
-    check "окно старой версии установку не держит" "0" "$?"
-    has "но названо, чтобы его перезапустили" "disp-gui ($window)" "$drain_out"
-    hasnt "а посторонняя программа не названа" "($other)" "$drain_out"
-    has "и сказано, что имя могло быть другим" "another name" "$drain_out"
-    kill "$window" "$other"
-    wait "$window" "$other" 2>/dev/null
-  fi
+  drain_out="$(DISP_PROC="$T/no-proc" PATH="$PS:$PATH" "$DISP" drain 5 2>&1)"
+  check "окно старой версии установку не держит" "0" "$?"
+  has "но названо, чтобы его перезапустили" "disp-gui ? ($window)" "$drain_out"
+  hasnt "а посторонняя программа не названа" "($other)" "$drain_out"
+  kill "$window" "$other"
+  wait "$window" "$other" 2>/dev/null
   # A hook that can neither take the lock nor show that it writes without it writes
   # nothing: nobody would know that the record is about to change.
   flock "$DISP_STATE_DIR/lock" sleep 5 &
