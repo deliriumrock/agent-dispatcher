@@ -1122,6 +1122,109 @@ fn a_letter_is_known_wherever_its_repository_goes() {
     assert_eq!((sandbox.comments().len(), sandbox.typed().len()), (1, 1));
 }
 
+/// The address of the project leads to another pull request now, and a letter of that one is written
+/// into a file that held one of the former. It is no change of that.
+#[test]
+fn a_letter_in_the_file_of_another_pull_request_is_one_of_its_own() {
+    for name in ["delivered", "dropped"] {
+        let sandbox = Sandbox::new(&format!("same-file-{name}"));
+        sandbox.pull_in("you/repo");
+        let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+        if name == "dropped" {
+            let done = sandbox.postman(&["drop", &letter.to_string_lossy()]);
+            assert!({ done }.status().is_ok_and(|status| status.success()));
+        }
+        sandbox.look();
+        let before = sandbox.typed().len();
+        sandbox.leads_to("repo", "https://github.com/you/repo");
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}");
+        assert_eq!(sandbox.comments_in("you/repo").len(), 1, "{name}");
+        let expected = [sandbox.merge_sentence(1, &letter)];
+        assert_eq!(sandbox.typed()[before..], expected, "{name}");
+        assert!(sandbox.notes(0).is_empty(), "{name}");
+    }
+}
+
+/// What the owner has dropped goes out from no other clone either.
+#[test]
+fn a_copy_of_a_dropped_letter_in_another_clone_stays_dropped() {
+    for clone in ["a-clone", "z-clone"] {
+        let sandbox = Sandbox::new(&format!("dropped-in-{clone}"));
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        let done = sandbox.postman(&["drop", &letter.to_string_lossy()]);
+        assert!({ done }.status().is_ok_and(|status| status.success()));
+        let mailbox = sandbox.clone_with_mailbox(clone);
+        sandbox.was_in(clone);
+        let copy = mailbox.join(letter.file_name().expect("name"));
+        fs::copy(&letter, &copy).expect("a copy");
+        age_to(&copy, unix_now() - 20);
+        sandbox.look();
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{clone}: {:?}", sandbox.queue());
+        assert!(sandbox.comments().is_empty() && sandbox.typed().is_empty());
+    }
+}
+
+/// A copy in a clone without an address comes while GitHub is silent. It is noted once GitHub tells.
+#[test]
+fn a_copy_that_comes_while_github_is_silent_is_noted_later() {
+    let sandbox = Sandbox::new("noted-later");
+    let letter = sandbox.letter("r1-review", "adrian", "stop", "Wait.");
+    sandbox.look();
+    assert_eq!((sandbox.comments().len(), sandbox.notes(1).len()), (1, 1));
+    let mailbox = sandbox.clone_with_mailbox("nowhere");
+    sandbox.was_in("nowhere");
+    fs::write(sandbox.path("nowhere/.git/config"), "").expect("settings of git");
+    fs::write(sandbox.path("gh-fails"), "").expect("switch");
+    let copy = mailbox.join(letter.file_name().expect("name"));
+    fs::copy(&letter, &copy).expect("a copy");
+    age_to(&copy, unix_now() - 20);
+    let asked = sandbox.read("gh.log").lines().count();
+    let _running = Running(sandbox.postman(&["run"]).spawn().expect("postman"));
+    sandbox.until(|| sandbox.read("gh.log").lines().count() > asked);
+    // It goes on looking.
+    thread::sleep(Duration::from_secs(4));
+    assert!(!mailbox.join("deliveries.jsonl").exists());
+    fs::remove_file(sandbox.path("gh-fails")).expect("switch");
+    sandbox.until(|| mailbox.join("deliveries.jsonl").exists());
+    assert_eq!(sandbox.comments().len(), 1);
+}
+
+/// A letter that is the same as one that is done comes into another clone while GitHub is silent, and
+/// the address they have in common leads to another pull request once it answers.
+#[test]
+fn what_is_done_by_its_address_alone_is_not_done_while_github_is_silent() {
+    let done_and_silent = |clone: &str| {
+        let sandbox = Sandbox::new(&format!("done-by-address-{clone}"));
+        sandbox.pull_in("you/repo");
+        let letter = sandbox.letter("r1-review", "adrian", "stop", "Wait.");
+        sandbox.look();
+        assert_eq!((sandbox.comments().len(), sandbox.notes(1).len()), (1, 1));
+        let mailbox = sandbox.clone_with_mailbox(clone);
+        sandbox.was_in(clone);
+        fs::write(sandbox.path("gh-fails"), "").expect("switch");
+        let there = mailbox.join(letter.file_name().expect("name"));
+        fs::copy(&letter, &there).expect("a letter that is the same");
+        age_to(&there, unix_now() - 20);
+        let running = Running(sandbox.postman(&["run"]).spawn().expect("postman"));
+        sandbox.until(|| sandbox.queue() == [pair("r1-review", "github")]);
+        (sandbox, running)
+    };
+    // The clone comes after the one with the letter that is done.
+    let (sandbox, running) = done_and_silent("z-clone");
+    drop(running);
+    drop(sandbox);
+    let (sandbox, _running) = done_and_silent("a-clone");
+    fs::create_dir_all(sandbox.path("github/me")).expect("the owner");
+    fs::write(sandbox.path("github/me/repo.now"), "you/repo").expect("another pull request");
+    fs::remove_file(sandbox.path("gh-fails")).expect("switch");
+    sandbox.until(|| !sandbox.comments_in("you/repo").is_empty());
+    sandbox.until(|| sandbox.queue().is_empty());
+    assert_eq!(sandbox.comments().len(), 1);
+}
+
 /// Of two letters that are the same to the last byte the one is done, and its task folder goes to an
 /// archive. That does not end the other one.
 #[test]
@@ -1331,7 +1434,7 @@ fn what_the_owner_does_with_a_copy_elsewhere_does_not_end_the_letter() {
 /// begins to lead elsewhere.
 #[test]
 fn a_copy_that_comes_later_is_known_before_its_clone_leads_elsewhere() {
-    for name in ["half-way", "nowhere", "two"] {
+    for name in ["half-way", "nowhere", "two", "silence"] {
         let sandbox = Sandbox::new(&format!("later-{name}"));
         sandbox.pull_in("you/repo");
         let mailbox = sandbox.clone_with_mailbox("a-clone");
@@ -1344,7 +1447,8 @@ fn a_copy_that_comes_later_is_known_before_its_clone_leads_elsewhere() {
                 let text = fs::read_to_string(&config).expect("settings of git") + more;
                 fs::write(&config, text).expect("settings of git");
             }
-            _ => sandbox.say_ends_with(3),
+            "half-way" => sandbox.say_ends_with(3),
+            _ => {}
         }
         let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
         sandbox.look();
@@ -1352,10 +1456,19 @@ fn a_copy_that_comes_later_is_known_before_its_clone_leads_elsewhere() {
         let copy = mailbox.join(letter.file_name().expect("name"));
         fs::copy(&letter, &copy).expect("a copy");
         age_to(&copy, unix_now() - 20);
+        if name == "silence" {
+            // Nobody knows then which pull request it is a copy at.
+            fs::write(sandbox.path("gh-fails"), "").expect("switch");
+            sandbox.look();
+            fs::remove_file(sandbox.path("gh-fails")).expect("switch");
+        }
         sandbox.look();
         sandbox.leads_to("a-clone", "https://github.com/you/repo");
         sandbox.look();
         assert!(sandbox.comments_in("you/repo").is_empty(), "{name}");
+        if name == "silence" {
+            assert!(sandbox.queue().is_empty(), "{:?}", sandbox.queue());
+        }
     }
 }
 
@@ -1733,6 +1846,51 @@ fn a_clone_of_a_linked_copy_does_not_hide_where_the_main_one_leads() {
     assert!(sandbox.comments().is_empty() && sandbox.comments_in("peer/repo").is_empty());
 }
 
+/// The owner is asked about two addresses only while both lead to the pull request.
+#[test]
+fn the_owner_is_asked_about_two_addresses_while_both_lead_there() {
+    // While GitHub tells of the other mailbox, the address of the letter begins to lead elsewhere,
+    // or GitHub falls silent.
+    for (name, what, why) in [
+        (
+            "leads",
+            "mkdir -p github/me; echo you/repo >github/me/repo.now\n",
+            "changed",
+        ),
+        (
+            "silent",
+            "mkdir -p github/me; : >github/me/repo.fails\n",
+            "github",
+        ),
+    ] {
+        let sandbox = Sandbox::new(&format!("both-{name}"));
+        sandbox.pull_in("you/repo");
+        sandbox.pull_in("former/repo");
+        let now = sandbox.path("github/former/repo.now");
+        fs::write(now, "me/repo").expect("the same pull request");
+        let top = sandbox.repository("there", "https://github.com/former/repo");
+        let mailbox = top.join("_docs/tasks/2026-12-14-task");
+        fs::create_dir_all(&mailbox).expect("mailbox");
+        sandbox.was_in("there");
+        // It ends at once, since the one of that name was dropped, and the owner hears of that alone.
+        let request = sandbox.file_in(&mailbox, "r1-request", "fathom", "", "Please review.");
+        let done = sandbox.postman(&["drop", &request.to_string_lossy()]);
+        assert!({ done }.status().is_ok_and(|status| status.success()));
+        fs::write(&request, "---\n").expect("no request");
+        age_to(&request, unix_now() - 60);
+        sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        // After three questions about which pull requests the letters are about.
+        sandbox.at_view(4, what);
+        sandbox.look();
+        assert_eq!(sandbox.queue(), [pair("r1-review", why)], "{name}");
+        let notes = sandbox.notes(1);
+        assert!(
+            notes.len() == 1 && notes[0].contains("cannot be carried"),
+            "{name}: {notes:?}"
+        );
+    }
+}
+
 /// Two clones may reach one pull request by two addresses, and then each has only a part of the
 /// letters: here the request is in the one, and the review in the other.
 #[test]
@@ -1937,6 +2095,325 @@ fn a_review_that_is_overtaken_while_github_is_asked_wakes_nobody() {
     assert!(sandbox.queue().is_empty() && sandbox.comments().len() == 2);
 }
 
+/// The later letter is taken away again while GitHub is asked. It has overtaken nothing then.
+#[test]
+fn a_letter_that_is_gone_before_the_earlier_one_ends_has_overtaken_nothing() {
+    // Which pull request it is, and what is on it.
+    for time in [1, 2] {
+        let sandbox = Sandbox::new(&format!("not-overtaken-{time}"));
+        sandbox.say_ends_with(3);
+        let first = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.look();
+        assert_eq!(sandbox.queue(), [pair("r1-review", "focus")]);
+        sandbox.say_ends_with(0);
+        let second = sandbox.letter("r2-review", "adrian", "stop", "Wait.");
+        sandbox.at_view(time, &format!("mv '{}' aside\n", second.display()));
+        sandbox.look();
+        assert!(!second.exists());
+        let queue = sandbox.queue();
+        assert!(queue.contains(&pair("r1-review", "changed")), "{queue:?}");
+        let closed = |step: &String| step.starts_with("closed:");
+        assert!(!sandbox.steps().iter().any(closed), "{time}");
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{time}");
+        let expected = [sandbox.merge_sentence(1, &first)];
+        assert_eq!(sandbox.typed()[1..], expected, "{time}");
+    }
+}
+
+/// The time of a file tells which of two requests is the last one. It may change while GitHub is
+/// asked, and what is in the file stay the same.
+#[test]
+fn a_file_that_gets_an_earlier_time_meanwhile_tells_another_author() {
+    // Requests from before the first start are not in the log; those that are keep their time.
+    for name in ["look", "send", "git"] {
+        let sandbox = Sandbox::new(&format!("earlier-time-{name}"));
+        let written = sandbox.start - 300;
+        let mut record = json!({"where": "zellij:main#35"});
+        if name == "git" {
+            // It is asked about the clone a session works in after all mailboxes have been read.
+            record["cwd"] = json!(sandbox.repository("there", "https://github.com/me/repo"));
+        }
+        sandbox.session("gemini", SECOND, &record);
+        for (agent, id) in [("claude", AUTHOR), ("gemini", SECOND)] {
+            sandbox.turn(agent, id, written - 100, written + 10);
+        }
+        let first = sandbox.letter("r1-request", "fathom", "", "Please review.");
+        age_to(&first, written);
+        let second = sandbox.letter("r1-request", "hugo", "", "Please review mine.");
+        let there = second.with_file_name("pr-7-2026-12-16-r1-request.md");
+        fs::rename(&second, &there).expect("its date");
+        let first = sandbox.letter("r1-request", "fathom", "", "Please review.");
+        age_to(&first, written);
+        fs::copy(&there, sandbox.path("original")).expect("the original");
+        age_to(&sandbox.path("original"), written - 5);
+        age_to(&there, written + 5);
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        // Which pull request it is, what is on it, and whether it is open still.
+        let comes = format!("mv original '{}'\n", there.display());
+        if name == "git" {
+            fs::write(sandbox.path("with-git"), comes).expect("what happens");
+            sandbox.at_view(3, "mv with-git git-meanwhile-there\n");
+        } else {
+            sandbox.at_view(3, &comes);
+        }
+        if name == "send" {
+            let sent = sandbox.postman(&["send", &letter.to_string_lossy()]);
+            assert!(!{ sent }.status().is_ok_and(|status| status.success()));
+        } else {
+            sandbox.look();
+        }
+        assert!(!sandbox.path("original").exists(), "{name}");
+        assert_eq!(sandbox.queue(), [pair("r1-review", "changed")], "{name}");
+        assert!(sandbox.typed().is_empty(), "{name}");
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}");
+        let expected = [sandbox.merge_sentence(1, &letter)];
+        assert_eq!(sandbox.typed(), expected, "{name}");
+    }
+}
+
+/// The owner was told of a letter, and the postman ended before it noted that this was all. What ends
+/// it is asked anew, and may have changed while GitHub was asked.
+#[test]
+fn what_was_told_already_ends_by_what_is_so_then() {
+    let sandbox = Sandbox::new("told-before");
+    sandbox.letter("r1-response", "fathom", "", "Fixed.");
+    sandbox.look();
+    assert_eq!(sandbox.notes(1).len(), 1);
+    for log in [
+        "state/postman/deliveries.jsonl",
+        "repo/_docs/tasks/2026-12-14-task/deliveries.jsonl",
+    ] {
+        let text = sandbox.read(log);
+        let mut lines: Vec<&str> = text.lines().collect();
+        assert!(lines.pop().is_some_and(|last| last.contains("closed")));
+        fs::write(sandbox.path(log), lines.join("\n") + "\n").expect("the log");
+    }
+    let second = sandbox.letter("r2-review", "adrian", "stop", "Wait.");
+    fs::rename(&second, sandbox.path("second")).expect("the letter to come");
+    sandbox.at_view(2, &format!("mv second '{}'\n", second.display()));
+    sandbox.look();
+    assert!(second.exists());
+    assert_eq!(sandbox.queue(), [pair("r1-response", "changed")]);
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    let steps = sandbox.steps();
+    assert!(steps.contains(&"closed:overtaken".to_string()), "{steps:?}");
+    assert!(!steps.contains(&"closed:review".to_string()), "{steps:?}");
+}
+
+/// The file of the last request is gone. The log tells who has signed it, and when; that of an
+/// earlier postman does not, and then nobody knows who the author is.
+#[test]
+fn the_author_is_known_when_the_last_request_is_gone() {
+    for name in [
+        "signed",
+        "sent",
+        "dropped",
+        "dropped in silence",
+        "other number",
+        // The rest have the log of an earlier postman.
+        "earlier",
+        "earlier sent",
+        "earlier moved",
+        "earlier first",
+        "earlier review",
+        "earlier dropped in silence",
+    ] {
+        let sandbox = Sandbox::new(&format!("request-gone-{}", name.replace(' ', "-")));
+        let written = unix_now() - 60;
+        sandbox.session("gemini", SECOND, &json!({"where": "zellij:main#35"}));
+        for (agent, id) in [("claude", AUTHOR), ("gemini", SECOND)] {
+            sandbox.turn(agent, id, written - 100, written + 10);
+        }
+        let first = sandbox.letter("r1-request", "fathom", "", "Please review.");
+        let last = sandbox.letter("r1-response", "hugo", "", "Fixed.");
+        if name == "earlier review" {
+            let review = sandbox.letter("r2-review", "adrian", "stop", "Wait.");
+            fs::rename(&review, sandbox.path("review")).expect("not there yet");
+        }
+        if name == "other number" {
+            // It was carried by hand before the first start.
+            let there = last.with_file_name("pr-8-2026-12-15-r1-response.md");
+            let text = fs::read_to_string(&last).expect("the response");
+            fs::remove_file(&last).expect("the response");
+            fs::write(&there, text.replace("pr: 7", "pr: 8")).expect("the response");
+            age_to(&there, sandbox.start - 100);
+        }
+        sandbox.look();
+        let mut out = if name == "other number" { 1 } else { 2 };
+        assert_eq!(sandbox.comments().len(), out, "{name}");
+        let moved = sandbox.path("repo/_docs/tasks/2026-12-16-more");
+        fs::create_dir_all(&moved).expect("another folder");
+        match name {
+            "dropped" | "dropped in silence" | "earlier dropped in silence" => {
+                let fails = sandbox.path("gh-fails");
+                if name != "dropped" {
+                    fs::write(&fails, "").expect("switch");
+                }
+                let done = sandbox.postman(&["drop", &last.to_string_lossy()]);
+                assert!({ done }.status().is_ok_and(|status| status.success()));
+                let _ = fs::remove_file(&fails);
+                fs::remove_file(&last).expect("the response");
+            }
+            "other number" => {}
+            "earlier moved" => {
+                let there = moved.join(last.file_name().expect("name"));
+                fs::rename(&last, there).expect("the response");
+            }
+            "earlier first" => fs::remove_file(&first).expect("the request"),
+            "earlier review" => {
+                let there = last.with_file_name("pr-7-2026-12-15-r2-review.md");
+                fs::rename(sandbox.path("review"), &there).expect("the review");
+                sandbox.look();
+                out += 1;
+                assert_eq!(sandbox.comments().len(), out);
+                fs::remove_file(&there).expect("the review");
+            }
+            _ => fs::remove_file(&last).expect("the response"),
+        }
+        if name.starts_with("earlier") {
+            let gone = |line: &Value| {
+                let file = line["letter"].as_str().unwrap_or_default();
+                name == "earlier moved" || !Path::new(file).exists()
+            };
+            for log in [
+                sandbox.path("state/postman/deliveries.jsonl"),
+                last.with_file_name("deliveries.jsonl"),
+            ] {
+                edit_log(&log, |line| {
+                    if gone(line) {
+                        line.as_object_mut().expect("a line").remove("from");
+                    }
+                });
+            }
+        }
+        let mut letter = sandbox.letter("r2-review", "adrian", "ready", "Done.");
+        if name == "earlier review" {
+            let later = letter.with_file_name("pr-7-2026-12-16-r2-review.md");
+            fs::rename(&letter, &later).expect("its date");
+            letter = later;
+        }
+        let send = |session: &[&str]| {
+            let path = letter.to_string_lossy();
+            let sent = sandbox.postman(&[&["send", &*path], session].concat());
+            assert!({ sent }.status().is_ok_and(|status| status.success()));
+        };
+        if name == "sent" {
+            send(&[]);
+        }
+        sandbox.look();
+        if name == "earlier" || name == "earlier sent" {
+            assert_eq!(sandbox.queue(), [pair("r2-review", "unread")]);
+            assert!(sandbox.typed().is_empty());
+            // Without a session it goes to the last one that is known.
+            send(if name == "earlier" { &[SECOND] } else { &[] });
+        }
+        let to = match name {
+            "signed" | "sent" | "earlier" => SECOND,
+            "earlier moved" | "earlier first" | "earlier review" => SECOND,
+            _ => AUTHOR,
+        };
+        assert!(sandbox.queue().is_empty(), "{name}: {:?}", sandbox.queue());
+        let sentence = sandbox.merge_sentence(2, &letter).replace(AUTHOR, to);
+        assert_eq!(sandbox.typed(), [sentence], "{name}");
+    }
+}
+
+/// The log of a task folder may come with the folder while GitHub is asked, and tell of a later
+/// letter.
+#[test]
+fn a_log_that_comes_meanwhile_is_read_before_the_next_step() {
+    // The log comes with its folder, or into the one the letter lies in.
+    for name in ["folder", "beside", "before the comment", "git"] {
+        let sandbox = Sandbox::new(&format!("log-meanwhile-{}", name.replace(' ', "-")));
+        let folder = sandbox.path("repo/_docs/tasks/2026-12-16-more");
+        fs::create_dir_all(&folder).expect("another folder");
+        sandbox.say_ends_with(3);
+        let second = sandbox.file_in(&folder, "r2-review", "adrian", "stop", "Wait.");
+        let sent = sandbox.postman(&["send", &second.to_string_lossy()]);
+        assert!(!{ sent }.status().is_ok_and(|status| status.success()));
+        fs::remove_file(&second).expect("the later letter");
+        for file in ["deliveries.jsonl", "queue.json"] {
+            fs::remove_file(sandbox.path("state/postman").join(file)).expect("the state");
+        }
+        sandbox.say_ends_with(0);
+        if name == "git" {
+            // It is asked about the clone the author works in after all logs have been read.
+            let there = sandbox.repository("there", "https://github.com/me/repo");
+            let record = json!({"where": "zellij:main#35", "cwd": there});
+            sandbox.session("claude", SECOND, &record);
+            let written = unix_now() - 60;
+            sandbox.turn("claude", SECOND, written - 100, written + 10);
+            sandbox.letter("r1-request", "fathom", "", "Please review.");
+            sandbox.look();
+        }
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        let log = letter.with_file_name("deliveries.jsonl");
+        let comes = match name {
+            "folder" | "git" => {
+                fs::rename(&folder, sandbox.path("aside")).expect("the folder");
+                format!("mv aside '{}'\n", folder.display())
+            }
+            _ => {
+                let there = folder.join("deliveries.jsonl");
+                fs::rename(there, sandbox.path("aside")).expect("the log");
+                // What the postman has written there meanwhile stays.
+                format!(
+                    "[ ! -e '{0}' ] || cat '{0}' >>aside; mv aside '{0}'\n",
+                    log.display()
+                )
+            }
+        };
+        match name {
+            // The postman writes to it right after that.
+            "before the comment" => sandbox.at_view(2, &comes),
+            "git" => {
+                fs::write(sandbox.path("with-git"), &comes).expect("what happens");
+                sandbox.at_view(3, "mv with-git git-meanwhile-there\n");
+            }
+            _ => sandbox.at_view(3, &comes),
+        }
+        let tried = sandbox.typed().len();
+        sandbox.look();
+        assert!(!sandbox.path("aside").exists(), "{name}");
+        assert_eq!(sandbox.queue(), [pair("r1-review", "changed")], "{name}");
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}");
+        assert_eq!(sandbox.typed().len(), tried, "{name}");
+        let last = sandbox.steps().pop();
+        assert_eq!(last.as_deref(), Some("closed:overtaken"), "{name}");
+    }
+}
+
+/// A log in a task folder without letters may tell of a later one, too, so one that cannot be read
+/// holds back what lies in the other folders.
+#[test]
+fn a_log_without_letters_that_cannot_be_read_holds_the_others() {
+    let sandbox = Sandbox::new("log-without");
+    let now = unix_now();
+    let folder = sandbox.path("repo/_docs/tasks/2026-12-16-more");
+    fs::create_dir_all(&folder).expect("another folder");
+    let log = folder.join("deliveries.jsonl");
+    fs::write(&log, "{\"n\":1}\n").expect("no log");
+    let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    for at in [now, now + 700, now + 1400] {
+        sandbox.run_at(at, &["run", "--once"]);
+        assert_eq!(sandbox.queue(), [pair("r1-review", "unread")]);
+    }
+    assert!(sandbox.typed().is_empty());
+    let notes = sandbox.notes(1);
+    assert!(
+        notes.len() == 1 && notes[0].contains("deliveries.jsonl") && notes[0].contains("line 1"),
+        "{notes:?}"
+    );
+    fs::write(&log, "").expect("a log");
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    assert_eq!(sandbox.typed(), [sandbox.merge_sentence(1, &letter)]);
+}
+
 /// The next review may come into a mailbox that was not there when the look began, whenever GitHub is
 /// asked. An instruction to merge must not go out after it.
 #[test]
@@ -2010,7 +2487,11 @@ fn a_review_is_overtaken_by_one_that_cannot_be_read() {
         }
         let first = sandbox.letter("r1-review", "adrian", "ready", "Done.");
         sandbox.look();
-        assert!(sandbox.queue().is_empty(), "{name}");
+        let queue = match name {
+            "half" => vec![pair("r2-review", "writing")],
+            _ => Vec::new(),
+        };
+        assert_eq!(sandbox.queue(), queue, "{name}");
         assert_eq!(sandbox.comments().len(), 1, "{name}");
         let typed = match name {
             "dropped" => vec![sandbox.merge_sentence(1, &first)],
@@ -2061,7 +2542,8 @@ fn what_cannot_be_opened_holds_back_what_came_before() {
         } else if name != "beside" {
             fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).expect("permissions");
         }
-        let now = unix_now();
+        // The link is new, and has to settle.
+        let now = unix_now() + 10;
         let queue = match name {
             "file" => vec![pair("r2-review", "unread")],
             "link" | "beside" => Vec::new(),
@@ -2548,7 +3030,7 @@ fn the_last_word_of_the_owner_counts() {
 #[test]
 fn the_last_word_of_the_owner_counts_in_whatever_mailbox() {
     for name in [
-        "later", "version", "earlier", "gone", "lost", "numbers", "dropped", "again",
+        "later", "version", "earlier", "gone", "lost", "alone", "numbers", "dropped", "again",
     ] {
         let sandbox = Sandbox::new(&format!("last-word-there-{name}"));
         sandbox.pull_in("former/repo");
@@ -2588,6 +3070,10 @@ fn the_last_word_of_the_owner_counts_in_whatever_mailbox() {
         match name {
             "gone" => fs::remove_dir_all(&mailbox).expect("the folder"),
             "lost" => fs::remove_file(&state).expect("the log"),
+            "alone" => {
+                fs::remove_file(&state).expect("the log");
+                fs::remove_file(&second).expect("the letter");
+            }
             "dropped" => drop_second(),
             // An earlier postman numbered the lines of each letter by themselves.
             "numbers" => {
@@ -2609,7 +3095,7 @@ fn the_last_word_of_the_owner_counts_in_whatever_mailbox() {
         sandbox.look();
         assert!(sandbox.queue().is_empty(), "{name}: {:?}", sandbox.queue());
         let expected = match name {
-            "gone" => Vec::new(),
+            "gone" | "alone" => Vec::new(),
             "dropped" => vec![sandbox.merge_sentence(1, &first)],
             "earlier" => vec![
                 sandbox.sentence(round, &second),
@@ -2634,7 +3120,7 @@ fn the_last_word_of_the_owner_counts_in_whatever_mailbox() {
 /// What the owner has sent for another pull request, or sends once more, takes nothing back.
 #[test]
 fn the_last_word_of_the_owner_is_about_one_pull_request() {
-    for name in ["other", "once more", "silent"] {
+    for name in ["other", "same", "once more", "silent"] {
         let sandbox = Sandbox::new(&format!("word-{}", name.replace(' ', "-")));
         sandbox.pull_in("you/repo");
         let top = sandbox.repository("there", "https://github.com/you/repo");
@@ -2649,6 +3135,10 @@ fn the_last_word_of_the_owner_is_about_one_pull_request() {
         };
         if name == "silent" {
             fs::write(&fails, "").expect("switch");
+        }
+        if name == "same" {
+            // One of this pull request that is the same to the last byte.
+            sandbox.letter("r2-review", "adrian", "stop", "Wait.");
         }
         sandbox.say_ends_with(3);
         let send = |letter: &Path| {
@@ -2682,7 +3172,10 @@ fn the_last_word_of_the_owner_is_about_one_pull_request() {
         assert_eq!(is_typed, name != "silent", "{name}: {typed:?}");
         assert!(typed.contains(&sandbox.sentence(2, &second)), "{name}");
         if name == "silent" {
-            assert_eq!(sandbox.queue(), [pair("r1-review", "addresses")]);
+            // GitHub has told since that it was the same.
+            assert!(sandbox.queue().is_empty());
+            let last = sandbox.steps().pop();
+            assert_eq!(last.as_deref(), Some("closed:overtaken"));
         }
     }
 }
@@ -2720,6 +3213,323 @@ fn the_last_word_of_the_owner_holds_once_the_address_leads_back() {
         sandbox.look();
         assert_eq!(sandbox.typed()[tried..], expected, "{is_overruled}");
         assert!(sandbox.queue().is_empty(), "{is_overruled}");
+    }
+}
+
+/// What the owner drops while its address leads to another pull request is dropped there, and takes
+/// back nothing they have sent for this one.
+#[test]
+fn a_letter_dropped_at_another_pull_request_still_counts_at_its_own() {
+    for name in [
+        "sent",
+        "in silence",
+        "in silence here",
+        "in silence at home",
+        "in silence and gone",
+        "in silence of git",
+        "in silence by another name",
+        "waits",
+        "beside",
+    ] {
+        let sandbox = Sandbox::new(&format!("dropped-there-{}", name.replace(' ', "-")));
+        sandbox.pull_in("you/repo");
+        let address = match name {
+            // Nor has it a commit in common with the project.
+            "in silence by another name" => "former/other",
+            _ => "former/repo",
+        };
+        sandbox.pull_in(address);
+        let now = sandbox.path(&format!("github/{address}.now"));
+        fs::write(&now, "me/repo").expect("the same pull request");
+        let top = sandbox.repository("there", &format!("https://github.com/{address}"));
+        let mailbox = top.join("_docs/tasks/2026-12-14-task");
+        fs::create_dir_all(&mailbox).expect("mailbox");
+        sandbox.was_in("there");
+        sandbox.say_ends_with(3);
+        let run = |what: &str, letter: &Path| {
+            let done = sandbox.postman(&[what, &letter.to_string_lossy()]);
+            { done }.status().is_ok_and(|status| status.success())
+        };
+        if name == "sent" || name.starts_with("in silence") {
+            let first = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+            let second = match name {
+                "in silence at home" | "in silence of git" => {
+                    sandbox.letter("r2-review", "adrian", "stop", "Wait.")
+                }
+                _ => sandbox.file_in(&mailbox, "r2-review", "adrian", "stop", "Wait."),
+            };
+            assert!(!run("send", &first) && !run("send", &second));
+            if ["sent", "in silence", "in silence by another name"].contains(&name) {
+                fs::remove_file(&now).expect("another pull request");
+            }
+            let (fails, config) = (sandbox.path("gh-fails"), sandbox.path("repo/.git/config"));
+            let settings = fs::read_to_string(&config).expect("settings of git");
+            match name {
+                "sent" => {}
+                // Nor is the address known.
+                "in silence of git" => fs::write(&config, "[remote").expect("settings of git"),
+                // Where the address leads is known only after that.
+                _ => fs::write(&fails, "").expect("switch"),
+            }
+            assert!(run("drop", &second));
+            let _ = fs::remove_file(&fails);
+            fs::write(&config, settings).expect("settings of git");
+            if name == "in silence and gone" {
+                fs::rename(&top, sandbox.path("aside")).expect("the clone");
+            }
+            sandbox.say_ends_with(0);
+            let tried = sandbox.typed().len();
+            sandbox.look();
+            sandbox.look();
+            if ["in silence here", "in silence at home", "in silence of git"].contains(&name) {
+                // It leads to the pull request of the letters all the same.
+                assert!(sandbox.queue().is_empty(), "{name}: {:?}", sandbox.queue());
+                let expected = [sandbox.merge_sentence(1, &first)];
+                assert_eq!(sandbox.typed()[tried..], expected, "{name}");
+                continue;
+            }
+            assert_eq!(sandbox.typed().len(), tried, "{name}");
+            if name != "sent" {
+                // Nobody knows which one the owner meant, so they say it once more.
+                assert_eq!(sandbox.queue(), [pair("r1-review", "newer")]);
+                assert!(run("send", &first));
+                let expected = [sandbox.merge_sentence(1, &first)];
+                assert_eq!(sandbox.typed()[tried..], expected);
+                continue;
+            }
+            let last = sandbox.steps().pop();
+            assert_eq!(last.as_deref(), Some("closed:overtaken"));
+            continue;
+        }
+        let first = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.look();
+        let (second, why) = if name == "waits" {
+            // Both lie in the project, and its address leads back.
+            let second = sandbox.letter("r2-review", "adrian", "stop", "Wait.");
+            fs::create_dir_all(sandbox.path("github/me")).expect("the owner");
+            let here = sandbox.path("github/me/repo.now");
+            fs::write(&here, "you/repo").expect("another pull request");
+            assert!(run("drop", &second));
+            fs::remove_file(&here).expect("the pull request of the letters");
+            (second, "newer")
+        } else {
+            // The address of its mailbox leads to the same one only after that.
+            fs::remove_file(&now).expect("another pull request");
+            let second = sandbox.file_in(&mailbox, "r2-review", "adrian", "stop", "Wait.");
+            assert!(run("drop", &second));
+            fs::write(&now, "me/repo").expect("the same pull request");
+            (second, "addresses")
+        };
+        sandbox.say_ends_with(0);
+        let tried = sandbox.typed().len();
+        for _ in 0..2 {
+            sandbox.look();
+            assert_eq!(sandbox.queue(), [pair("r1-review", why)]);
+        }
+        assert_eq!(sandbox.typed().len(), tried);
+        assert!(run("drop", &second));
+        sandbox.look();
+        assert!(sandbox.queue().is_empty());
+        assert_eq!(
+            sandbox.typed()[tried..],
+            [sandbox.merge_sentence(1, &first)]
+        );
+    }
+}
+
+/// The later letter went out by itself and was dropped while GitHub was silent, and the earlier one
+/// comes only now. The drop counts if the address of the mailbox leads to its pull request.
+#[test]
+fn a_letter_dropped_in_silence_is_in_doubt_once_its_address_leads_elsewhere() {
+    for name in ["here", "elsewhere"] {
+        let sandbox = Sandbox::new(&format!("dropped-silent-{name}"));
+        sandbox.pull_in("former/repo");
+        let now = sandbox.path("github/former/repo.now");
+        fs::write(&now, "me/repo").expect("the same pull request");
+        let top = sandbox.repository("there", "https://github.com/former/repo");
+        let mailbox = top.join("_docs/tasks/2026-12-14-task");
+        fs::create_dir_all(&mailbox).expect("mailbox");
+        sandbox.was_in("there");
+        let second = sandbox.file_in(&mailbox, "r2-review", "adrian", "stop", "Wait.");
+        sandbox.look();
+        assert_eq!((sandbox.comments().len(), sandbox.notes(1).len()), (1, 1));
+        fs::write(sandbox.path("gh-fails"), "").expect("switch");
+        let done = sandbox.postman(&["drop", &second.to_string_lossy()]);
+        assert!({ done }.status().is_ok_and(|status| status.success()));
+        fs::remove_file(sandbox.path("gh-fails")).expect("switch");
+        fs::remove_file(&second).expect("the later letter");
+        if name == "elsewhere" {
+            fs::remove_file(&now).expect("another pull request");
+        }
+        let first = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.look();
+        if name == "elsewhere" {
+            assert_eq!(sandbox.queue(), [pair("r1-review", "newer")]);
+            assert!(sandbox.typed().is_empty());
+        } else {
+            assert!(sandbox.queue().is_empty(), "{:?}", sandbox.queue());
+            assert_eq!(sandbox.typed(), [sandbox.merge_sentence(1, &first)]);
+        }
+    }
+}
+
+/// The owner has sent two letters, and GitHub was silent about the mailbox of the later one, which is
+/// gone since. Nobody knows whether it was of the same pull request.
+#[test]
+fn the_last_word_of_the_owner_is_in_doubt_when_github_was_silent() {
+    for name in [
+        "gone",
+        "elsewhere",
+        "another",
+        "not sent",
+        "no clone",
+        "another address",
+        "led here",
+    ] {
+        let sandbox = Sandbox::new(&format!("word-doubt-{}", name.replace(' ', "-")));
+        sandbox.pull_in("former/repo");
+        sandbox.pull_in("former/other");
+        let fails = sandbox.path("github/former/repo.fails");
+        for address in ["repo", "other"] {
+            let fails = sandbox.path(&format!("github/former/{address}.fails"));
+            fs::write(fails, "").expect("switch");
+        }
+        // What has no commit in common with the project is another repository.
+        let origin = match name {
+            "another" => "https://github.com/former/other",
+            _ => "https://github.com/former/repo",
+        };
+        let top = sandbox.repository("there", origin);
+        let mailbox = top.join("_docs/tasks/2026-12-14-task");
+        fs::create_dir_all(&mailbox).expect("mailbox");
+        sandbox.was_in("there");
+        let first = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        let second = sandbox.file_in(&mailbox, "r2-review", "adrian", "stop", "Wait.");
+        // It keeps the mailbox there.
+        let request = sandbox.file_in(&mailbox, "r1-request", "fathom", "", "Please review.");
+        age_to(&request, sandbox.start - 100);
+        let now = sandbox.path("github/former/repo.now");
+        if name == "led here" {
+            // Its address has led to the pull request of the first one, and the log knows.
+            fs::write(&now, "me/repo").expect("the same pull request");
+            let done = sandbox.postman(&["drop", &request.to_string_lossy()]);
+            assert!({ done }.status().is_ok_and(|status| status.success()));
+            fs::remove_file(&now).expect("another pull request");
+        }
+        sandbox.say_ends_with(3);
+        let send = |letter: &Path| {
+            let sent = sandbox.postman(&["send", &letter.to_string_lossy(), AUTHOR]);
+            { sent }.status().is_ok_and(|status| status.success())
+        };
+        if name == "not sent" {
+            // It waits by itself.
+            fs::rename(&second, sandbox.path("aside")).expect("not there yet");
+            sandbox.look();
+            fs::rename(sandbox.path("aside"), &second).expect("the later letter");
+        } else {
+            assert!(!send(&first));
+        }
+        assert!(!send(&second));
+        fs::remove_file(&second).expect("the later letter");
+        if name == "no clone" {
+            fs::rename(&top, sandbox.path("aside")).expect("the clone");
+        }
+        if name == "another address" {
+            // That one tells nothing of where the former led.
+            sandbox.pull_in("you/repo");
+            sandbox.leads_to("there", "https://github.com/you/repo");
+        }
+        sandbox.say_ends_with(0);
+        let tried = sandbox.typed().len();
+        if name != "another" {
+            sandbox.look();
+            assert_eq!(sandbox.queue(), [pair("r1-review", "newer")], "{name}");
+            fs::remove_file(&fails).expect("switch");
+            if name == "gone" {
+                fs::write(&now, "me/repo").expect("the same pull request");
+            }
+            sandbox.look();
+        }
+        if ["gone", "no clone", "another address", "led here"].contains(&name) {
+            let why = if name == "gone" { "addresses" } else { "newer" };
+            assert_eq!(sandbox.queue(), [pair("r1-review", why)]);
+            assert_eq!(sandbox.typed().len(), tried);
+            // They say it once more.
+            assert!(send(&first));
+        }
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}: {:?}", sandbox.queue());
+        let expected = [sandbox.merge_sentence(1, &first)];
+        assert_eq!(sandbox.typed()[tried..], expected, "{name}");
+    }
+}
+
+/// A later letter went out, and its file is gone since. It is on the pull request all the same, so the
+/// earlier one goes to nobody.
+#[test]
+fn a_letter_is_overtaken_by_one_the_log_alone_tells_of() {
+    for name in [
+        "posted",
+        "dropped",
+        "sent past",
+        "written anew",
+        "dropped anew",
+        "other number",
+    ] {
+        let sandbox = Sandbox::new(&format!("log-alone-{}", name.replace(' ', "-")));
+        sandbox.say_ends_with(3);
+        let first = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.look();
+        assert_eq!(sandbox.queue(), [pair("r1-review", "focus")], "{name}");
+        let run = |what: &str, letter: &Path| {
+            let done = sandbox.postman(&[what, &letter.to_string_lossy()]);
+            { done }.status().is_ok_and(|status| status.success())
+        };
+        let mut second = sandbox.letter("r2-review", "adrian", "stop", "Wait.");
+        if name == "other number" {
+            let there = second.with_file_name("pr-8-2026-12-15-r2-review.md");
+            let text = fs::read_to_string(&second).expect("the letter");
+            fs::remove_file(&second).expect("the letter");
+            fs::write(&there, text.replace("pr: 7", "pr: 8")).expect("the letter");
+            age_to(&there, unix_now() - 60);
+            // It went out as the stand-in cannot tell.
+            let line = json!({"n": 90, "ts": 1, "project": "github.com/me/repo",
+                              "letter": there, "sha256": "8", "pull": "PR_me/repo",
+                              "step": "posted", "detail": "sent"});
+            let log = sandbox.path("state/postman/deliveries.jsonl");
+            let known = fs::read_to_string(&log).expect("the log");
+            fs::write(&log, format!("{known}{line}\n")).expect("the log");
+            second = there;
+        } else {
+            // The pane is in focus, so it is posted and goes to nobody.
+            assert!(!run("send", &second), "{name}");
+        }
+        match name {
+            "dropped" => assert!(run("drop", &second)),
+            "sent past" => assert!(!run("send", &first)),
+            _ => {}
+        }
+        fs::remove_file(&second).expect("the later letter");
+        if name == "written anew" {
+            sandbox.letter("r2-review", "adrian", "ready", "Done, after all.");
+        }
+        if name == "dropped anew" {
+            let anew = sandbox.letter("r2-review", "adrian", "changes", "Please fix F1.");
+            assert!(run("drop", &anew));
+        }
+        sandbox.say_ends_with(0);
+        let tried = sandbox.typed().len();
+        sandbox.look();
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}: {:?}", sandbox.queue());
+        let expected = match name {
+            "posted" | "written anew" => vec![],
+            _ => vec![sandbox.merge_sentence(1, &first)],
+        };
+        assert_eq!(sandbox.typed()[tried..], expected, "{name}");
+        let steps = sandbox.steps();
+        let is_overtaken = steps.iter().any(|step| step == "closed:overtaken");
+        assert_eq!(is_overtaken, expected.is_empty(), "{name}: {steps:?}");
     }
 }
 
@@ -3217,6 +4027,62 @@ fn a_letter_where_a_clone_leads_now_is_no_copy() {
             "{comments:?}"
         );
     }
+    assert_eq!(sandbox.comments().len(), 2);
+}
+
+/// GitHub does not answer when it is asked about the file. What it told before does not make that a
+/// copy, and the letter goes out once GitHub tells.
+#[test]
+fn a_letter_where_github_was_silent_is_no_copy() {
+    silent_is_no_copy("former");
+}
+
+/// The same when its mailbox is looked into after that of the letter it is the same as.
+#[test]
+fn a_letter_where_github_was_silent_is_no_copy_of_one_seen_before() {
+    silent_is_no_copy("you");
+}
+
+/// Puts a letter that is the same into the mailbox of `owner`, whose repository has led to the pull
+/// request of the letters till then.
+fn silent_is_no_copy(owner: &str) {
+    let sandbox = Sandbox::new(&format!("no-copy-silent-{owner}"));
+    let there = format!("{owner}/repo");
+    sandbox.pull_in(&there);
+    let now = sandbox.path(&format!("github/{there}.now"));
+    fs::write(&now, "me/repo").expect("the same pull request");
+    let top = sandbox.repository("there", &format!("https://github.com/{there}"));
+    let mailbox = top.join("_docs/tasks/2026-12-14-task");
+    fs::create_dir_all(&mailbox).expect("mailbox");
+    sandbox.was_in("there");
+    let first = sandbox.letter("r1-review", "adrian", "changes", "Please fix F1.");
+    let second = sandbox.letter("r2-review", "adrian", "ready", "Done.");
+    let _running = Running(sandbox.postman(&["run"]).spawn().expect("postman"));
+    sandbox.until(|| sandbox.typed().len() == 1 && sandbox.queue().is_empty());
+    let put = |letter: &Path| {
+        let copy = mailbox.join(letter.file_name().expect("name"));
+        fs::copy(letter, sandbox.path("aside")).expect("a copy");
+        age_to(&sandbox.path("aside"), unix_now() - 20);
+        fs::rename(sandbox.path("aside"), &copy).expect("a copy");
+    };
+    put(&first);
+    let log = || fs::read_to_string(mailbox.join("deliveries.jsonl")).unwrap_or_default();
+    sandbox.until(|| !log().is_empty());
+    let fails = sandbox.path(&format!("github/{there}.fails"));
+    fs::write(&fails, "").expect("switch");
+    fs::remove_file(&now).expect("another pull request");
+    put(&second);
+    sandbox.until(|| sandbox.queue() == [pair("r2-review", "github")]);
+    let known = [&first, &second].map(|it| it.to_string_lossy().into_owned());
+    let is_copy = |of: &str| log().contains(&format!("\"detail\":\"{of}\""));
+    assert!(is_copy(&known[0]) && !is_copy(&known[1]), "{}", log());
+    fs::remove_file(&fails).expect("switch");
+    sandbox.until(|| !sandbox.comments_in(&there).is_empty());
+    let comments = sandbox.comments_in(&there);
+    assert!(
+        comments.len() == 1 && comments[0].starts_with("**Review r2 "),
+        "{comments:?}"
+    );
     assert_eq!(sandbox.comments().len(), 2);
 }
 
@@ -4005,7 +4871,8 @@ fn a_file_still_being_written_is_not_read() {
     let letter = sandbox.letter("r1-review", "adrian", "changes", "Please fi");
     age_to(&letter, unix_now() - 1);
     assert_eq!(sandbox.look(), "");
-    assert!(sandbox.queue().is_empty() && sandbox.comments().is_empty());
+    assert!(sandbox.comments().is_empty() && sandbox.steps().is_empty());
+    assert_eq!(sandbox.queue(), [pair("r1-review", "writing")]);
 }
 
 // b) Five rounds.
@@ -4551,6 +5418,94 @@ fn a_letter_that_waits_is_not_lost_with_what_led_to_it() {
     }
 }
 
+/// The owner sends a letter that has to wait, and the only session that led to it is gone before the
+/// postman looks again. The queue has it since the command, and the log tells of it as well.
+#[test]
+fn a_letter_the_owner_has_sent_is_not_lost_before_the_next_look() {
+    for name in ["queue", "log", "gone"] {
+        let sandbox = Sandbox::new(&format!("sent-and-lost-{name}"));
+        let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+        sandbox.say_ends_with(3);
+        let now = unix_now();
+        let since = || {
+            let queue: Value =
+                serde_json::from_str(&sandbox.read("state/postman/queue.json")).expect("the queue");
+            queue[0]["since"].clone()
+        };
+        for at in [now, now + 100] {
+            let sent = sandbox.run_at(at, &["send", &letter.to_string_lossy(), AUTHOR]);
+            assert!(!sent.status.success());
+            assert_eq!(sandbox.queue(), [pair("r1-review", "focus")], "{name}");
+            // It waits for as long as it did.
+            assert_eq!(since(), json!(now), "{name}");
+        }
+        if name == "log" {
+            // The command was killed before it could tell.
+            fs::remove_file(sandbox.path("state/postman/queue.json")).expect("the queue");
+        }
+        let record = sandbox.path(&format!("state/sessions/claude-{AUTHOR}.json"));
+        fs::remove_file(record).expect("the record");
+        sandbox.say_ends_with(0);
+        if name == "gone" {
+            fs::remove_file(&letter).expect("the letter");
+        }
+        sandbox.look();
+        assert!(sandbox.queue().is_empty(), "{name}");
+        if name != "gone" {
+            let notes = sandbox.notes(1);
+            assert!(
+                notes.len() == 1 && notes[0].contains("the session you chose"),
+                "{name}: {notes:?}"
+            );
+        }
+        assert_eq!(sandbox.typed().len(), 2, "{name}");
+        // What has ended, or is gone, leads to its project no more.
+        sandbox.letter("r2-review", "adrian", "stop", "Wait.");
+        sandbox.look();
+        assert_eq!(sandbox.comments().len(), 1, "{name}");
+    }
+}
+
+/// A letter is seen before its file has settled, and the only session that led to it is gone right
+/// after that.
+#[test]
+fn a_letter_that_has_just_come_is_not_lost() {
+    let sandbox = Sandbox::new("just-come");
+    let now = unix_now();
+    // One from before the first start, and one that is done, do not wait.
+    let old = sandbox.letter("r1-request", "fathom", "", "Please review.");
+    age_to(&old, sandbox.start - 100);
+    let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    age_to(&letter, now - 2);
+    sandbox.run_at(now, &["run", "--once"]);
+    assert_eq!(sandbox.queue(), [pair("r1-review", "writing")]);
+    assert!(sandbox.comments().is_empty());
+    let record = sandbox.path(&format!("state/sessions/claude-{AUTHOR}.json"));
+    fs::remove_file(record).expect("the record");
+    sandbox.run_at(now + 10, &["run", "--once"]);
+    assert!(sandbox.queue().is_empty());
+    assert_eq!(sandbox.comments().len(), 1);
+    let notes = sandbox.notes(1);
+    assert!(
+        notes.len() == 1 && notes[0].contains("no author to wake"),
+        "{notes:?}"
+    );
+    // Nor does a copy of that one, or what was there right before the first start.
+    let mailbox = sandbox.clone_with_mailbox("a-clone");
+    sandbox.was_in("a-clone");
+    let copy = mailbox.join(letter.file_name().expect("name"));
+    fs::copy(&letter, &copy).expect("a copy");
+    age_to(&copy, now + 18);
+    sandbox.run_at(now + 20, &["run", "--once"]);
+    assert!(sandbox.queue().is_empty(), "{:?}", sandbox.queue());
+    drop(sandbox);
+    let sandbox = Sandbox::unstarted("just-before");
+    let letter = sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    age_to(&letter, now - 2);
+    sandbox.run_at(now, &["run", "--once"]);
+    assert!(sandbox.queue().is_empty(), "{:?}", sandbox.queue());
+}
+
 /// The same while its file has just been touched or written anew, and is not read yet, or cannot be
 /// read: only the queue tells where it lies.
 #[test]
@@ -4756,6 +5711,52 @@ fn a_pause_in_the_middle_of_a_look_stops_the_next_step() {
     assert_eq!(sandbox.typed().len(), 1);
     let notes = sandbox.notes(1);
     assert!(notes.len() == 1 && notes[0].contains("unsent"), "{notes:?}");
+}
+
+/// A letter that has nothing left to be done ends after the pause.
+#[test]
+fn a_pause_in_the_middle_of_a_look_ends_nothing() {
+    let sandbox = Sandbox::new("pause-ends");
+    sandbox.letter("r1-review", "adrian", "ready", "Done.");
+    sandbox.say_ends_with(3);
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "focus")]);
+    sandbox.pull("MERGED");
+    let closed = |step: &String| step.starts_with("closed:");
+    // Which pull request it is, and what has become of it.
+    sandbox.at_view(2, ": >state/postman/paused\n");
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-review", "paused")]);
+    assert!(!sandbox.steps().iter().any(closed));
+    let resumed = sandbox.postman(&["resume"]).status().expect("postman");
+    assert!(resumed.success());
+    sandbox.look();
+    assert!(sandbox.queue().is_empty());
+    let last = sandbox.steps().pop();
+    assert_eq!(last.as_deref(), Some("closed:pull request closed"));
+
+    // Nor does the version the owner has not chosen.
+    drop(sandbox);
+    let sandbox = Sandbox::new("pause-versions");
+    let letter = sandbox.letter("r1-request", "fathom", "", "Please review.");
+    let drafts = sandbox.path("repo/_docs/tasks/2026-12-01-drafts");
+    fs::create_dir_all(&drafts).expect("another folder");
+    sandbox.file_in(&drafts, "r1-request", "fathom", "", "Please wait.");
+    sandbox.look();
+    let waits = pair("r1-request", "versions");
+    assert_eq!(sandbox.queue(), [waits.clone(), waits]);
+    let _ = sandbox
+        .postman(&["send", &letter.to_string_lossy()])
+        .status();
+    sandbox.at_view(2, ": >state/postman/paused\n");
+    sandbox.look();
+    assert_eq!(sandbox.queue(), [pair("r1-request", "paused")]);
+    let log = || sandbox.read("state/postman/deliveries.jsonl");
+    assert!(!log().contains("not chosen"));
+    let resumed = sandbox.postman(&["resume"]).status().expect("postman");
+    assert!(resumed.success());
+    sandbox.look();
+    assert!(sandbox.queue().is_empty() && log().contains("not chosen"));
 }
 
 /// The same when there is nothing to tell but that the letter waits.

@@ -15,6 +15,8 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
+use crate::ledger;
+
 /// Where the task folders of a working copy are.
 pub const MAILBOX: &str = "_docs/tasks";
 
@@ -346,6 +348,9 @@ pub struct Mail {
     pub letters: Vec<Found>,
     /// The directories that cannot be looked into.
     pub shut: Vec<Shut>,
+    /// The delivery logs, each with the root of the working copy it is in. There may be one without
+    /// any letter beside it.
+    pub logs: Vec<(PathBuf, PathBuf)>,
 }
 
 /// What lies in the mailboxes of the working copies `tops`. Only plain files right in a task folder
@@ -373,6 +378,10 @@ pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Mail {
             files.push((folder, is_link));
         }
         for (path, is_behind_link) in files {
+            if path.file_name().is_some_and(|name| name == ledger::FILE) {
+                mail.logs.push((top.clone(), path));
+                continue;
+            }
             if is_behind_link || path.is_symlink() {
                 links.push((top, path));
                 continue;

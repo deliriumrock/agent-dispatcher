@@ -40,6 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use disp::agents;
 use disp::board::{self, Board, Row};
 use disp::config::{self, Paths};
+use disp::detect::base_name;
 use disp::handover;
 use disp::model::{Session, Status, View};
 use disp::running;
@@ -286,8 +287,9 @@ impl Wait {
 struct Around {
     /// What is known of its repository.
     standing: Standing,
-    /// The letters of its pull request.
-    letters: BTreeSet<File>,
+    /// The letters of its pull request, each with when it was written: that tells which one is the
+    /// last.
+    letters: BTreeSet<(File, SystemTime)>,
     /// The mailboxes of other addresses that may be about the same pull request, each with its
     /// letters of this number ([`known_as`]) and the directories that cannot be looked into: GitHub
     /// tells whether they are.
@@ -295,6 +297,8 @@ struct Around {
     /// What may belong to the same pull request and lies in other mailboxes, or cannot be looked
     /// into.
     beside: BTreeMap<File, Beside>,
+    /// How often the log of a task folder has told something ([`Ledger::read_beside`]).
+    logs: usize,
 }
 
 /// Where `gh` is run for a mailbox, and its address.
@@ -310,6 +314,36 @@ struct Beside {
     letter: Option<(Name, SystemTime)>,
     /// The address of that mailbox, if it has a single one.
     at: Option<String>,
+}
+
+/// A letter of a pull request, as its file tells, or the log alone.
+struct Signed {
+    name: Name,
+    path: PathBuf,
+    written: SystemTime,
+    /// Who has signed it; empty when nobody knows.
+    from: String,
+    /// Whether the owner has decided past it.
+    is_past: bool,
+    /// The line of the log that tells that they have dropped it, if nobody knows for which pull
+    /// request.
+    dropped: Option<Entry>,
+}
+
+impl Signed {
+    /// Where it stands among the letters of its pull request.
+    fn rank(&self) -> Rank<'_> {
+        letter::rank(self.name, self.written, &self.path)
+    }
+}
+
+/// A file that holds the same as a letter.
+struct Twin<'a> {
+    found: &'a Found,
+    /// Whether it is known to be a copy of it. Else nobody knows whether it is.
+    is_copy: bool,
+    /// The address of its mailbox, if it has a single one.
+    at: Option<&'a str>,
 }
 
 /// What disp knows of the sessions at one moment.
@@ -371,6 +405,15 @@ impl Records {
         is_same && self.unread == before.unread && { before.journal.get() }
             .is_none_or(|events| events == self.events())
     }
+}
+
+/// At which pull request the owner did not want a letter carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dropped {
+    /// At the one it is about now.
+    Here,
+    /// At another one, where its address led then.
+    Elsewhere,
 }
 
 /// A letter and all that is known about it while its steps are taken.
@@ -437,6 +480,16 @@ impl Case<'_> {
         }
     }
 
+    /// The letter as it stands in the queue.
+    fn waiting(&self, wait: &Wait, since: i64) -> Waiting {
+        waiting(self.found, &self.project.name, wait, since)
+    }
+
+    /// Whether GitHub does not tell now which pull request the address leads to.
+    fn is_untold(&self) -> bool {
+        matches!(self.project.standing, Standing::At(_)) && self.pull.is_empty()
+    }
+
     /// The files with this very letter.
     fn copies(&self) -> impl Iterator<Item = &Found> {
         let found = self.found;
@@ -465,8 +518,22 @@ type Number = (String, u64);
 /// A file, and the digest of what was in it.
 type File = (PathBuf, String);
 
-/// What lay in mailboxes: the files, and the directories that could not be looked into.
-type Glance = (BTreeSet<File>, BTreeSet<Shut>);
+/// What lay in mailboxes: the files, each with its time, and what could not be looked into.
+type Glance = (BTreeSet<(File, SystemTime)>, BTreeSet<Shut>);
+
+/// Why the postman has not done what the owner asked for.
+enum Halt {
+    /// The letter waits now.
+    Waits(Wait),
+    /// Nothing more comes of it. The reason for a person.
+    Ends(String),
+}
+
+impl From<Wait> for Halt {
+    fn from(wait: Wait) -> Halt {
+        Halt::Waits(wait)
+    }
+}
 
 /// Carries letters.
 pub struct Carrier {
@@ -570,7 +637,7 @@ impl Carrier {
         let boxes = self.boxes(&records.rows);
         let letters = self.letters(&boxes);
         let unseen = self.unseen(&letters, &boxes);
-        let unread = self.unread(&letters);
+        let unread = self.unread(&letters, &boxes, since);
         // While no letter has anything left to be done, git need not be asked about them.
         if !letters.iter().any(|found| self.may_be_due(found, since)) {
             return self.keep(Vec::new(), unseen, unread, &records);
@@ -605,9 +672,10 @@ impl Carrier {
                 if let Some((home, original)) = at_home.get(found.sha256.as_str())
                     && !self.ledger.knows_file(found)
                 {
+                    self.identify(&projects[*home].0, found.name.pr);
                     let mut case = self.case(&projects, *home, original, &records);
                     let _ = self.look_up(&mut case);
-                    is_noted = self.note_later_copies(&case).is_ok();
+                    is_noted = self.note_later_copies(&case).unwrap_or(false);
                 }
                 // A repository without an address has no pull requests of its own, so what lies
                 // there is a copy.
@@ -646,13 +714,8 @@ impl Carrier {
         records: &Records,
     ) -> Result<(), String> {
         for (item, found) in unread {
-            let key = Key {
-                found: &found,
-                project: "",
-                pull: "",
-            };
             let is_there = queue.iter().any(|other| other.letter == item.letter);
-            if !is_there && self.ledger.progress(key).closed.is_none() {
+            if !is_there && self.ledger.progress(by_file(&found)).closed.is_none() {
                 queue.push(item);
             }
         }
@@ -723,22 +786,38 @@ impl Carrier {
     }
 
     /// The letters that waited, with their files among `letters` that cannot be read, or have just
-    /// been written and are not read yet. What becomes of them is not known before that.
-    fn unread(&self, letters: &[Found]) -> Vec<(Waiting, Found)> {
-        { self.waiting.iter() }
-            .filter_map(|item| {
-                let found = letters.iter().find(|found| found.path == item.letter)?;
-                let is_read = is_settled(found) && !found.is_unread();
-                (!is_read).then(|| (item.clone(), found.clone()))
-            })
-            .collect()
+    /// been written and are not read yet. What becomes of them is not known before that. So it is with
+    /// a letter that has just come, in one of the mailboxes `boxes` after the first start `since`: what
+    /// has led to it may be gone at the next look.
+    fn unread(
+        &self,
+        letters: &[Found],
+        boxes: &Mailboxes,
+        since: SystemTime,
+    ) -> Vec<(Waiting, Found)> {
+        let unread = letters.iter().filter_map(|found| {
+            let is_new = found.written >= since && self.ledger.lines(&found.sha256) == 0;
+            let item = match self.waiting.iter().find(|item| item.letter == found.path) {
+                Some(item) if !is_settled(found) || found.is_unread() => item.clone(),
+                None if !is_settled(found) && is_new => {
+                    let main = boxes.get(&found.top).unwrap_or(&found.top);
+                    let name = base_name(&main.to_string_lossy());
+                    waiting(found, &name, &Wait::Writing, config::now())
+                }
+                _ => return None,
+            };
+            Some((item, found.clone()))
+        });
+        unread.collect()
     }
 
     /// The mailboxes there are: those of the projects the sessions `rows` work in and of the
-    /// settings, and those in which letters wait.
+    /// settings, and those in which letters wait, or have not ended as the log tells.
     fn boxes(&self, rows: &[Row]) -> Mailboxes {
         let waiting = self.waiting.iter().map(|item| item.letter.clone());
-        project::mailboxes(rows, &self.config, waiting)
+        let open = { self.ledger.open().into_iter() }
+            .filter(|path| !matches!(fs::symlink_metadata(path), Err(err) if is_gone(&err)));
+        project::mailboxes(rows, &self.config, waiting.chain(open))
     }
 
     /// The letter `found` of the project at the place `at` in `projects`, before it is looked at.
@@ -759,6 +838,7 @@ impl Carrier {
                 letters: BTreeSet::new(),
                 others: BTreeMap::new(),
                 beside: BTreeMap::new(),
+                logs: 0,
             },
             apart: BTreeSet::new(),
             read: Glance::default(),
@@ -781,8 +861,17 @@ impl Carrier {
             .map(|(place, _)| place);
         let mail = letter::mailbox(tops);
         self.shut = mail.shut;
+        for (top, log) in mail.logs {
+            // It may tell of a letter that is gone, and of one in whatever folder.
+            let dir = log.parent().unwrap_or(&log);
+            if let Err(err) = self.ledger.include(dir) {
+                let why = err.to_string();
+                self.shut.push(Shut { top, dir: log, why });
+            }
+        }
         for found in &mail.letters {
-            // A log that cannot be read is told of when the letter has its turn.
+            // Also that there is none. One that cannot be read is told of when the letter has its
+            // turn.
             let _ = self.ledger.include(folder(found));
         }
         mail.letters
@@ -842,8 +931,9 @@ impl Carrier {
                 .filter(|found| !is_own(other) && found.name.pr == number)
                 // What was carried by hand before the first start says nothing.
                 .filter(|found| is_ours(found) || self.ledger.lines(&found.sha256) > 0)
-                // Nor does one the owner does not want carried.
-                .filter(|found| !self.is_dropped(other, found))
+                // Nor does one the owner does not want carried for this pull request, be it that the
+                // mailbox is about it now.
+                .filter(|found| self.dropped(other, found, &pull) != Some(Dropped::Here))
                 .collect();
             let news = { theirs.iter() }
                 // A copy is no other letter. One that begins as a copy of an earlier one is.
@@ -882,9 +972,10 @@ impl Carrier {
         }
         Around {
             standing: project.standing.clone(),
-            letters: ours.into_iter().map(file).collect(),
+            letters: ours.into_iter().map(dated).collect(),
             others,
             beside,
+            logs: self.ledger.read_beside(),
         }
     }
 
@@ -931,7 +1022,7 @@ impl Carrier {
 
     /// The files of the letters, with the directories that could not be looked into.
     fn glance(&self, letters: &[Found]) -> Glance {
-        let files = letters.iter().map(file).collect();
+        let files = letters.iter().map(dated).collect();
         (files, self.shut.iter().cloned().collect())
     }
 
@@ -941,8 +1032,14 @@ impl Carrier {
         let Standing::At(address) = &project.standing else {
             return String::new();
         };
-        let told = self.ids.get(&(address.clone(), number));
+        let told = self.told(&(address.clone(), number));
         told.map(|(_, id)| id.clone()).unwrap_or_default()
+    }
+
+    /// What GitHub has told of the pull request `key`, and when. `None` also when it was asked again
+    /// since and did not answer: it may lead elsewhere now.
+    fn told(&self, key: &Number) -> Option<&(Instant, String)> {
+        { self.ids.get(key) }.filter(|_| !self.silent.contains_key(key))
     }
 
     /// Asks GitHub what it knows the pull request `number` of the project by, unless it has told,
@@ -953,7 +1050,7 @@ impl Carrier {
         };
         let key = (address.clone(), number);
         let just_asked = |at: &Instant| at.elapsed() < GITHUB_AGAIN;
-        if self.ids.contains_key(&key) || self.silent.get(&key).is_some_and(just_asked) {
+        if self.told(&key).is_some() || self.silent.get(&key).is_some_and(just_asked) {
             return;
         }
         self.ask_id(&project.top, key);
@@ -977,7 +1074,7 @@ impl Carrier {
     /// What GitHub knows the pull request `key` by now, asked in the directory `top`. What it told
     /// once, also to an earlier postman, may not be so any more: its answer is good for `fresh`.
     fn id_now(&mut self, top: &Path, key: Number, fresh: Duration) -> Option<String> {
-        let told = { self.ids.get(&key) }.filter(|(at, _)| at.elapsed() <= fresh);
+        let told = { self.told(&key) }.filter(|(at, _)| at.elapsed() <= fresh);
         if let Some((_, id)) = told {
             return Some(id.clone());
         }
@@ -1016,6 +1113,13 @@ impl Carrier {
         if same.is_empty() {
             return Ok(());
         }
+        if !case.progress.told.contains("addresses") {
+            // So it is with where the letter itself lies.
+            let own = self.id_now(&case.project.top, number_of(case), Duration::ZERO);
+            if own.ok_or(Wait::GitHub)? != case.pull {
+                return Err(Wait::Changed);
+            }
+        }
         same.extend(case.project.standing.id().map(str::to_string));
         Err(Wait::Addresses(same.into_iter().collect()))
     }
@@ -1024,7 +1128,8 @@ impl Carrier {
     /// `of_author` who the author is now.
     fn doubt(&self, case: &Case, of_author: bool) -> Option<Wait> {
         let found = case.found;
-        let last = self.last_of_author(case).map(Found::rank);
+        let of_author_all = self.of_author(case);
+        let last = of_author_all.iter().map(Signed::rank).max();
         let matters = |other: Rank| {
             let (round, kind, ..) = other;
             if of_author {
@@ -1038,15 +1143,30 @@ impl Carrier {
             other.name.pr == found.name.pr
                 && other.path != found.path
                 && matters(other.rank())
-                && !self.is_set_aside(case, other)
                 && !case.is_past(&known_as(&other.path, &other.sha256))
         });
-        let unread = own.filter_map(|other| match &other.letter {
-            Err(why) if of_author || other.is_unread() => Some((&other.path, why.to_string())),
-            _ => None,
+        let mut own = own.filter_map(|other| {
+            match (&other.letter, self.dropped(case.project, other, &case.pull)) {
+                (_, Some(Dropped::Here)) => None,
+                // What the owner wants here they have not told.
+                (_, Some(Dropped::Elsewhere)) => Some(Wait::Newer(other.path.clone())),
+                (Err(why), None) if of_author || other.is_unread() => {
+                    Some(Wait::Unread(other.path.clone(), why.to_string()))
+                }
+                _ => None,
+            }
         });
-        if let Some((path, why)) = { unread }.next() {
-            return Some(Wait::Unread(path.clone(), why));
+        if let Some(wait) = own.next() {
+            return Some(wait);
+        }
+        // An earlier postman did not keep in the log who had signed a letter.
+        let mut gone = self.gone(case).into_iter();
+        let is_unsigned = |it: &Signed| {
+            it.from.is_empty() && !it.is_past && it.dropped.is_none() && matters(it.rank())
+        };
+        if let Some(gone) = gone.find(|gone| of_author && is_unsigned(gone)) {
+            let why = tr!("its file is gone", "файла больше нет", "файлу більше немає");
+            return Some(Wait::Unread(gone.path, why));
         }
         // A directory has the reason in the place of the digest.
         case.around.beside.iter().find_map(|((path, what), it)| {
@@ -1064,15 +1184,38 @@ impl Carrier {
         })
     }
 
+    /// The letters of the pull request that went out, or that the owner has sent, and of which the log
+    /// alone tells: their files are gone, or about another pull request now. One that was written
+    /// anew, or moved, is not.
+    fn gone(&self, case: &Case) -> Vec<Signed> {
+        let out = self.ledger.out(case.key(case.found));
+        { out.into_iter() }
+            .filter(|known| {
+                let (file, sha256) = (Path::new(&known.entry.letter), &known.entry.sha256);
+                let is_it = |it: &Found| {
+                    it.name.pr == known.name.pr
+                        && (it.sha256 == *sha256 || it.path.file_name() == file.file_name())
+                };
+                !case.letters.iter().any(is_it)
+            })
+            .map(|known| {
+                let (path, sha256) = (PathBuf::from(&known.entry.letter), &known.entry.sha256);
+                Signed {
+                    name: known.name,
+                    written: UNIX_EPOCH + Duration::from_nanos(known.entry.written.unsigned_abs()),
+                    from: known.entry.from.clone(),
+                    is_past: !known.is_since || case.is_past(&known_as(&path, sha256)),
+                    dropped: known.dropped.cloned(),
+                    path,
+                }
+            })
+            .collect()
+    }
+
     /// Whether something may be left to be done with the file, before its pull request is known.
     /// One that was written before the first start is left alone, unless the log knows its text.
     fn may_be_due(&self, found: &Found, since: SystemTime) -> bool {
-        let key = Key {
-            found,
-            project: "",
-            pull: "",
-        };
-        let progress = self.ledger.progress(key);
+        let progress = self.ledger.progress(by_file(found));
         is_settled(found)
             && !self.is_done(found)
             && (progress.closed.is_none() || progress.moved)
@@ -1104,13 +1247,24 @@ impl Carrier {
             return;
         }
         for copy in case.copies() {
-            self.set_done(copy);
+            if !self.may_be_another(case, copy) {
+                self.set_done(copy);
+            }
         }
     }
 
-    /// The files in all mailboxes that hold the same as the letter, and whether they are known to be
-    /// copies of it. One about another pull request is a letter of its own.
-    fn twins<'a>(&self, case: &Case<'a>) -> Vec<(&'a Found, bool)> {
+    /// Whether the log has the letter in the file `found`, one of the project of the case, by the
+    /// address alone, and GitHub does not tell now where that leads: it may be one of another pull
+    /// request that is the same.
+    fn may_be_another(&self, case: &Case, found: &Found) -> bool {
+        case.is_untold()
+            && self.ledger.lines(&found.sha256) > 0
+            && self.ledger.progress(by_file(found)).closed.is_none()
+    }
+
+    /// The files in all mailboxes that hold the same as the letter. One about another pull request is a
+    /// letter of its own.
+    fn twins<'a>(&self, case: &Case<'a>) -> Vec<Twin<'a>> {
         let found = case.found;
         let mut twins = Vec::new();
         for (project, letters) in case.projects {
@@ -1121,7 +1275,7 @@ impl Carrier {
                 continue;
             }
             let pull = match &project.standing {
-                Standing::At(address) => { self.ids.get(&(address.clone(), found.name.pr)) }
+                Standing::At(address) => { self.told(&(address.clone(), found.name.pr)) }
                     .filter(|(at, _)| at.elapsed() <= PULL_FRESH)
                     .map_or("", |(_, id)| id),
                 _ => "",
@@ -1132,7 +1286,11 @@ impl Carrier {
                 || !pull.is_empty() && pull == case.pull;
             // While nobody knows which pull request the other one is about, it may be a copy.
             if is_copy || pull.is_empty() && case.project.may_be(project) {
-                twins.extend(same.into_iter().map(|it| (it, is_copy)));
+                let at = match &project.standing {
+                    Standing::At(address) => Some(address.as_str()),
+                    _ => None,
+                };
+                twins.extend({ same.into_iter() }.map(|found| Twin { found, is_copy, at }));
             }
         }
         twins
@@ -1166,28 +1324,40 @@ impl Carrier {
         let found = case.found;
         let first = self.ledger.first_file(case.key(found));
         let first = first.unwrap_or_else(|| found.path.clone());
-        for (copy, is_copy) in self.twins(case) {
-            if copy.path != first && !self.ledger.knows_file(copy) {
-                let of = if is_copy { &first } else { Path::new("") };
-                self.note(case, copy, Step::Seen, &of.to_string_lossy())?;
+        for Twin { found, is_copy, at } in self.twins(case) {
+            if found.path == first || self.ledger.knows_file(found) {
+                continue;
             }
+            let of = if is_copy { &first } else { Path::new("") };
+            let mut seen = entry(case, found, Step::Seen, &of.to_string_lossy());
+            if let Some(at) = at.filter(|_| !is_copy) {
+                // While its mailbox has this address, GitHub will tell which one it is about.
+                seen.project = at.to_string();
+                seen.pull.clear();
+            }
+            self.add(seen, found)?;
         }
         Ok(())
     }
 
-    /// The same for those that have come since something was done with the letter.
-    fn note_later_copies(&mut self, case: &Case) -> io::Result<()> {
+    /// The same for those that have come since something was done with the letter. Returns whether that
+    /// could be done: while nobody knows which pull request the letter is about, none is known to be
+    /// its copy.
+    fn note_later_copies(&mut self, case: &Case) -> io::Result<bool> {
         if !self.ledger.has_history(case.key(case.found)) {
-            return Ok(());
+            return Ok(true);
         }
         self.ask_of_copies(case, true);
-        self.note_copies(case)
+        if case.is_untold() {
+            return Ok(false);
+        }
+        self.note_copies(case).map(|()| true)
     }
 
     /// Whether it is time to do something with the letter. One from before the first start is
     /// left alone, unless the owner has sent it.
     fn is_due(&self, case: &Case, since: SystemTime) -> bool {
-        case.progress.closed.is_none()
+        (case.progress.closed.is_none() || self.may_be_another(case, case.found))
             && (case.progress != Progress::default() || case.found.written >= since)
             && is_settled(case.found)
     }
@@ -1210,10 +1380,10 @@ impl Carrier {
             return None;
         }
         // Without all of the log nobody knows what has been done.
-        let read = read.and_then(|()| self.note_later_copies(case));
+        let read = read.and_then(|()| self.note_later_copies(case).map(|_| ()));
         let wrong = read.err().map(|err| err.to_string());
         if let Some(wrong) = wrong.or_else(|| self.unsettled.clone()) {
-            return Some(waiting(case, &Wait::Log(wrong), first));
+            return Some(case.waiting(&Wait::Log(wrong), first));
         }
         let paused = self.state.paused();
         let file = file(case.found);
@@ -1272,7 +1442,7 @@ impl Carrier {
                 }
             }
         }
-        Some(waiting(case, &wait, first))
+        Some(case.waiting(&wait, first))
     }
 
     /// Delivers one letter as the owner asks, to the session the owner names, if any: also
@@ -1282,15 +1452,15 @@ impl Carrier {
     pub fn send(&mut self, path: &Path, session: Option<&str>) -> Result<(), String> {
         self.with(path, |postman, case| {
             if case.progress.woken {
-                return Err(tr!(
+                return Err(Halt::Ends(tr!(
                     "this letter has been delivered already",
                     "это письмо уже доставлено",
                     "цей лист уже доставлено"
-                ));
+                )));
             }
             case.by_hand = true;
-            if postman.recover(case).map_err(|wait| wait.why())? {
-                return Err(case.told.clone());
+            if postman.recover(case)? {
+                return Err(Halt::Ends(case.told.clone()));
             }
             let session = match session {
                 Some(wanted) => { case.records.rows.iter() }
@@ -1299,11 +1469,11 @@ impl Carrier {
                     .filter(|(_, session)| !session.ended)
                     .map(|(_, session)| session.session_id.clone())
                     .ok_or_else(|| {
-                        tr!(
+                        Halt::Ends(tr!(
                             "no open session {wanted}: see disp ls",
                             "нет открытой сессии {wanted}: смотри disp ls",
                             "немає відкритої сесії {wanted}: дивись disp ls"
-                        )
+                        ))
                     })?,
                 None => String::new(),
             };
@@ -1314,13 +1484,11 @@ impl Carrier {
             let asked = postman.log(case, Step::Asked, &session);
             // The log has more now, and what is around the letter is judged by it.
             case.around = postman.around(case.projects, case.project, case.found.name.pr);
-            asked
-                .and_then(|()| postman.carry(case))
-                .map_err(|wait| wait.why())?;
+            asked.and_then(|()| postman.carry(case))?;
             if case.progress.woken {
                 Ok(())
             } else {
-                Err(case.told.clone())
+                Err(Halt::Ends(case.told.clone()))
             }
         })
     }
@@ -1329,17 +1497,16 @@ impl Carrier {
     pub fn drop(&mut self, path: &Path) -> Result<(), String> {
         self.with(path, |postman, case| {
             // When GitHub does not tell which pull request it is about, the log tells the file.
-            postman
-                .log(case, Step::Closed, DROPPED)
-                .map_err(|wait| wait.why())
+            Ok(postman.log(case, Step::Closed, DROPPED)?)
         })
     }
 
-    /// Runs `action` on the letter in the file `path`.
+    /// Runs `action` on the letter in the file `path`. If it waits after that, it is in the queue
+    /// before the command ends: what has led to it may be gone at the next look.
     fn with(
         &mut self,
         path: &Path,
-        action: impl FnOnce(&mut Carrier, &mut Case<'_>) -> Result<(), String>,
+        action: impl FnOnce(&mut Carrier, &mut Case<'_>) -> Result<(), Halt>,
     ) -> Result<(), String> {
         let _turn = self.state.turn()?;
         self.begin()?;
@@ -1366,17 +1533,27 @@ impl Carrier {
             self.look_up(&mut case).map_err(|err| err.to_string())?;
             self.ask_of_copies(&case, false);
             let done = action(self, &mut case);
-            if case.progress.closed.is_some() {
+            let is_it = |item: &Waiting| {
+                item.sha256 == found.sha256 && case.copies().any(|copy| copy.path == item.letter)
+            };
+            let known = self.waiting.iter().find(|item| is_it(item));
+            let since = known.map_or_else(config::now, |item| item.since);
+            let waits = match &done {
+                _ if case.progress.closed.is_some() => Some(None),
+                Err(Halt::Waits(wait)) => Some(Some(case.waiting(wait, since))),
+                _ => None,
+            };
+            if let Some(item) = waits {
                 let mut queue = self.waiting.clone();
-                queue.retain(|item| {
-                    item.sha256 != found.sha256
-                        || !case.copies().any(|copy| copy.path == item.letter)
-                });
-                self.state
-                    .set_queue(&queue)
-                    .map_err(|err| err.to_string())?;
+                queue.retain(|item| !is_it(item));
+                queue.extend(item);
+                let kept = self.state.set_queue(&queue);
+                kept.map_err(|err| err.to_string())?;
             }
-            return done;
+            return done.map_err(|halt| match halt {
+                Halt::Waits(wait) => wait.why(),
+                Halt::Ends(why) => why,
+            });
         }
         Err(tr!(
             "{} is not a letter in _docs/tasks of a known project",
@@ -1414,17 +1591,22 @@ impl Carrier {
 
     /// Whether the owner does not want the letter carried.
     fn is_set_aside(&self, case: &Case, found: &Found) -> bool {
-        self.is_dropped(case.project, found)
+        self.dropped(case.project, found, &case.pull).is_some()
     }
 
-    /// The same for a letter in a mailbox of `project`.
-    fn is_dropped(&self, project: &Project, found: &Found) -> bool {
-        let closed = self.ledger.progress(Key {
+    /// Where the owner has told that they do not want the letter, in a mailbox of `project`, carried:
+    /// at the pull request `pull`, or at another one, where its address led then.
+    fn dropped(&self, project: &Project, found: &Found, pull: &str) -> Option<Dropped> {
+        let progress = self.ledger.progress(Key {
             found,
             project: project.standing.id().unwrap_or_default(),
-            pull: &self.pull_id(project, found.name.pr),
+            pull,
         });
-        matches!(closed.closed.as_deref(), Some(DROPPED | NOT_CHOSEN))
+        match progress.closed.as_deref() {
+            Some(DROPPED | NOT_CHOSEN) if progress.closed_elsewhere => Some(Dropped::Elsewhere),
+            Some(DROPPED | NOT_CHOSEN) => Some(Dropped::Here),
+            _ => None,
+        }
     }
 
     /// Whether `other` has come after the letter. One of a later round or kind has, also when its
@@ -1473,8 +1655,18 @@ impl Carrier {
             return Err(unknown);
         }
         // Both were sent for this pull request, whatever GitHub tells now.
-        if let Some(how) = self.ledger.overruled(case.key(found)) {
-            return self.log(case, Step::Closed, how);
+        let later = self.ledger.overruled(case.key(found));
+        let unsure = later.unsure.into_iter();
+        let unsure: Vec<(Entry, Option<Entry>)> = unsure
+            .map(|it| (it.sent.clone(), it.dropped.cloned()))
+            .collect();
+        if let Some(how) = later.ends {
+            return self.end(case, how);
+        }
+        for (sent, dropped) in unsure {
+            if !dropped.is_some_and(|line| self.is_dropped_here(case, &line)) {
+                self.tell_sent_apart(case, &sent)?;
+            }
         }
         if let Err(Wrong::Unread(why)) = &found.letter {
             return Err(Wait::Unread(found.path.clone(), why.clone()));
@@ -1496,7 +1688,7 @@ impl Carrier {
             && case.progress.told.contains("versions")
             && self.ledger.was_another_asked(case.key(found))
         {
-            return self.log(case, Step::Closed, NOT_CHOSEN);
+            return self.end(case, NOT_CHOSEN);
         }
         if !went_out {
             self.tell_apart(case, PULL_FRESH)?;
@@ -1548,9 +1740,16 @@ impl Carrier {
         let overtaken = { case.letters.iter() }
             .filter(|other| !case.is_past(&known_as(&other.path, &other.sha256)))
             .any(|other| self.is_overtaken_by(case, other));
-        if overtaken {
+        let mut gone = self.gone(case);
+        gone.retain(|it| !it.is_past && it.rank() > found.rank());
+        if overtaken || gone.iter().any(|it| it.dropped.is_none()) {
             self.confirm(case)?;
-            return self.log(case, Step::Closed, OVERTAKEN);
+            return self.end(case, OVERTAKEN);
+        }
+        for Signed { path, dropped, .. } in gone {
+            if dropped.is_some_and(|line| !self.is_dropped_here(case, &line)) {
+                return Err(Wait::Newer(path));
+            }
         }
         if let Some(doubt) = self.doubt(case, false) {
             return Err(doubt);
@@ -1561,16 +1760,52 @@ impl Carrier {
         self.route(case, letter, &pull)
     }
 
+    /// Finds out whether what the owner has sent in the line `sent`, while nobody knew which pull
+    /// request it was about, is about another one: its address tells now, unless it has led to the
+    /// one of the case before. While nobody knows, the letter waits for their word.
+    fn tell_sent_apart(&mut self, case: &Case, sent: &Entry) -> Result<(), Wait> {
+        let unknown = || Wait::Newer(PathBuf::from(&sent.letter));
+        let there = mailbox_of(case, sent).ok_or_else(unknown)?;
+        if !case.project.may_be(there) {
+            return Ok(());
+        }
+        let number = case.found.name.pr;
+        let was_here = self.ledger.was_pull(&sent.project, number, &case.pull);
+        let address = match &there.standing {
+            Standing::At(address) if there.boxes != case.project.boxes => address.clone(),
+            _ => return Err(unknown()),
+        };
+        match self.id_now(&there.top, (address.clone(), number), PULL_FRESH) {
+            Some(id) if id == case.pull => {
+                let own = case.project.standing.id().map(str::to_string);
+                Err(Wait::Addresses(own.into_iter().chain([address]).collect()))
+            }
+            Some(_) if !was_here => Ok(()),
+            _ => Err(unknown()),
+        }
+    }
+
+    /// Whether the owner dropped a letter for the pull request of the case, as the line `dropped`
+    /// tells: GitHub was silent then, so where the address leads now is all there is to go by.
+    fn is_dropped_here(&mut self, case: &Case, dropped: &Entry) -> bool {
+        let Some(there) = mailbox_of(case, dropped) else {
+            return false;
+        };
+        let Standing::At(address) = &there.standing else {
+            return false;
+        };
+        let key = (address.clone(), case.found.name.pr);
+        self.id_now(&there.top, key, PULL_FRESH).as_ref() == Some(&case.pull)
+    }
+
     /// What GitHub tells of the pull request now, and of those the copies of the letter are about.
     fn ask(&mut self, case: &mut Case) -> Result<Pull, Wait> {
         self.ask_of_copies(case, false);
-        let pull = self
-            .outside
-            .pull(&case.project.top, case.found.name.pr)
+        let number = number_of(case);
+        let told = self.ask_id(&case.project.top, number.clone());
+        let pull = { told.and_then(|_| self.pulls.get(&number)) }
+            .map(|(_, pull)| pull.clone())
             .ok_or(Wait::GitHub)?;
-        let (number, now) = (number_of(case), Instant::now());
-        self.ids.insert(number.clone(), (now, pull.id.clone()));
-        self.pulls.insert(number, (now, pull.clone()));
         // Another one is there now: the address leads to another repository since.
         if pull.id != case.pull {
             return Err(Wait::Changed);
@@ -1624,8 +1859,7 @@ impl Carrier {
                 sha256,
                 ..entry(case, case.found, Step::Posted, "found")
             };
-            let folder = (!self.state.dry).then(|| folder(case.found));
-            let added = self.ledger.append(entry, folder);
+            let added = self.add(entry, case.found);
             return added.map_or_else(
                 |err| Err(Wait::Log(err.to_string())),
                 |()| Err(Wait::Changed),
@@ -1768,7 +2002,7 @@ impl Carrier {
                 "PR уже закрыт",
                 "PR уже закрито"
             );
-            return self.log(case, Step::Closed, "pull request closed");
+            return self.end(case, "pull request closed");
         }
         let text = tr!(
             "has come, and the pull request is closed already",
@@ -1960,19 +2194,15 @@ impl Carrier {
         }
         let journal = case.records.journal()?;
         let reviewer = self.config.agent(&letter.from);
-        // The agent that signed it counts, too.
-        let signed = |other: &'_ Found| {
-            let letter = other.letter.as_ref().ok();
-            letter.and_then(|letter| self.config.agent(&letter.from).map(str::to_string))
-        };
-        let last = self.last_of_author(case).filter(|last| {
-            // Two with nothing to tell which one is later, signed by two agents, tell of neither.
-            !{ case.letters.iter() }
-                .filter(|other| (other.name.pr, other.rank()) == (last.name.pr, last.rank()))
-                .any(|other| self.counts(case, other) && signed(other) != signed(last))
+        // Two with nothing to tell which one is later, signed by two agents, tell of neither.
+        let letters = self.of_author(case);
+        let config = &self.config;
+        let last = { letters.iter().max_by(|a, b| a.rank().cmp(&b.rank())) }.filter(|last| {
+            { letters.iter() }
+                .filter(|other| other.rank() == last.rank())
+                .all(|other| config.agent(&other.from) == config.agent(&last.from))
         });
-        let last = last.and_then(|other| Some((other.written, other.letter.as_ref().ok()?)));
-        let author = last.and_then(|(_, letter)| self.config.agent(&letter.from));
+        let author = last.and_then(|last| config.agent(&last.from));
         if author.is_none() && reviewer.is_none() {
             let from = &letter.from;
             return Ok(Err(tr!(
@@ -1999,9 +2229,9 @@ impl Carrier {
             })
             .collect();
         let mut writers: Vec<&Row> = match (last, author) {
-            (Some((written, _)), Some(_)) => ours
+            (Some(last), Some(_)) => ours
                 .iter()
-                .filter(|row| in_a_turn(journal, &row.session, unix(written)))
+                .filter(|row| in_a_turn(journal, &row.session, unix(last.written)))
                 .map(|row| goes_on_in(row, rows))
                 .collect(),
             _ => Vec::new(),
@@ -2045,23 +2275,38 @@ impl Carrier {
         }
     }
 
-    /// The latest request or response of the pull request.
-    fn last_of_author<'a>(&self, case: &Case<'a>) -> Option<&'a Found> {
-        let found = case.found;
-        case.letters
-            .iter()
-            .rev()
-            .filter(|other| other.name.pr == found.name.pr && other.name.kind != Kind::Review)
-            .find(|other| self.counts(case, other))
+    /// The requests and responses of the pull request that count, and of which it is known who has
+    /// signed them.
+    fn of_author(&self, case: &Case) -> Vec<Signed> {
+        let files = { case.letters.iter() }
+            .filter(|other| other.name.pr == case.found.name.pr && self.counts(case, other))
+            .filter_map(|other| {
+                Some(Signed {
+                    name: other.name,
+                    path: other.path.clone(),
+                    written: other.written,
+                    from: other.letter.as_ref().ok()?.from.clone(),
+                    is_past: false,
+                    dropped: None,
+                })
+            });
+        { files.chain(self.gone(case)) }
+            .filter(|it| it.name.kind != Kind::Review && !it.from.is_empty())
+            .filter(|it| it.dropped.is_none())
+            .collect()
     }
 
     /// The letter goes to the owner, and is done.
     fn hand_over(&mut self, case: &mut Case, about: &str, text: &str) -> Result<(), Wait> {
-        if !case.progress.told.contains(about) {
-            self.go_on(case)?;
-        }
+        self.go_on(case)?;
         self.tell_owner(case, about, text)?;
         self.log(case, Step::Closed, about)
+    }
+
+    /// The letter ends. What that was found out from may have changed while GitHub was asked.
+    fn end(&mut self, case: &mut Case, how: &str) -> Result<(), Wait> {
+        self.go_on(case)?;
+        self.log(case, Step::Closed, how)
     }
 
     /// Notifies the owner of something about the letter, once, given that this may be done now. An
@@ -2105,7 +2350,11 @@ impl Carrier {
     /// Adds a step of `found`, a letter of the same pull request, to the delivery log. A dry run
     /// leaves the task folders alone.
     fn note(&mut self, case: &Case, found: &Found, step: Step, detail: &str) -> io::Result<()> {
-        let entry = entry(case, found, step, detail);
+        self.add(entry(case, found, step, detail), found)
+    }
+
+    /// Adds the line `entry` about `found` to the delivery log.
+    fn add(&mut self, entry: Entry, found: &Found) -> io::Result<()> {
         let folder = (!self.state.dry).then(|| folder(found));
         self.ledger.append(entry, folder)
     }
@@ -2136,7 +2385,10 @@ impl Carrier {
     /// be asked since.
     fn go_on_at_once(&mut self, case: &Case) -> Result<(), Wait> {
         let (_, letters) = self.boxes_with(case.found.name.pr);
-        if self.glance(&letters) != case.read || !Records::now().agree_with(&case.records) {
+        let is_read = self.glance(&letters) == case.read
+            && self.ledger.read_beside() == case.around.logs
+            && Records::now().agree_with(&case.records);
+        if !is_read {
             return Err(Wait::Changed);
         }
         if !case.by_hand && self.state.paused() {
@@ -2157,6 +2409,7 @@ fn entry(case: &Case, found: &Found, step: Step, detail: &str) -> Entry {
         sha256: found.sha256.clone(),
         pull: case.pull.clone(),
         written: nanos(found.written),
+        from: { found.letter.as_ref() }.map_or_else(|_| String::new(), |it| it.from.clone()),
         step,
         detail: detail.to_string(),
         past: match step {
@@ -2272,6 +2525,28 @@ fn works_since(journal: &[JournalEvent], session: &Session, at: i64) -> bool {
             .all(|event| busy(&event.to))
 }
 
+/// The letter as it is looked up in the log before anybody knows its pull request: only the file, and
+/// the working copy it is in, tell then.
+fn by_file(found: &Found) -> Key<'_> {
+    Key {
+        found,
+        project: "",
+        pull: "",
+    }
+}
+
+/// The project the line `entry` is about, as its address tells, or the place of the file when it had
+/// none. `None`: there is no such mailbox any more.
+fn mailbox_of<'a>(case: &Case<'a>, entry: &Entry) -> Option<&'a Project> {
+    let file = Path::new(&entry.letter);
+    { case.projects.iter() }
+        .map(|(project, _)| project)
+        .find(|project| match entry.project.as_str() {
+            "" => project.boxes.iter().any(|top| file.starts_with(top)),
+            address => project.standing.id() == Some(address),
+        })
+}
+
 /// The pull request of the letter, by its address.
 fn number_of(case: &Case) -> Number {
     let address = case.project.standing.id().unwrap_or_default();
@@ -2281,6 +2556,11 @@ fn number_of(case: &Case) -> Number {
 /// The file of the letter and the digest of what is in it.
 fn file(found: &Found) -> File {
     (found.path.clone(), found.sha256.clone())
+}
+
+/// The same, and when it was written.
+fn dated(found: &Found) -> (File, SystemTime) {
+    (file(found), found.written)
 }
 
 /// Why nobody knows what the letter at `path` says that the look has not come across. `None`: it is
@@ -2312,13 +2592,12 @@ fn folder(found: &Found) -> &Path {
     found.path.parent().unwrap_or(Path::new("."))
 }
 
-/// The letter as it stands in the queue.
-fn waiting(case: &Case, wait: &Wait, since: i64) -> Waiting {
-    let found = case.found;
+/// The letter of the project named `project` as it stands in the queue.
+fn waiting(found: &Found, project: &str, wait: &Wait, since: i64) -> Waiting {
     Waiting {
         letter: found.path.clone(),
         sha256: found.sha256.clone(),
-        project: case.project.name.clone(),
+        project: project.to_string(),
         pr: found.name.pr,
         round: found.name.round,
         kind: found.name.kind.title().to_lowercase(),
