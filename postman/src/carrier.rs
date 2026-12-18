@@ -449,6 +449,25 @@ impl Case<'_> {
         self.progress.past.contains(past)
     }
 
+    /// What lies in other mailboxes, or cannot be read, and is not known to be about another pull
+    /// request.
+    fn beside(&self) -> impl Iterator<Item = (&File, Option<(Name, SystemTime)>)> {
+        let is_apart = |it: &Beside| it.at.iter().any(|address| self.apart.contains(address));
+        { self.around.beside.iter() }
+            .filter(move |(_, it)| !is_apart(it))
+            .map(|(file, it)| (file, it.letter))
+    }
+
+    /// A folder that cannot be looked into, or a log that cannot be read: it may tell that the owner has
+    /// dropped this letter, or one that would end it. When they have decided past it that was for this
+    /// one to go out, so it still `ends` nothing.
+    fn shut(&self, ends: bool) -> Option<Wait> {
+        // It has the reason in the place of the digest.
+        { self.beside().filter(|(_, letter)| letter.is_none()) }
+            .find(|((path, _), _)| ends || !self.is_past(&path.to_string_lossy()))
+            .map(|((path, why), _)| Wait::Unread(path.clone(), why.clone()))
+    }
+
     /// What there is now for the owner to decide past: the letters of the pull request, and what
     /// the letter is judged by besides. What is known to be about another pull request is no matter
     /// of theirs, and neither is what lies in another repository.
@@ -1178,29 +1197,22 @@ impl Carrier {
         if let Some(wait) = gone.next() {
             return Some(wait);
         }
-        // A directory has the reason in the place of the digest.
-        case.around.beside.iter().find_map(|((path, what), it)| {
-            let is_apart = { it.at.iter() }.any(|address| case.apart.contains(address));
-            match it.letter {
-                _ if is_apart => None,
-                None => (!case.is_past(&path.to_string_lossy()))
-                    .then(|| Wait::Unread(path.clone(), what.clone())),
-                Some((name, written)) => {
-                    let is_past = || case.is_past(&known_as(path, what));
-                    let matters = matters(letter::rank(name, written, path));
-                    (matters && !is_past()).then(|| Wait::Newer(path.clone()))
-                }
-            }
-        })
+        let mut beside = case.beside().filter_map(|((path, sha256), letter)| {
+            let (name, written) = letter?;
+            let is_past = || case.is_past(&known_as(path, sha256));
+            let matters = matters(letter::rank(name, written, path));
+            (matters && !is_past()).then(|| Wait::Newer(path.clone()))
+        });
+        beside.next().or_else(|| case.shut(false))
     }
 
     /// The letters of the pull request that went out, or that the owner has sent, and of which the log
     /// alone tells: their files are gone, or about another pull request now. One that was written
     /// anew, or moved, is not. Whether one went out that was only about to, the comments tell.
     fn gone(&self, case: &Case) -> Vec<Signed> {
-        let is_there = |name: Name, sha256: &str| {
-            let mut comments = case.now.iter().flat_map(Pull::comments);
-            comments.any(|comment| letter::is_comment_of(comment, name, sha256))
+        let is_there = |name: Name, sha256: &str, gist: &str| {
+            let pull = case.now.as_ref();
+            pull.map_or(Some(false), |pull| is_on(pull, name, sha256, gist))
         };
         let is_apart = |entry: &Entry| is_apart(case, entry);
         let out = self.ledger.out(case.key(case.found), is_there, is_apart);
@@ -1680,12 +1692,19 @@ impl Carrier {
         if let Some(unknown) = case.unknown_pull() {
             return Err(unknown);
         }
+        if case.shut(false).is_some() {
+            // It may be about another pull request.
+            self.tell_apart(case, PULL_FRESH)?;
+        }
+        if let Some(shut) = case.shut(false) {
+            return Err(shut);
+        }
         // Both were sent for this pull request, whatever GitHub tells now.
         let is_apart = |entry: &Entry| is_apart(case, entry);
         let later = self.ledger.overruled(case.key(found), is_apart);
         let unsure = later.unsure.map(|entry| PathBuf::from(&entry.letter));
         if let Some(how) = later.ends {
-            return self.end(case, how);
+            return self.end_for_another(case, how);
         }
         if let Some(letter) = unsure {
             return Err(Wait::Newer(letter));
@@ -1769,7 +1788,7 @@ impl Carrier {
         let is_later = |it: &Signed| it.is_sure && !it.is_past && it.rank() > found.rank();
         if overtaken || self.gone(case).iter().any(is_later) {
             self.confirm(case)?;
-            return self.end(case, OVERTAKEN);
+            return self.end_for_another(case, OVERTAKEN);
         }
         if let Some(doubt) = self.doubt(case, false) {
             return Err(doubt);
@@ -1832,11 +1851,11 @@ impl Carrier {
         }
         // GitHub may have taken it without saying so, and it was written anew since.
         let key = case.key(case.found);
-        let before = self.ledger.unconfirmed(key).into_iter().find(|sha256| {
-            let is_there = |comment: &str| letter::is_marked(comment, sha256);
-            pull.comments().any(is_there)
-        });
-        if let Some(sha256) = before {
+        let before = self.ledger.unconfirmed(key);
+        let is_there = |it: &String| is_on(&pull, letter.name, it, self.ledger.gist(it));
+        let known = before.iter().find(|it| is_there(it) == Some(true));
+        let may_be_there = before.iter().any(|it| is_there(it).is_none());
+        if let Some(sha256) = known.cloned() {
             let entry = Entry {
                 sha256,
                 ..entry(case, case.found, Step::Posted, "found")
@@ -1846,6 +1865,9 @@ impl Carrier {
                 |err| Err(Wait::Log(err.to_string())),
                 |()| Err(Wait::Changed),
             );
+        }
+        if may_be_there && case.progress.asked.is_none() {
+            return Err(Wait::Versions(case.found.path.display().to_string()));
         }
         self.go_on(case)?;
         let text = self.state.scratch("comment.md");
@@ -1857,7 +1879,8 @@ impl Carrier {
             case.found.file,
             letter.signature()
         ));
-        if !case.progress.posting {
+        // An earlier postman did not keep what the letter says.
+        if !case.progress.posting || self.ledger.gist(sha256).is_empty() {
             self.log(case, Step::Posting, "")?;
         }
         if !self.outside.comment(&case.project.top, &pull, &text) {
@@ -2285,6 +2308,25 @@ impl Carrier {
         self.log(case, Step::Closed, about)
     }
 
+    /// Ends the letter for what became of another one, given that all is read that may tell of that.
+    fn end_for_another(&mut self, case: &mut Case, how: &str) -> Result<(), Wait> {
+        if case.shut(true).is_some() {
+            // What they have decided past was not told apart for that.
+            let others: Vec<Mailbox> = case.around.others.keys().cloned().collect();
+            for (top, address) in others {
+                let key = (address.clone(), case.found.name.pr);
+                let id = self.id_now(&top, key, PULL_FRESH);
+                if id.is_some_and(|id| id != case.pull) {
+                    case.apart.insert(address);
+                }
+            }
+        }
+        match case.shut(true) {
+            Some(shut) => Err(shut),
+            None => self.end(case, how),
+        }
+    }
+
     /// The letter ends. What that was found out from may have changed while GitHub was asked.
     fn end(&mut self, case: &mut Case, how: &str) -> Result<(), Wait> {
         self.go_on(case)?;
@@ -2393,6 +2435,10 @@ fn entry(case: &Case, found: &Found, step: Step, detail: &str) -> Entry {
         pull: case.pull.clone(),
         written: nanos(found.written),
         from: { found.letter.as_ref() }.map_or_else(|_| String::new(), |it| it.from.clone()),
+        gist: match (step, &found.letter) {
+            (Step::Posting, Ok(letter)) => letter.gist(),
+            _ => String::new(),
+        },
         step,
         detail: detail.to_string(),
         past: match step {
@@ -2515,6 +2561,19 @@ fn by_file(found: &Found) -> Key<'_> {
         found,
         project: "",
         pull: "",
+    }
+}
+
+/// Whether the letter with the name `name`, the digest `sha256` and the gist `gist` is among the comments
+/// on the pull request. `None`: one of them may be it ([`letter::is_comment_of`]).
+fn is_on(pull: &Pull, name: Name, sha256: &str, gist: &str) -> Option<bool> {
+    let comments = pull.comments();
+    let known: Vec<Option<bool>> = comments
+        .map(|comment| letter::is_comment_of(comment, name, sha256, gist))
+        .collect();
+    match known.contains(&Some(true)) {
+        false if known.contains(&None) => None,
+        is_it => Some(is_it),
     }
 }
 

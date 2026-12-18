@@ -228,13 +228,13 @@ impl Letter {
     /// the agent itself, must begin with the same kind, round and commit, and have the same
     /// text but for blanks: there may be two letters of one kind, round and commit.
     pub fn is_comment(&self, comment: &str, sha256: &str) -> bool {
-        let comment = comment.trim();
-        let (first, text) = comment.split_once('\n').unwrap_or((comment, ""));
-        let is_same = || {
-            first.contains(&format!("`{}`", self.short_commit()))
-                && text.split_whitespace().eq(self.body.split_whitespace())
-        };
-        is_comment_of(comment, self.name, sha256) && (is_marked(comment, sha256) || is_same())
+        is_comment_of(comment, self.name, sha256, &self.gist()) == Some(true)
+    }
+
+    /// What a comment without a mark is compared with: the commit, as a person reads it, and the
+    /// digest of the text. The log keeps it for the time when the file is gone.
+    pub fn gist(&self) -> String {
+        format!("{} {}", self.short_commit(), digest_of_words(&self.body))
     }
 
     /// The first digits of the commit, as a person reads it.
@@ -256,15 +256,27 @@ pub fn is_marked(comment: &str, sha256: &str) -> bool {
     comment.trim().lines().next_back() == Some(&mark(sha256))
 }
 
-/// Whether the comment is a letter with the name `name` whose file had the digest `sha256`, as far as
-/// it tells without that file: by its mark, or, if it has none, by what it begins with.
-pub fn is_comment_of(comment: &str, name: Name, sha256: &str) -> bool {
+/// The digest of the text but for blanks.
+fn digest_of_words(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    digest(words.join(" ").as_bytes())
+}
+
+/// Whether the comment is the letter with the name `name`, the digest `sha256` and the gist `gist`
+/// ([`Letter::is_comment`], [`Letter::gist`]). `None`: it may be, and nobody knows what that letter
+/// said, since an earlier postman did not keep it.
+pub fn is_comment_of(comment: &str, name: Name, sha256: &str, gist: &str) -> Option<bool> {
     let comment = comment.trim();
     let last = comment.lines().next_back().unwrap_or_default();
     if last.starts_with(MARK) {
-        return is_marked(comment, sha256);
+        return Some(is_marked(comment, sha256));
     }
-    comment.starts_with(&format!("**{} r{} ·", name.kind.title(), name.round))
+    if !comment.starts_with(&format!("**{} r{} ·", name.kind.title(), name.round)) {
+        return Some(false);
+    }
+    let (commit, words) = gist.split_once(' ')?;
+    let (first, text) = comment.split_once('\n').unwrap_or((comment, ""));
+    Some(first.contains(&format!("`{commit}`")) && digest_of_words(text) == words)
 }
 
 /// Why a file that is named as a letter is not carried as one.
@@ -685,6 +697,18 @@ mod tests {
         ] {
             assert!(!by_hand(other, "Changes requested."), "{other}");
         }
+        // So it is when only the log tells what the letter said, and while nothing does nobody knows.
+        let is_it = |it: &str, gist: &str| is_comment_of(it, letter.name, "a1", gist);
+        let (same, another) = (
+            format!("{line}\nChanges requested."),
+            format!("{line}\nNo."),
+        );
+        assert_eq!(is_it(&same, &letter.gist()), Some(true));
+        assert_eq!(is_it(&another, &letter.gist()), Some(false));
+        assert_eq!((is_it(&same, ""), is_it(&another, "")), (None, None));
+        assert_eq!(is_it("**Review r1 · adrian · `0123456`**", ""), Some(false));
+        assert_eq!(is_it(&posted, ""), Some(true));
+        assert_eq!(is_it(&letter.comment("b2"), ""), Some(false));
     }
 
     #[test]

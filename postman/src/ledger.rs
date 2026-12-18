@@ -90,6 +90,10 @@ pub struct Entry {
     /// Who has signed it: what the letter says is not known any more once its file is gone.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub from: String,
+    /// What it says, of one that was about to be posted, as far as a comment can be compared with it
+    /// (`Letter::gist`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gist: String,
     /// What was done.
     pub step: Step,
     /// More about it.
@@ -567,11 +571,11 @@ impl Ledger {
     fn sent<'a>(
         &'a self,
         name: Name,
-        after: Option<&'a Entry>,
+        after: &'a Entry,
     ) -> impl Iterator<Item = (&'a Entry, Ordering)> {
         { self.entries.iter() }
             .filter(|entry| entry.step == Step::Asked)
-            .filter(move |entry| after.is_none_or(|after| self.is_after(entry, after)))
+            .filter(move |entry| self.is_after(entry, after))
             .filter_map(move |entry| {
                 let file = Path::new(&entry.letter).file_name()?.to_str()?;
                 let other = Name::parse(file).filter(|other| other.pr == name.pr)?;
@@ -617,15 +621,17 @@ impl Ledger {
     /// How a letter ends that the owner has sent, when they have sent another one of its pull
     /// request after it that comes later, or another version of it. Where that one lies, and
     /// whether it is still there, does not matter. One they have dropped since does not count. What
-    /// was sent in a place that `is_apart` from that of the letter is another one.
+    /// was sent in a place that `is_apart` from that of the letter is another one. Without their word
+    /// on this one it is judged as any other, by what became of the later one ([`Ledger::out`]).
     pub fn overruled<'a>(&'a self, key: Key<'a>, is_apart: impl Fn(&Entry) -> bool) -> Later<'a> {
-        let asked = self.asked(key);
+        let Some(asked) = self.asked(key) else {
+            return Later::default();
+        };
         let (mut order, mut unsure) = (None, None);
         for (sent, how) in self.sent(key.found.name, asked) {
             match (self.stand(key, sent), self.dropped_after(key, sent)) {
                 (Stand::Other, _) | (_, Dropped::Here) => {}
-                // Without their word on this one it is judged as any other.
-                (Stand::Same, Dropped::No) => order = order.max(asked.map(|_| how)),
+                (Stand::Same, Dropped::No) => order = order.max(Some(how)),
                 _ if sent.sha256 == key.found.sha256 => {}
                 (Stand::Unknown, _) if is_apart(sent) => {}
                 _ => unsure = unsure.or(Some(sent)),
@@ -636,6 +642,15 @@ impl Ledger {
             _ => NOT_CHOSEN,
         });
         Later { ends, unsure }
+    }
+
+    /// What the letter with the digest `sha256` says ([`Entry::gist`]); empty when no line tells.
+    pub fn gist(&self, sha256: &str) -> &str {
+        { self.entries.iter() }
+            .filter(|entry| entry.sha256 == sha256)
+            .map(|entry| entry.gist.as_str())
+            .find(|gist| !gist.is_empty())
+            .unwrap_or_default()
     }
 
     /// The digests of the letters that were about to be posted to the pull request, and of which
@@ -652,12 +667,13 @@ impl Ledger {
 
     /// The letters of the pull request that went out, or that the owner has sent, but for those they
     /// have dropped since: each is on the pull request, or may be, whatever has become of its file. One
-    /// that was about to be posted is when a comment with it `is_there`, by its name and digest. What
-    /// was sent in a place that `is_apart` from that of the letter is another one.
+    /// that was about to be posted is when a comment with it `is_there`, by its name, its digest and its
+    /// gist, and may be when that one does not know (`None`). What was sent in a place that `is_apart`
+    /// from that of the letter is another one.
     pub fn out<'a>(
         &'a self,
         key: Key<'a>,
-        is_there: impl Fn(Name, &str) -> bool,
+        is_there: impl Fn(Name, &str, &str) -> Option<bool>,
         is_apart: impl Fn(&Entry) -> bool,
     ) -> Vec<Known<'a>> {
         use Step::{Asked, Copied, Posted, Posting, Typing, Woken};
@@ -670,17 +686,19 @@ impl Ledger {
                 continue;
             };
             let is_out = match entry.step {
-                Asked | Copied | Posted | Typing | Woken => true,
-                Posting => is_there(name, &entry.sha256),
-                _ => false,
+                Asked | Copied | Posted | Typing | Woken => Some(true),
+                Posting => is_there(name, &entry.sha256, self.gist(&entry.sha256)),
+                _ => Some(false),
             };
-            if !is_out {
+            if is_out == Some(false) {
                 continue;
             }
             let is_sure = match (self.stand(key, entry), self.dropped_after(key, entry)) {
                 (Stand::Other, _) | (_, Dropped::Here) => continue,
                 (Stand::Unknown, _) if is_apart(entry) => continue,
-                (stand, dropped) => (stand, dropped) == (Stand::Same, Dropped::No),
+                (stand, dropped) => {
+                    is_out.is_some() && (stand, dropped) == (Stand::Same, Dropped::No)
+                }
             };
             let letter = { known.entry((&entry.letter, &entry.sha256)) }.or_insert(Known {
                 name,
@@ -906,6 +924,7 @@ mod tests {
             pull: String::new(),
             written: 0,
             from: String::new(),
+            gist: String::new(),
             step,
             detail: detail.to_string(),
             past: Vec::new(),
@@ -1022,7 +1041,7 @@ mod tests {
                 pull: "P7",
                 ..key(&found)
             };
-            let out = log.out(key, |_, _| false, |_| false);
+            let out = log.out(key, |_, _, _| Some(false), |_| false);
             let from: Vec<&str> = out.iter().map(|it| it.entry.from.as_str()).collect();
             assert_eq!(from, ["hugo"]);
         }
@@ -1376,28 +1395,30 @@ mod tests {
                 pull: "P7",
                 ..key(&found)
             };
-            let out = |is_there: bool, is_apart: bool| -> Vec<(bool, bool)> {
-                { log.out(key, |_, _| is_there, |_| is_apart).into_iter() }
+            let out = |is_there: Option<bool>, is_apart: bool| -> Vec<(bool, bool)> {
+                { log.out(key, |_, _, _| is_there, |_| is_apart).into_iter() }
                     .filter(|known| known.entry.sha256 == "later")
                     .map(|known| (known.is_since, known.is_sure))
                     .collect()
             };
             let expected: Vec<(bool, bool)> = expected.into_iter().collect();
-            assert_eq!(out(false, false), expected, "{:?}", log.entries);
+            assert_eq!(out(Some(false), false), expected, "{:?}", log.entries);
             // What was about to be posted is out when the comment is there, and only then.
             let is_try = |entry: &Entry| (entry.step, entry.pull.as_str()) == (Posting, "P7");
             let is_tried = log.entries.iter().all(is_try);
             assert_eq!(log.attempts(key).contains("later"), is_tried);
-            let there = if is_tried {
-                vec![(true, true)]
-            } else {
-                expected.clone()
-            };
-            assert_eq!(out(true, false), there, "{:?}", log.entries);
+            for is_there in [Some(true), None] {
+                let there = if is_tried {
+                    vec![(true, is_there.is_some())]
+                } else {
+                    expected.clone()
+                };
+                assert_eq!(out(is_there, false), there, "{:?}", log.entries);
+            }
             // In another repository only what GitHub has told of counts.
             let is_told = { log.entries.iter() }.any(|entry| !entry.pull.is_empty());
             let apart = if is_told { expected } else { Vec::new() };
-            assert_eq!(out(false, true), apart, "{:?}", log.entries);
+            assert_eq!(out(Some(false), true), apart, "{:?}", log.entries);
         }
     }
 
