@@ -4,6 +4,7 @@
 //!
 //! A dry run keeps its own in `postman/dry-run`: nothing it would have done counts as done.
 
+use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -132,15 +133,16 @@ impl State {
         }
     }
 
-    /// The letters that waited at the last look. A list that does not read tells nothing: what
-    /// becomes of a letter does not depend on it.
-    pub fn queue(&self) -> Vec<Waiting> {
+    /// The letters that waited at the last look. It may be the list alone that tells where one of
+    /// them lies, so one that does not read is not taken for an empty one.
+    pub fn queue(&self) -> io::Result<Vec<Waiting>> {
         self.list("queue.json")
     }
 
-    /// What was wrong at the last look.
+    /// What was wrong at the last look. From a list that does not read nothing is lost: the owner
+    /// is told again.
     pub fn troubles(&self) -> Vec<Trouble> {
-        self.list("troubles.json")
+        self.list("troubles.json").unwrap_or_default()
     }
 
     /// Keeps what is wrong, if that has changed.
@@ -152,17 +154,23 @@ impl State {
         write(&self.dir.join("troubles.json"), &text)
     }
 
-    /// What the file `name` lists, nothing when it does not read.
-    fn list<T: DeserializeOwned>(&self, name: &str) -> Vec<T> {
-        fs::read(self.dir.join(name))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// What the file `name` lists, nothing when there is no such file.
+    fn list<T: DeserializeOwned>(&self, name: &str) -> io::Result<Vec<T>> {
+        let path = self.dir.join(name);
+        let wrong =
+            |kind, err: &dyn Display| io::Error::new(kind, format!("{}: {err}", path.display()));
+        match fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).map_err(|err| wrong(ErrorKind::InvalidData, &err))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(wrong(err.kind(), &err)),
+        }
     }
 
     /// Keeps the letters that wait, if they have changed.
     pub fn set_queue(&self, queue: &[Waiting]) -> io::Result<()> {
-        if self.queue() == queue && self.dir.join("queue.json").exists() {
+        if self.dir.join("queue.json").exists() && self.queue()? == queue {
             return Ok(());
         }
         let mut text = serde_json::to_string_pretty(queue)?;

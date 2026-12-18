@@ -5,18 +5,21 @@
 //! The postman keeps one log for all letters with its state, and adds every line to
 //! `deliveries.jsonl` in the task folder of the letter too, for those who work there. Both
 //! are read: a letter that has been delivered is known again when its file is copied to
-//! another folder or working copy, and when one of the logs is lost. The lines of a letter
-//! are numbered, so its history reads in one order, also when one log is behind the other.
+//! another folder or working copy, and when one of the logs is lost. The lines are numbered, so the
+//! history of a letter reads in one order, also when one log is behind the other, and it is known
+//! which of two letters the owner has sent last.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::letter::{Found, MAILBOX, Name};
+use crate::letter::{self, Found, MAILBOX, Name};
 
 /// The name of the log in a task folder.
 pub const FILE: &str = "deliveries.jsonl";
@@ -26,6 +29,9 @@ pub const DROPPED: &str = "dropped";
 
 /// How a version of a letter ends when the owner has sent another one.
 pub const NOT_CHOSEN: &str = "not chosen";
+
+/// How a letter ends that a later one has overtaken.
+pub const OVERTAKEN: &str = "overtaken";
 
 /// What was done with a letter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +69,7 @@ pub enum Step {
 /// One line of the log.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
-    /// The number of the line in the history of the letter, from 1.
+    /// The number of the line, higher than those of all lines before it, about whatever letter.
     pub n: u64,
     /// When, in unix seconds.
     pub ts: i64,
@@ -79,7 +85,7 @@ pub struct Entry {
     pub pull: String,
     /// When the letter was written, in nanoseconds of unix time: a copy made later does not tell.
     /// Two letters may be written in one second, and one of them overtakes the other.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nanoseconds")]
     pub written: i64,
     /// What was done.
     pub step: Step,
@@ -91,6 +97,19 @@ pub struct Entry {
     /// looked into. The owner has decided past these, and knew of nothing else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub past: Vec<String>,
+}
+
+/// When a letter was written. The first logs had that in seconds.
+fn nanoseconds<'de, D: Deserializer<'de>>(line: D) -> Result<i64, D::Error> {
+    const SECOND: i64 = 1_000_000_000;
+    let written = i64::deserialize(line)?;
+    // In nanoseconds this would be the first quarter of an hour of 1970.
+    let is_seconds = written < 1000 * SECOND;
+    Ok(if is_seconds {
+        written.saturating_mul(SECOND)
+    } else {
+        written
+    })
 }
 
 /// A letter as it is looked up in the log.
@@ -169,7 +188,8 @@ pub struct Progress {
     pub told: BTreeSet<String>,
     /// The owner asked to deliver it, to this session if it is not empty.
     pub asked: Option<String>,
-    /// What there was when the owner did ([`Entry::past`]).
+    /// What there was when the owner did ([`Entry::past`]), but for what they have sent since: the
+    /// last word counts.
     pub past: BTreeSet<String>,
     /// How it ended.
     pub closed: Option<String>,
@@ -184,6 +204,8 @@ pub struct Progress {
 pub struct Ledger {
     path: PathBuf,
     entries: Vec<Entry>,
+    /// How many of them are from the log of the state, which has them in the order they were added.
+    own: usize,
     /// The task folders whose logs have been read, and the letters each of them tells of: the digest
     /// and the file. Such a log goes with its folder.
     folders: BTreeMap<PathBuf, BTreeSet<(String, PathBuf)>>,
@@ -192,9 +214,11 @@ pub struct Ledger {
 impl Ledger {
     /// Reads the log kept with the state; empty when there is none.
     pub fn read(path: &Path) -> io::Result<Ledger> {
+        let entries = entries(path)?;
         Ok(Ledger {
             path: path.to_path_buf(),
-            entries: entries(path)?,
+            own: entries.len(),
+            entries,
             folders: BTreeMap::new(),
         })
     }
@@ -338,6 +362,10 @@ impl Ledger {
                 Step::Asked => {
                     progress.asked = Some(entry.detail.clone());
                     progress.past = entry.past.iter().cloned().collect();
+                    for (later, _) in self.sent_after(entry, key.found.name) {
+                        let later = letter::known_as(Path::new(&later.letter), &later.sha256);
+                        progress.past.remove(&later);
+                    }
                     progress.telling.clear();
                     progress.told.clear();
                     progress.typing = false;
@@ -350,6 +378,68 @@ impl Ledger {
             }
         }
         progress
+    }
+
+    /// Whether the line `one` was added after the line `other`.
+    fn is_after(&self, one: &Entry, other: &Entry) -> bool {
+        let place = |line: &Entry| {
+            let is_it = |it: &Entry| {
+                (it.n, it.ts, it.step) == (line.n, line.ts, line.step)
+                    && (&it.sha256, &it.letter) == (&line.sha256, &line.letter)
+            };
+            self.entries[..self.own].iter().position(is_it)
+        };
+        match (place(one), place(other)) {
+            (Some(one), Some(other)) => one > other,
+            // Only the log of a task folder has one of them, or it was added just now.
+            _ => one.n > other.n,
+        }
+    }
+
+    /// The lines after `asked` that tell that the owner has sent a letter with the number of the
+    /// one with the name `name`, and of no earlier round or kind. With each how the two stand.
+    fn sent_after<'a>(
+        &'a self,
+        asked: &'a Entry,
+        name: Name,
+    ) -> impl Iterator<Item = (&'a Entry, Ordering)> {
+        { self.entries.iter() }
+            .filter(|entry| entry.step == Step::Asked)
+            .filter(move |entry| self.is_after(entry, asked))
+            .filter_map(move |entry| {
+                let file = Path::new(&entry.letter).file_name()?.to_str()?;
+                let other = Name::parse(file).filter(|other| other.pr == name.pr)?;
+                Some((entry, other.order(&name)))
+            })
+            .filter(|(_, order)| order.is_ge())
+    }
+
+    /// How a letter ends that the owner has sent, when they have sent another one of its pull
+    /// request after it that comes later, or another version of it. Where that one lies, and
+    /// whether it is still there, does not matter. One they have dropped since does not count.
+    /// `None`: it goes on.
+    pub fn overruled(&self, key: Key) -> Option<&'static str> {
+        let (history, _) = self.history(key);
+        let asked = { history.into_iter() }
+            .filter(|entry| entry.step == Step::Asked && !key.is_elsewhere(entry))
+            .max_by_key(|entry| (entry.n, entry.ts))?;
+        let is_dropped = |sent: &Entry| {
+            self.entries.iter().any(|entry| {
+                (entry.step, entry.detail.as_str()) == (Step::Closed, DROPPED)
+                    && entry.sha256 == sent.sha256
+                    && (entry.letter == sent.letter || entry.pull == sent.pull)
+                    && self.is_after(entry, sent)
+            })
+        };
+        let latest = { self.sent_after(asked, key.found.name) }
+            .filter(|(sent, _)| key.is_pull_of(sent) && !key.is_elsewhere(sent))
+            .filter(|(sent, _)| !is_dropped(sent))
+            .map(|(_, order)| order)
+            .max()?;
+        Some(match latest {
+            Ordering::Greater => OVERTAKEN,
+            _ => NOT_CHOSEN,
+        })
     }
 
     /// When the letter was written, as far as the log knows.
@@ -374,19 +464,23 @@ impl Ledger {
 
     /// Whether the log has what came of the typing that `note` tells of, or the note itself. The
     /// number in the note is the one the next line would have had ([`Ledger::next`]): what is known
-    /// of an earlier attempt tells nothing of this one, be it in the same second.
+    /// of an earlier attempt tells nothing of this one, be it in the same second. The first notes
+    /// had no number: what came before the owner has sent the letter once more is of an earlier
+    /// attempt.
     pub fn knows_typing(&self, note: &Entry) -> bool {
-        self.entries.iter().any(|entry| {
-            (&entry.sha256, &entry.letter) == (&note.sha256, &note.letter)
-                && matches!(entry.step, Step::Typing | Step::Woken | Step::Closed)
-                && entry.n >= note.n
-        })
+        use Step::{Asked, Closed, Typing, Woken};
+        { self.entries.iter() }
+            .filter(|entry| (&entry.sha256, &entry.letter) == (&note.sha256, &note.letter))
+            .filter(|entry| matches!(entry.step, Asked | Closed | Typing | Woken))
+            .filter(|entry| entry.n >= note.n)
+            .max_by_key(|entry| entry.n)
+            .is_some_and(|entry| entry.step != Asked)
     }
 
-    /// The number the next line about a letter with the digest `sha256` gets.
-    pub fn next(&self, sha256: &str) -> u64 {
-        let known = { self.entries.iter() }.filter(|entry| entry.sha256 == sha256);
-        known.map(|entry| entry.n).max().unwrap_or_default() + 1
+    /// The number the next line gets.
+    pub fn next(&self) -> u64 {
+        let known = self.entries.iter().map(|entry| entry.n);
+        known.max().unwrap_or_default() + 1
     }
 
     /// How many lines there are about letters with the digest `sha256`, of any pull request.
@@ -447,10 +541,10 @@ impl Ledger {
     }
 
     /// Adds a line to the log of the state, then to that of the task folder, if there is one
-    /// to add to, and gives it the next number in the history of its letter. Returns once the
-    /// first is on the disk, or with the error of either.
+    /// to add to, and gives it the next number. Returns once the first is on the disk, or with the
+    /// error of either.
     pub fn append(&mut self, mut entry: Entry, folder: Option<&Path>) -> io::Result<()> {
-        entry.n = self.next(&entry.sha256);
+        entry.n = self.next();
         let mut line = serde_json::to_string(&entry)?;
         line.push('\n');
         self.entries.push(entry);
@@ -487,9 +581,11 @@ fn end_of_lines(bytes: &[u8]) -> usize {
     let last = { bytes.iter() }
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |at| at + 1);
-    // A person who edits it may leave out the end of the last line.
-    let is_line = serde_json::from_slice::<Entry>(&bytes[last..]).is_ok();
-    if is_line { bytes.len() } else { last }
+    // Only what ends in the middle was cut off. Whatever else is there is a line, in order or not:
+    // a person who edits the log may leave out the end of the last one.
+    let is_cut =
+        serde_json::from_slice::<IgnoredAny>(&bytes[last..]).is_err_and(|err| err.is_eof());
+    if is_cut { last } else { bytes.len() }
 }
 
 /// Adds a line to the file, in the place of one that was cut off.
@@ -589,7 +685,7 @@ mod tests {
             let past = progress(&log, "b").past;
             assert!(past.contains("now") && !past.contains("before"));
             // Whatever came of a typing is known, and nothing of the next one.
-            for (letter, n) in [("a", 3), ("c", 1)] {
+            for (letter, n) in [("a", 6), ("c", 5)] {
                 let knows = |n| {
                     let file = format!("/{letter}");
                     log.knows_typing(&Entry {
@@ -599,6 +695,9 @@ mod tests {
                 };
                 assert!(knows(n) && !knows(n + 1), "{letter}");
             }
+            // One that is the same in another file is another letter.
+            let twin = entry("/twin", "a", Step::Woken, "s");
+            assert!(!log.knows_typing(&Entry { n: 0, ..twin }));
             let out = |letter, sha256| log.went_out_changed(key(&found(letter, sha256)));
             assert!(out("/a", "new") && out("/folder/c", "new"));
             // A letter that was refused is put right, and goes.
@@ -607,6 +706,45 @@ mod tests {
             assert!(asked("/folder/b") && !asked("/a"));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the owner has sent for another number, while nobody knew the pull request, is no later
+    /// letter of this one.
+    #[test]
+    fn the_last_word_of_the_owner_is_about_one_number() {
+        let asked = |n, letter: &str, pull: &str| Entry {
+            n,
+            pull: pull.to_string(),
+            ..entry(letter, letter, Step::Asked, "")
+        };
+        let first = "/a/pr-7-2026-12-15-r1-review.md";
+        for (later, how) in [
+            ("/a/pr-7-2026-12-15-r2-review.md", Some(OVERTAKEN)),
+            ("/a/pr-7-2026-12-16-r1-review.md", Some(NOT_CHOSEN)),
+            ("/a/pr-7-2026-12-15-r1-request.md", None),
+            ("/a/pr-8-2026-12-15-r2-review.md", None),
+            ("/a/notes.md", None),
+        ] {
+            let log = Ledger {
+                path: PathBuf::new(),
+                own: 0,
+                entries: vec![asked(1, first, "P7"), asked(2, later, "")],
+                folders: BTreeMap::new(),
+            };
+            let found = Found {
+                name: Name::parse("pr-7-2026-12-15-r1-review.md").expect("a name"),
+                ..found(first, first)
+            };
+            let key = Key {
+                pull: "P7",
+                ..key(&found)
+            };
+            assert_eq!(log.overruled(key), how, "{later}");
+            // Sent where nobody knew the address either, it may be about another one.
+            let mut log = log;
+            log.entries[1].project.clear();
+            assert_eq!(log.overruled(key), None, "{later}");
+        }
     }
 
     /// The letter in the file `letter`.
@@ -656,6 +794,7 @@ mod tests {
         let there = there.to_string_lossy();
         let lines = |letter: &str, pull: &str| Ledger {
             path: PathBuf::new(),
+            own: 0,
             entries: vec![Entry {
                 pull: pull.to_string(),
                 written: 5,
@@ -734,6 +873,7 @@ mod tests {
         };
         let mut log = Ledger {
             path: PathBuf::new(),
+            own: 0,
             entries: vec![
                 line("/gone/a", "P1", Step::Posted, "sent"),
                 line("/gone/a", "P1", Step::Closed, "woken"),
@@ -782,6 +922,7 @@ mod tests {
         };
         let mut log = Ledger {
             path: PathBuf::new(),
+            own: 0,
             entries: vec![
                 line("/one/a", "P1", Step::Seen, "/two/a"),
                 line("/three/a", "P1", Step::Seen, "/one/a"),
@@ -846,6 +987,7 @@ mod tests {
     fn a_letter_is_known_in_every_folder_of_its_working_copy() {
         let log = |letter: &str| Ledger {
             path: PathBuf::new(),
+            own: 0,
             entries: vec![Entry {
                 project: String::new(),
                 ..entry(letter, "a", Step::Closed, DROPPED)
@@ -877,6 +1019,7 @@ mod tests {
         };
         let log = Ledger {
             path: PathBuf::new(),
+            own: 0,
             entries: vec![
                 written(9, "a"),
                 written(0, "a"),
@@ -898,6 +1041,7 @@ mod tests {
         };
         let log = Ledger {
             path: PathBuf::new(),
+            own: 0,
             entries: vec![
                 line("/a/pr-7-2026-12-15-r1-request.md", "P1"),
                 line("/b/pr-7-2026-12-16-r1-review.md", "P2"),

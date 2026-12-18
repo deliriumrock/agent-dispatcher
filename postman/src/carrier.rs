@@ -22,10 +22,11 @@
 //!
 //! What cannot be read is not taken for what is not there: a letter, a folder, a record of a
 //! session, a line of the journal. It may be what the next step depends on, so that step waits
-//! ([`Carrier::doubt`]). What was known once tells at most what to ask about, not the answer.
+//! ([`Carrier::doubt`]). What was known once tells at most what to ask about, not the answer, and
+//! nothing ends a letter before GitHub has been asked at this look ([`Carrier::confirm`]).
 //!
 //! The owner who sends a letter decides past what there is at that moment ([`Entry::past`]), and past
-//! nothing that comes later.
+//! nothing that comes later. The last word counts ([`Ledger::overruled`]).
 
 use std::cell::OnceCell;
 use std::cmp::Ordering;
@@ -46,8 +47,8 @@ use disp::store::{self, JournalEvent};
 use disp::tr;
 
 use crate::config::Config;
-use crate::ledger::{DROPPED, Entry, Key, Ledger, NOT_CHOSEN, Progress, Step};
-use crate::letter::{self, Found, Kind, Letter, Name, Shut, Verdict, Wrong};
+use crate::ledger::{DROPPED, Entry, Key, Ledger, NOT_CHOSEN, OVERTAKEN, Progress, Step};
+use crate::letter::{self, Found, Kind, Letter, Name, Rank, Shut, Verdict, Wrong, known_as};
 use crate::outside::{Outside, Pull, Said};
 use crate::project::{self, Mailboxes, Places, Project, Standing};
 use crate::repository::Place;
@@ -304,8 +305,9 @@ type Mailbox = (PathBuf, String);
 /// the place of the digest.
 #[derive(Debug, PartialEq, Eq)]
 struct Beside {
-    /// What the name of the letter tells. `None` for a directory: there may be any letter in it.
-    name: Option<Name>,
+    /// What the name of the letter tells, and when it was written. `None` for a directory: there
+    /// may be any letter in it.
+    letter: Option<(Name, SystemTime)>,
     /// The address of that mailbox, if it has a single one.
     at: Option<String>,
 }
@@ -394,6 +396,8 @@ struct Case<'a> {
     by_hand: bool,
     /// What the owner was last told about the letter.
     told: String,
+    /// What GitHub has told of the pull request at this look.
+    now: Option<Pull>,
 }
 
 impl Case<'_> {
@@ -403,22 +407,24 @@ impl Case<'_> {
         self.progress.past.contains(past)
     }
 
-    /// What there is now for the owner to decide past. What is known to be about another pull
-    /// request is no matter of theirs.
+    /// What there is now for the owner to decide past: the letters of the pull request, and what
+    /// the letter is judged by besides. What is known to be about another pull request is no matter
+    /// of theirs, and neither is what lies in another repository.
     fn past(&self) -> Vec<String> {
-        let is_apart = |project: &Project| {
-            let address = project.standing.id();
-            address.is_some_and(|address| self.apart.contains(address))
-        };
-        let letters = { self.projects.iter() }
-            .filter(|(project, _)| !is_apart(project))
-            .flat_map(|(_, letters)| letters)
+        let own = { self.letters.iter() }
             .filter(|other| other.name.pr == self.found.name.pr)
             .map(|other| known_as(&other.path, &other.sha256));
-        let shut = { self.around.beside.iter() }
-            .filter(|(_, it)| it.name.is_none())
-            .map(|((dir, _), _)| dir.to_string_lossy().into_owned());
-        let all: BTreeSet<String> = letters.chain(shut).collect();
+        let others = { self.around.others.iter() }
+            .filter(|((_, address), _)| !self.apart.contains(address))
+            .flat_map(|(_, what)| what.iter().cloned());
+        // Of the mailboxes with an address these are among the others.
+        let beside = { self.around.beside.iter() }
+            .filter(|(_, it)| it.at.is_none())
+            .map(|((path, what), it)| match it.letter {
+                Some(_) => known_as(path, what),
+                None => path.to_string_lossy().into_owned(),
+            });
+        let all: BTreeSet<String> = own.chain(others).chain(beside).collect();
         all.into_iter().collect()
     }
 
@@ -482,6 +488,8 @@ pub struct Carrier {
     places: Rc<Places>,
     /// The directories of the mailboxes that could not be looked into when they were last read.
     shut: Vec<Shut>,
+    /// The letters that waited at the last look.
+    waiting: Vec<Waiting>,
     /// Why nobody knows which letters were being typed when the postman last ended.
     unsettled: Option<String>,
     /// When the owner could not be told of what is wrong.
@@ -504,15 +512,18 @@ impl Carrier {
             done: HashMap::new(),
             places: Rc::default(),
             shut: Vec::new(),
+            waiting: Vec::new(),
             unsettled: None,
             unheard: None,
         }
     }
 
-    /// Reads the log anew, and puts into it what the postman was typing when it last ended.
+    /// Reads the log anew, and what waits, and puts into the log what the postman was typing when
+    /// it last ended.
     fn begin(&mut self) -> Result<(), String> {
-        let ledger = self.state.ledger();
-        self.ledger = ledger.map_err(|err| Wait::Log(err.to_string()).why())?;
+        let wrong = |err: io::Error| Wait::Log(err.to_string()).why();
+        self.ledger = self.state.ledger().map_err(wrong)?;
+        self.waiting = self.state.queue().map_err(wrong)?;
         self.unsettled = self.recall().err().map(|err| err.to_string());
         Ok(())
     }
@@ -558,10 +569,11 @@ impl Carrier {
         let records = Records::now();
         let boxes = self.boxes(&records.rows);
         let letters = self.letters(&boxes);
-        let unseen = self.unseen(&letters);
+        let unseen = self.unseen(&letters, &boxes);
+        let unread = self.unread(&letters);
         // While no letter has anything left to be done, git need not be asked about them.
         if !letters.iter().any(|found| self.may_be_due(found, since)) {
-            return self.keep(Vec::new(), unseen, &records);
+            return self.keep(Vec::new(), unseen, unread, &records);
         }
         self.places.forget();
         let projects = self.projects(boxes, letters);
@@ -578,7 +590,7 @@ impl Carrier {
         // for a while, and a record read before the next one was written does not tell that
         // its writer is at work.
         let records = Records::now();
-        let earlier = self.state.queue();
+        let earlier = self.waiting.clone();
         let projects = self.in_order(projects);
         let mut queue: Vec<Waiting> = Vec::new();
         let mut at_home: HashMap<&str, (usize, &Found)> = HashMap::new();
@@ -620,17 +632,30 @@ impl Carrier {
                 }
             }
         }
-        self.keep(queue, unseen, &records)
+        self.keep(queue, unseen, unread, &records)
     }
 
-    /// Keeps the letters that wait, and those that are `unseen`. The owner is told once of what is
-    /// no matter of one letter, and of a letter nobody can look at.
+    /// Keeps the letters that wait, those that are `unseen`, and as they were those `unread` with
+    /// which nothing was done at this look. The owner is told once of what is no matter of one
+    /// letter, and of a letter nobody can look at.
     fn keep(
         &mut self,
         mut queue: Vec<Waiting>,
         unseen: Vec<Waiting>,
+        unread: Vec<(Waiting, Found)>,
         records: &Records,
     ) -> Result<(), String> {
+        for (item, found) in unread {
+            let key = Key {
+                found: &found,
+                project: "",
+                pull: "",
+            };
+            let is_there = queue.iter().any(|other| other.letter == item.letter);
+            if !is_there && self.ledger.progress(key).closed.is_none() {
+                queue.push(item);
+            }
+        }
         let common = [Wait::Sessions, Wait::Log].map(|wait| wait(String::new()).key());
         let unread =
             { records.unread.first() }.map(|path| Wait::Sessions(path.display().to_string()).why());
@@ -669,19 +694,23 @@ impl Carrier {
         kept.map_err(|err| err.to_string())
     }
 
-    /// The letters that waited, are not among `letters`, and are not known to be gone.
-    fn unseen(&self, letters: &[Found]) -> Vec<Waiting> {
+    /// The letters that waited, are not among `letters`, the ones in `boxes`, and are not known to
+    /// be gone. Those the settings skip now are no matter of the postman.
+    fn unseen(&self, letters: &[Found], boxes: &Mailboxes) -> Vec<Waiting> {
         let is_seen = |item: &Waiting| letters.iter().any(|found| found.path == item.letter);
-        let unseen = self.state.queue().into_iter().filter(|item| !is_seen(item));
-        unseen
+        let is_skipped = |item: &Waiting| {
+            let mut boxes = boxes.iter();
+            boxes.any(|(place, main)| {
+                item.letter.starts_with(place) && project::is_skipped(main, &self.config)
+            })
+        };
+        { self.waiting.iter().cloned() }
+            .filter(|item| !is_seen(item) && !is_skipped(item))
             .filter_map(|item| {
                 let mut shut = self.shut.iter();
                 let why = match shut.find(|shut| item.letter.starts_with(&shut.dir)) {
                     Some(shut) => shut.why.clone(),
-                    None => match fs::symlink_metadata(&item.letter).err()? {
-                        err if is_gone(&err) => return None,
-                        err => err.to_string(),
-                    },
+                    None => why_unseen(&item.letter)?,
                 };
                 let wait = Wait::Unread(item.letter.clone(), why);
                 Some(Waiting {
@@ -693,10 +722,22 @@ impl Carrier {
             .collect()
     }
 
+    /// The letters that waited, with their files among `letters` that cannot be read, or have just
+    /// been written and are not read yet. What becomes of them is not known before that.
+    fn unread(&self, letters: &[Found]) -> Vec<(Waiting, Found)> {
+        { self.waiting.iter() }
+            .filter_map(|item| {
+                let found = letters.iter().find(|found| found.path == item.letter)?;
+                let is_read = is_settled(found) && !found.is_unread();
+                (!is_read).then(|| (item.clone(), found.clone()))
+            })
+            .collect()
+    }
+
     /// The mailboxes there are: those of the projects the sessions `rows` work in and of the
     /// settings, and those in which letters wait.
     fn boxes(&self, rows: &[Row]) -> Mailboxes {
-        let waiting = self.state.queue().into_iter().map(|item| item.letter);
+        let waiting = self.waiting.iter().map(|item| item.letter.clone());
         project::mailboxes(rows, &self.config, waiting)
     }
 
@@ -727,6 +768,7 @@ impl Carrier {
             progress: Progress::default(),
             by_hand: false,
             told: String::new(),
+            now: None,
         }
     }
 
@@ -810,9 +852,9 @@ impl Carrier {
                         |it: &&Found| (&it.sha256, it.name) == (&found.sha256, found.name);
                     !ours.iter().any(is_copy)
                 })
-                .map(|found| (file(found), Some(found.name)));
+                .map(|found| (file(found), Some((found.name, found.written))));
             let dirs = { shut.iter() }.map(|shut| ((shut.dir.clone(), shut.why.clone()), None));
-            let all: Vec<(File, Option<Name>)> = dirs.chain(news).collect();
+            let all: Vec<(File, Option<(Name, SystemTime)>)> = dirs.chain(news).collect();
             let at = match &other.standing {
                 Standing::At(address) if !is_own(other) => Some(address.clone()),
                 _ => None,
@@ -833,9 +875,9 @@ impl Carrier {
                 let dirs = { shut.iter() }.map(|shut| shut.dir.to_string_lossy().into_owned());
                 others.insert((other.top.clone(), at), theirs.chain(dirs).collect());
             }
-            beside.extend(all.into_iter().map(|(file, name)| {
+            beside.extend(all.into_iter().map(|(file, letter)| {
                 let at = at.clone();
-                (file, Beside { name, at })
+                (file, Beside { letter, at })
             }));
         }
         Around {
@@ -958,10 +1000,17 @@ impl Carrier {
         let mut same = BTreeSet::new();
         for (top, address) in others {
             let key = (address.clone(), case.found.name.pr);
-            match self.id_now(&top, key, fresh) {
+            let mut id = self.id_now(&top, key.clone(), fresh);
+            let is_same = id.as_ref() == Some(&case.pull);
+            if is_same && !fresh.is_zero() && !case.progress.told.contains("addresses") {
+                // The owner is about to be told: not of what was so a moment ago.
+                id = self.id_now(&top, key, Duration::ZERO);
+            }
+            match id {
                 Some(id) if id == case.pull => same.insert(address),
-                Some(_) => case.apart.insert(address),
-                None => false,
+                Some(_) if !case.pull.is_empty() => case.apart.insert(address),
+                // Nobody knows which pull request one of the two is about.
+                _ => false,
             };
         }
         if same.is_empty() {
@@ -975,19 +1024,20 @@ impl Carrier {
     /// `of_author` who the author is now.
     fn doubt(&self, case: &Case, of_author: bool) -> Option<Wait> {
         let found = case.found;
-        let last = self.last_of_author(case);
-        let matters = |name: &Name| {
+        let last = self.last_of_author(case).map(Found::rank);
+        let matters = |other: Rank| {
+            let (round, kind, ..) = other;
             if of_author {
-                let is_later = |last: &Found| name.order(&last.name).is_gt();
-                name.kind != Kind::Review && last.is_none_or(is_later)
+                kind != Kind::Review && last.is_none_or(|last| other >= last)
             } else {
-                name.order(&found.name).is_ge()
+                // Of one round and kind it may be either.
+                (round, kind) >= (found.name.round, found.name.kind)
             }
         };
         let own = case.letters.iter().filter(|other| {
             other.name.pr == found.name.pr
                 && other.path != found.path
-                && matters(&other.name)
+                && matters(other.rank())
                 && !self.is_set_aside(case, other)
                 && !case.is_past(&known_as(&other.path, &other.sha256))
         });
@@ -1001,13 +1051,14 @@ impl Carrier {
         // A directory has the reason in the place of the digest.
         case.around.beside.iter().find_map(|((path, what), it)| {
             let is_apart = { it.at.iter() }.any(|address| case.apart.contains(address));
-            match &it.name {
+            match it.letter {
                 _ if is_apart => None,
                 None => (!case.is_past(&path.to_string_lossy()))
                     .then(|| Wait::Unread(path.clone(), what.clone())),
-                Some(name) => {
+                Some((name, written)) => {
                     let is_past = || case.is_past(&known_as(path, what));
-                    (matters(name) && !is_past()).then(|| Wait::Newer(path.clone()))
+                    let matters = matters(letter::rank(name, written, path));
+                    (matters && !is_past()).then(|| Wait::Newer(path.clone()))
                 }
             }
         })
@@ -1046,8 +1097,10 @@ impl Carrier {
         if case.progress.moved && case.pull.is_empty() {
             return;
         }
-        // Not noted, not done: the next look does it.
-        if self.note_later_copies(case).is_err() {
+        // Not noted, not done: the next look does it. So it does, too, when the address has begun
+        // to lead to another pull request: what became of the letter was about the other one.
+        let noted = self.note_later_copies(case);
+        if noted.is_err() || self.pull_id(case.project, case.found.name.pr) != case.pull {
             return;
         }
         for copy in case.copies() {
@@ -1073,7 +1126,8 @@ impl Carrier {
                     .map_or("", |(_, id)| id),
                 _ => "",
             };
-            let is_copy = project.boxes == case.project.boxes
+            let is_own = project.boxes == case.project.boxes;
+            let is_copy = is_own && case.pull.is_empty()
                 || matches!(project.standing, Standing::Nowhere(_))
                 || !pull.is_empty() && pull == case.pull;
             // While nobody knows which pull request the other one is about, it may be a copy.
@@ -1084,9 +1138,11 @@ impl Carrier {
         twins
     }
 
-    /// Asks GitHub which pull requests those files are about that hold the same as the letter and are
-    /// new to the log. It may take its time, so this is not done between a check and what it is for.
-    fn ask_of_copies(&mut self, case: &Case) {
+    /// Asks GitHub which pull requests those files are about that hold the same as the letter and
+    /// are new to the log: now, since what it told before they came says nothing of them. Of those
+    /// where the letter lies, and of its own file, only `with_own`. It may take its time, so this
+    /// is not done between a check and what it is for.
+    fn ask_of_copies(&mut self, case: &Case, with_own: bool) {
         let found = case.found;
         for (project, letters) in case.projects {
             let is_news = |it: &Found| {
@@ -1095,11 +1151,11 @@ impl Carrier {
                     && !self.ledger.knows_file(it)
             };
             if let Standing::At(address) = &project.standing
-                && project.boxes != case.project.boxes
+                && (with_own || project.boxes != case.project.boxes)
                 && letters.iter().any(is_news)
             {
                 let key = (address.clone(), found.name.pr);
-                self.id_now(&project.top, key, PULL_FRESH);
+                self.id_now(&project.top, key, Duration::ZERO);
             }
         }
     }
@@ -1119,14 +1175,13 @@ impl Carrier {
         Ok(())
     }
 
-    /// The same for those that have come since, once something was done with the letter. Before that
-    /// GitHub is only asked about them.
+    /// The same for those that have come since something was done with the letter.
     fn note_later_copies(&mut self, case: &Case) -> io::Result<()> {
-        self.ask_of_copies(case);
-        if self.ledger.has_history(case.key(case.found)) {
-            self.note_copies(case)?;
+        if !self.ledger.has_history(case.key(case.found)) {
+            return Ok(());
         }
-        Ok(())
+        self.ask_of_copies(case, true);
+        self.note_copies(case)
     }
 
     /// Whether it is time to do something with the letter. One from before the first start is
@@ -1252,11 +1307,14 @@ impl Carrier {
                     })?,
                 None => String::new(),
             };
-            // What lies in a mailbox of another pull request is told apart first.
+            // What lies in a mailbox of another pull request is told apart first, whatever the
+            // owner has decided past before.
+            case.progress.past.clear();
             let _ = postman.tell_apart(case, PULL_FRESH);
-            postman
-                .log(case, Step::Asked, &session)
-                .and_then(|()| postman.take_back(case))
+            let asked = postman.log(case, Step::Asked, &session);
+            // The log has more now, and what is around the letter is judged by it.
+            case.around = postman.around(case.projects, case.project, case.found.name.pr);
+            asked
                 .and_then(|()| postman.carry(case))
                 .map_err(|wait| wait.why())?;
             if case.progress.woken {
@@ -1265,28 +1323,6 @@ impl Carrier {
                 Err(case.told.clone())
             }
         })
-    }
-
-    /// The last word of the owner counts: an earlier letter of the pull request, or another version
-    /// of this one, that they have sent before and that has not been delivered yet, is left alone.
-    fn take_back(&mut self, case: &mut Case) -> Result<(), Wait> {
-        let found = case.found;
-        for other in case.letters {
-            let how = match other.name.order(&found.name) {
-                _ if other.name.pr != found.name.pr || other.sha256 == found.sha256 => continue,
-                Ordering::Less => "overtaken",
-                Ordering::Equal => NOT_CHOSEN,
-                Ordering::Greater => continue,
-            };
-            let progress = self.ledger.progress(case.key(other));
-            if progress.asked.is_some() && progress.closed.is_none() {
-                let noted = self.note(case, other, Step::Closed, how);
-                noted.map_err(|err| Wait::Log(err.to_string()))?;
-            }
-        }
-        // The log has more now, and what is around the letter is judged by it.
-        case.around = self.around(case.projects, case.project, found.name.pr);
-        Ok(())
     }
 
     /// Leaves one letter alone from now on.
@@ -1328,10 +1364,10 @@ impl Carrier {
             let mut case = self.case(&projects, at, found, &records);
             case.around = self.around(&projects, project, found.name.pr);
             self.look_up(&mut case).map_err(|err| err.to_string())?;
-            self.ask_of_copies(&case);
+            self.ask_of_copies(&case, false);
             let done = action(self, &mut case);
             if case.progress.closed.is_some() {
-                let mut queue = self.state.queue();
+                let mut queue = self.waiting.clone();
                 queue.retain(|item| {
                     item.sha256 != found.sha256
                         || !case.copies().any(|copy| copy.path == item.letter)
@@ -1398,11 +1434,7 @@ impl Carrier {
         other.name.pr == found.name.pr
             && match other.name.order(&found.name) {
                 Ordering::Greater => !self.is_set_aside(case, other),
-                // Written in the same moment, the later name counts: it has the date.
-                Ordering::Equal => {
-                    (other.written, &other.file) > (found.written, &found.file)
-                        && self.counts(case, other)
-                }
+                Ordering::Equal => other.rank() > found.rank() && self.counts(case, other),
                 Ordering::Less => false,
             }
     }
@@ -1440,6 +1472,10 @@ impl Carrier {
         if let Some(unknown) = case.unknown_pull() {
             return Err(unknown);
         }
+        // Both were sent for this pull request, whatever GitHub tells now.
+        if let Some(how) = self.ledger.overruled(case.key(found)) {
+            return self.log(case, Step::Closed, how);
+        }
         if let Err(Wrong::Unread(why)) = &found.letter {
             return Err(Wait::Unread(found.path.clone(), why.clone()));
         }
@@ -1451,6 +1487,10 @@ impl Carrier {
         // It is the same letter by the name of its file and its pull request, in whatever folder
         // or clone: what went out, or was dropped, may have been a copy.
         let went_out = !asked && self.ledger.went_out_changed(case.key(found));
+        if went_out {
+            // What became of another letter ends this one.
+            self.confirm(case)?;
+        }
         // The owner was asked to choose between this version and others, and has sent another.
         if went_out
             && case.progress.told.contains("versions")
@@ -1490,6 +1530,7 @@ impl Carrier {
                     "нельзя доставить: {wrong}",
                     "не можна доставити: {wrong}"
                 );
+                self.confirm(case)?;
                 return self.hand_over(case, "malformed", &text);
             }
         };
@@ -1508,7 +1549,8 @@ impl Carrier {
             .filter(|other| !case.is_past(&known_as(&other.path, &other.sha256)))
             .any(|other| self.is_overtaken_by(case, other));
         if overtaken {
-            return self.log(case, Step::Closed, "overtaken");
+            self.confirm(case)?;
+            return self.log(case, Step::Closed, OVERTAKEN);
         }
         if let Some(doubt) = self.doubt(case, false) {
             return Err(doubt);
@@ -1519,8 +1561,9 @@ impl Carrier {
         self.route(case, letter, &pull)
     }
 
-    /// What GitHub tells of the pull request now.
-    fn ask(&mut self, case: &Case) -> Result<Pull, Wait> {
+    /// What GitHub tells of the pull request now, and of those the copies of the letter are about.
+    fn ask(&mut self, case: &mut Case) -> Result<Pull, Wait> {
+        self.ask_of_copies(case, false);
         let pull = self
             .outside
             .pull(&case.project.top, case.found.name.pr)
@@ -1532,7 +1575,17 @@ impl Carrier {
         if pull.id != case.pull {
             return Err(Wait::Changed);
         }
+        case.now = Some(pull.clone());
         Ok(pull)
+    }
+
+    /// The same, asked once at each look. What GitHub told at an earlier one ends no letter: the
+    /// address may lead elsewhere since, or the pull request be closed.
+    fn confirm(&mut self, case: &mut Case) -> Result<Pull, Wait> {
+        match &case.now {
+            Some(pull) => Ok(pull.clone()),
+            None => self.ask(case),
+        }
     }
 
     /// Puts the letter on the pull request, unless it is there: the agent may have posted it
@@ -1642,65 +1695,68 @@ impl Carrier {
         self.log(case, Step::Copied, "")
     }
 
-    /// Brings the letter to whoever it is for.
+    /// Brings the letter to whoever it is for. The owner who asked for it has decided; else the
+    /// author answers `changes` and merges after `ready`, and everything else is the owner's.
     fn route(&mut self, case: &mut Case, letter: &Letter, pull: &Pull) -> Result<(), Wait> {
         let from = &letter.from;
         let last_round = letter.name.round >= self.config.rounds;
-        if !pull.is_open() {
-            return self.close(case, letter);
-        }
-        let Some(verdict) = letter.verdict else {
-            if letter.name.kind == Kind::Response && last_round {
+        let is_response = letter.name.kind == Kind::Response;
+        let for_owner = match letter.verdict {
+            None if is_response && last_round => {
                 let text = tr!(
                     "answers the last review round: you decide",
                     "отвечает на последний раунд ревью: решаешь ты",
                     "відповідає на останній раунд рев'ю: вирішуєш ти"
                 );
-                return self.hand_over(case, "rounds", &text);
+                Some(("rounds", text))
             }
-            let reviewer = self
-                .config
-                .agent(from)
-                .and_then(|author| self.config.reviewer(&case.project.name, author));
-            let text = match reviewer {
-                Some(reviewer) => tr!(
-                    "waits for a review by {reviewer}",
-                    "ждёт ревью от {reviewer}",
-                    "чекає на рев'ю від {reviewer}"
-                ),
-                None => tr!(
-                    "waits for a review, and no reviewer is set for {from}",
-                    "ждёт ревью, а ревьюер для {from} не задан",
-                    "чекає на рев'ю, а рев'юера для {from} не задано"
-                ),
-            };
-            return self.hand_over(case, "review", &text);
+            None => {
+                let reviewer = { self.config.agent(from) }
+                    .and_then(|author| self.config.reviewer(&case.project.name, author));
+                let text = match reviewer {
+                    Some(reviewer) => tr!(
+                        "waits for a review by {reviewer}",
+                        "ждёт ревью от {reviewer}",
+                        "чекає на рев'ю від {reviewer}"
+                    ),
+                    None => tr!(
+                        "waits for a review, and no reviewer is set for {from}",
+                        "ждёт ревью, а ревьюер для {from} не задан",
+                        "чекає на рев'ю, а рев'юера для {from} не задано"
+                    ),
+                };
+                Some(("review", text))
+            }
+            Some(_) if case.progress.asked.is_some() => None,
+            Some(Verdict::Stop) => {
+                let text = tr!(
+                    "is for you to decide",
+                    "ждёт твоего решения",
+                    "чекає на твоє рішення"
+                );
+                Some(("stop", text))
+            }
+            Some(Verdict::Changes) if last_round => {
+                let rounds = self.config.rounds;
+                let text = tr!(
+                    "comes after {rounds} rounds: you decide",
+                    "пришло после {rounds} раундов: решаешь ты",
+                    "надійшло після {rounds} раундів: вирішуєш ти"
+                );
+                Some(("rounds", text))
+            }
+            Some(Verdict::Changes | Verdict::Ready) => None,
         };
-        // The owner who asked for the letter has decided.
-        if case.progress.asked.is_none() {
-            match verdict {
-                Verdict::Stop => {
-                    let text = tr!(
-                        "is for you to decide",
-                        "ждёт твоего решения",
-                        "чекає на твоє рішення"
-                    );
-                    return self.hand_over(case, "stop", &text);
-                }
-                Verdict::Changes if last_round => {
-                    let rounds = self.config.rounds;
-                    let text = tr!(
-                        "comes after {rounds} rounds: you decide",
-                        "пришло после {rounds} раундов: решаешь ты",
-                        "надійшло після {rounds} раундів: вирішуєш ти"
-                    );
-                    return self.hand_over(case, "rounds", &text);
-                }
-                // The author answers the one and merges after the other.
-                Verdict::Changes | Verdict::Ready => {}
-            }
+        // Before the typing GitHub is asked anyway, once there is somebody to type to.
+        if for_owner.is_none() && pull.is_open() {
+            return self.wake(case, letter, pull);
         }
-        self.wake(case, letter, pull)
+        let pull = self.confirm(case)?;
+        match for_owner {
+            _ if !pull.is_open() => self.close(case, letter),
+            Some((about, text)) => self.hand_over(case, about, &text),
+            None => self.wake(case, letter, &pull),
+        }
     }
 
     /// Ends a letter of a pull request that is not open any more. Nothing is left to do, unless
@@ -1755,7 +1811,7 @@ impl Carrier {
         let mut note = PathBuf::new();
         if !self.state.dry {
             let entry = Entry {
-                n: self.ledger.next(&case.found.sha256),
+                n: self.ledger.next(),
                 ..entry(case, case.found, Step::Woken, &session)
             };
             let noted = self.state.begin_typing(&entry);
@@ -1905,9 +1961,17 @@ impl Carrier {
         let journal = case.records.journal()?;
         let reviewer = self.config.agent(&letter.from);
         // The agent that signed it counts, too.
-        let last = self
-            .last_of_author(case)
-            .and_then(|other| Some((other.written, other.letter.as_ref().ok()?)));
+        let signed = |other: &'_ Found| {
+            let letter = other.letter.as_ref().ok();
+            letter.and_then(|letter| self.config.agent(&letter.from).map(str::to_string))
+        };
+        let last = self.last_of_author(case).filter(|last| {
+            // Two with nothing to tell which one is later, signed by two agents, tell of neither.
+            !{ case.letters.iter() }
+                .filter(|other| (other.name.pr, other.rank()) == (last.name.pr, last.rank()))
+                .any(|other| self.counts(case, other) && signed(other) != signed(last))
+        });
+        let last = last.and_then(|other| Some((other.written, other.letter.as_ref().ok()?)));
         let author = last.and_then(|(_, letter)| self.config.agent(&letter.from));
         if author.is_none() && reviewer.is_none() {
             let from = &letter.from;
@@ -2219,11 +2283,17 @@ fn file(found: &Found) -> File {
     (found.path.clone(), found.sha256.clone())
 }
 
-/// What tells a letter from all others that the owner may know of, wherever it lies: the name of its
-/// file, and what is in it.
-fn known_as(path: &Path, sha256: &str) -> String {
-    let file = path.file_name().unwrap_or_default();
-    format!("{} {sha256}", file.to_string_lossy())
+/// Why nobody knows what the letter at `path` says that the look has not come across. `None`: it is
+/// gone, or no letter of its own any more.
+fn why_unseen(path: &Path) -> Option<String> {
+    let is_behind_link = path.is_symlink() || path.parent().is_some_and(Path::is_symlink);
+    match fs::symlink_metadata(path) {
+        Err(err) if is_gone(&err) => None,
+        Err(err) => Some(err.to_string()),
+        // It was not there a moment ago.
+        Ok(meta) if meta.is_file() && !is_behind_link => Some("it is written anew".to_string()),
+        Ok(_) => None,
+    }
 }
 
 /// Whether there is nothing in the place of what could not be read.
@@ -2278,6 +2348,25 @@ fn moment(at: i64) -> SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The file of a letter may be away for a moment, just when the postman looks.
+    #[test]
+    fn a_letter_the_look_has_missed_is_not_gone() {
+        let dir = std::env::temp_dir().join(format!("postman-missed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("task/a-folder")).expect("a task folder");
+        std::os::unix::fs::symlink(dir.join("task"), dir.join("linked")).expect("a link");
+        let letter = dir.join("task/letter");
+        assert_eq!(why_unseen(&letter), None);
+        fs::write(&letter, "").expect("a letter");
+        std::os::unix::fs::symlink(&letter, dir.join("task/link")).expect("a link");
+        assert!(why_unseen(&letter).is_some());
+        assert!(why_unseen(&letter.join("under")).is_none());
+        for other in ["task/a-folder", "task/link", "linked/letter"] {
+            assert_eq!(why_unseen(&dir.join(other)), None, "{other}");
+        }
+        fs::remove_dir_all(&dir).expect("clean up");
+    }
 
     #[test]
     fn a_letter_that_waits_for_long_is_tried_less_often() {

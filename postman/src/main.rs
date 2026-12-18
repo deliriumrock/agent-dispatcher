@@ -122,6 +122,7 @@ fn run(flags: &[&str]) -> Result<(), String> {
 /// `postman status`: whether it runs, what is wrong, and which letters wait for what.
 fn status() -> Result<(), String> {
     let mut told = String::new();
+    let mut wrong = Ok(());
     for dry in [false, true] {
         let state = open(dry)?;
         let runs = state.run_lock(Duration::ZERO)?.is_none();
@@ -156,7 +157,11 @@ fn status() -> Result<(), String> {
             let since = age(disp::config::now() - trouble.since);
             told.push_str(&format!("  {since}  {}\n", trouble.what));
         }
-        for item in state.queue() {
+        let queue = state.queue().unwrap_or_else(|err| {
+            wrong = Err(err.to_string());
+            Vec::new()
+        });
+        for item in queue {
             let waited = age(disp::config::now() - item.since);
             told.push_str(&format!(
                 "  {} PR #{} {} r{}  {waited}  {}\n    {}\n",
@@ -170,7 +175,7 @@ fn status() -> Result<(), String> {
         }
     }
     emit(&told);
-    Ok(())
+    wrong
 }
 
 /// `postman pause` and `postman resume`.

@@ -298,7 +298,30 @@ pub struct Found {
     pub letter: Result<Letter, Wrong>,
 }
 
+/// What tells which of two letters of one pull request is the later one: the round and the kind,
+/// then when the letter was written, and of two written at the same moment the name of the file,
+/// which has the date.
+pub type Rank<'a> = (u32, Kind, SystemTime, &'a str);
+
+/// The rank of the letter in the file `path`, written at the moment `written`.
+pub fn rank(name: Name, written: SystemTime, path: &Path) -> Rank<'_> {
+    let file = path.file_name().and_then(|file| file.to_str());
+    (name.round, name.kind, written, file.unwrap_or_default())
+}
+
+/// What tells a letter from all others that the owner may know of, wherever it lies: the name of
+/// its file, and the digest of what is in it.
+pub fn known_as(path: &Path, sha256: &str) -> String {
+    let file = path.file_name().unwrap_or_default();
+    format!("{} {sha256}", file.to_string_lossy())
+}
+
 impl Found {
+    /// Where it stands among the letters of its pull request.
+    pub fn rank(&self) -> Rank<'_> {
+        rank(self.name, self.written, &self.path)
+    }
+
     /// Whether nobody knows what it says.
     pub fn is_unread(&self) -> bool {
         matches!(self.letter, Err(Wrong::Unread(_)))
@@ -383,9 +406,8 @@ pub fn mailbox<'a>(tops: impl IntoIterator<Item = &'a PathBuf>) -> Mail {
     mail
 }
 
-/// Puts the letters of one project in the order they came: by pull request, round, kind and the
-/// time they were written. A copy made later, in another folder or working copy, is not a later
-/// letter.
+/// Puts the letters of one project in the order they came: by pull request and [`Rank`]. A copy
+/// made later, in another folder or working copy, is not a later letter.
 pub fn sort(letters: &mut [Found]) {
     let mut first: HashMap<String, SystemTime> = HashMap::new();
     for Found {
@@ -398,14 +420,7 @@ pub fn sort(letters: &mut [Found]) {
     for item in letters.iter_mut() {
         item.written = first[&item.sha256];
     }
-    letters.sort_by(|a, b| {
-        a.name
-            .pr
-            .cmp(&b.name.pr)
-            .then(a.name.order(&b.name))
-            .then(a.written.cmp(&b.written))
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    letters.sort_by(|a, b| (a.name.pr, a.rank(), &a.path).cmp(&(b.name.pr, b.rank(), &b.path)));
 }
 
 /// The entries of the directory, none when there is no such one, or it is something else.
